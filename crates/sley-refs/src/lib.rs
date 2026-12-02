@@ -2778,20 +2778,25 @@ impl FileRefStore {
         refs: Vec<ReftableRefRecord>,
         logs: Vec<ReftableLogRecord>,
     ) -> Result<u64> {
-        self.append_reftable_table_with_compaction(refs, logs, true)
+        let mut table = self.stage_reftable_table(self.lock_reftable_stack()?, refs, logs)?;
+        table.publish(self)?;
+        table.finish(self, table.compact_after_append)?;
+        Ok(table.update_index)
     }
 
-    fn append_reftable_table_with_compaction(
-        &self,
-        mut refs: Vec<ReftableRefRecord>,
-        mut logs: Vec<ReftableLogRecord>,
-        auto_compact: bool,
-    ) -> Result<u64> {
+    fn lock_reftable_stack(&self) -> Result<ReftableListLock> {
         let reftable_dir = self.storage_dir.join("reftable");
         fs::create_dir_all(&reftable_dir)?;
-        let list_path = reftable_dir.join("tables.list");
-        let list_lock = self.acquire_reftable_list_lock(list_path.clone())?;
-        let mut table_names = self.reftable_table_names_from(&list_path)?;
+        self.acquire_reftable_list_lock(reftable_dir.join("tables.list"))
+    }
+
+    fn stage_reftable_table(
+        &self,
+        mut list_lock: ReftableListLock,
+        mut refs: Vec<ReftableRefRecord>,
+        mut logs: Vec<ReftableLogRecord>,
+    ) -> Result<StagedReftableTable> {
+        let mut table_names = self.reftable_table_names_from(&list_lock.list_path)?;
         let update_index = self.next_reftable_update_index(&table_names)?;
         for record in &mut refs {
             record.update_index = update_index;
@@ -2808,12 +2813,13 @@ impl FileRefStore {
             &logs,
             self.reftable_write_options,
         )?;
-        let table_path = reftable_dir.join(&table_name);
+        let table_path = self.storage_dir.join("reftable").join(&table_name);
         write_locked(
             &table_path,
             &bytes,
             self.reference_fsync.method_if_enabled(),
         )?;
+        list_lock.staged_table = Some(table_path.clone());
         self.apply_reftable_shared_file_mode(&table_path)?;
         table_names.push(table_name);
         let mut list = Vec::new();
@@ -2821,12 +2827,12 @@ impl FileRefStore {
             list.extend_from_slice(name.as_bytes());
             list.push(b'\n');
         }
-        list_lock.commit(&list, self.reference_fsync.method_if_enabled())?;
-        self.apply_reftable_shared_file_mode(&list_path)?;
-        if auto_compact && logs.is_empty() && table_names.len() > 6 {
-            self.auto_compact_reftable_stack()?;
-        }
-        Ok(update_index)
+        Ok(StagedReftableTable {
+            list_lock,
+            list,
+            update_index,
+            compact_after_append: logs.is_empty() && table_names.len() > 6,
+        })
     }
 
     pub fn compact_reftable_stack(&self) -> Result<()> {
@@ -2842,7 +2848,7 @@ impl FileRefStore {
     ) -> Result<()> {
         let reftable_dir = self.storage_dir.join("reftable");
         let list_path = reftable_dir.join("tables.list");
-        let list_lock = self.acquire_reftable_list_lock(list_path.clone())?;
+        let mut list_lock = self.acquire_reftable_list_lock(list_path.clone())?;
         let old_names = self.reftable_table_names_from(&list_path)?;
         if start >= end || end > old_names.len() {
             return Ok(());
@@ -3779,7 +3785,7 @@ impl FileRefStore {
         let reftable_dir = self.storage_dir.join("reftable");
         fs::create_dir_all(&reftable_dir)?;
         let list_path = reftable_dir.join("tables.list");
-        let list_lock = self.acquire_reftable_list_lock(list_path.clone())?;
+        let mut list_lock = self.acquire_reftable_list_lock(list_path.clone())?;
         let mut table_names = self.reftable_table_names_from(&list_path)?;
         let alloc_index = self.next_reftable_update_index(&table_names)?;
         for record in &mut refs {
@@ -4419,21 +4425,76 @@ impl<'a> FileRefTransaction<'a> {
             hook,
         } = self;
         let changes = coalesce_ref_changes(changes)?;
-        // Derive the `<old> <new> <refname>` lines the reference-transaction
-        // hook sees, in the same coalesced order the writes apply. This is the
-        // single place the hook is fed, so loose, packed, and symref updates all
-        // flow through one firing path (git's run_transaction_hook).
-        let hook_updates = hook.map(|_| hook_updates_for_changes(store.format, &changes));
-        if let (Some(hook), Some(updates)) = (hook, hook_updates.as_ref())
-            && hook.run(RefTransactionPhase::Preparing, updates)?
-        {
-            return Err(ref_transaction_hook_abort(RefTransactionPhase::Preparing));
-        }
-        if store.uses_reftable()? {
-            store.commit_reftable(changes)
+        let hooks = RefTransactionHooks {
+            hook,
+            updates: hook.map_or_else(Vec::new, |_| {
+                hook_updates_for_changes(store.format, &changes)
+            }),
+        };
+        let reftable = store.uses_reftable();
+        hooks.check(RefTransactionPhase::Preparing, || {
+            if matches!(reftable, Ok(true)) {
+                let _ = hooks.run(RefTransactionPhase::Aborted);
+            }
+        })?;
+        let maintenance = if reftable? {
+            let routed = store.route_reftable_changes(changes)?;
+            if hook.is_none() {
+                for (store, changes) in routed {
+                    let mut staged = store.stage_reftable_transaction(changes)?;
+                    staged.publish()?;
+                    staged.finish()?;
+                }
+                return Ok(());
+            }
+            // Hold every affected stack lock before offering the hook a veto.
+            let mut staged = routed
+                .into_iter()
+                .map(|(store, changes)| store.stage_reftable_transaction(changes))
+                .collect::<Result<Vec<_>>>()?;
+            let publish = hooks
+                .check(RefTransactionPhase::Prepared, || {})
+                .and_then(|()| {
+                    staged
+                        .iter_mut()
+                        .try_for_each(StagedReftableTransaction::publish)
+                });
+            if let Err(err) = publish {
+                drop(staged);
+                let _ = hooks.run(RefTransactionPhase::Aborted);
+                return Err(err);
+            }
+            staged
+                .into_iter()
+                .try_for_each(StagedReftableTransaction::finish)
         } else {
-            store.commit_loose_hooked(changes, hook, hook_updates.as_deref())
+            store.commit_loose_hooked(changes, &hooks)?;
+            Ok(())
+        };
+        // The refs have landed. Report Committed even if reftable maintenance fails.
+        let committed = hooks.run(RefTransactionPhase::Committed);
+        maintenance?;
+        committed.map(|_| ())
+    }
+}
+
+struct RefTransactionHooks<'a> {
+    hook: Option<&'a dyn ReferenceTransactionHook>,
+    updates: Vec<RefTransactionHookUpdate>,
+}
+
+impl RefTransactionHooks<'_> {
+    fn run(&self, phase: RefTransactionPhase) -> Result<bool> {
+        self.hook
+            .map_or(Ok(false), |hook| hook.run(phase, &self.updates))
+    }
+
+    fn check(&self, phase: RefTransactionPhase, on_veto: impl FnOnce()) -> Result<()> {
+        if self.run(phase)? {
+            on_veto();
+            return Err(ref_transaction_hook_abort(phase));
         }
+        Ok(())
     }
 }
 
@@ -4510,23 +4571,11 @@ fn hook_target_value(zero: &str, target: Option<&RefTarget>) -> String {
 }
 
 impl FileRefStore {
-    fn commit_reftable(&self, changes: Vec<CoalescedRefChange>) -> Result<()> {
-        let routed = self.route_reftable_changes(changes)?;
-        if routed.len() != 1 || routed[0].0.storage_dir != self.storage_dir {
-            for (store, changes) in routed {
-                store.commit_reftable_local(changes)?;
-            }
-            return Ok(());
-        }
-        let mut routed = routed;
-        if let Some((_, changes)) = routed.pop() {
-            self.commit_reftable_local(changes)
-        } else {
-            Ok(())
-        }
-    }
-
-    fn commit_reftable_local(&self, changes: Vec<CoalescedRefChange>) -> Result<()> {
+    fn stage_reftable_transaction(
+        self,
+        changes: Vec<CoalescedRefChange>,
+    ) -> Result<StagedReftableTransaction> {
+        let list_lock = self.lock_reftable_stack()?;
         // Capture HEAD's symref target only when there is a reflog to mirror.
         let has_reflogs = changes.iter().any(|change| {
             matches!(change, CoalescedRefChange::Update(update) if !update.reflog.is_empty())
@@ -4592,7 +4641,7 @@ impl FileRefStore {
                     // delete rather than appending a deletion reflog entry, so the
                     // returned OID is unused.
                     verify_delete_precondition(
-                        self,
+                        &self,
                         &delete.name,
                         current.as_ref(),
                         &delete.precondition,
@@ -4606,10 +4655,11 @@ impl FileRefStore {
                 }
             }
         }
-        if self.combine_reftable_logs || self.git_dir != self.common_dir {
-            let head_mirror = Self::head_reflog_mirror(head_branch.as_deref(), &reflogs);
-            reflogs.extend(head_mirror);
-            let log_records = reflogs
+        let head_mirror = Self::head_reflog_mirror(head_branch.as_deref(), &reflogs);
+        reflogs.extend(head_mirror);
+        let combined = self.combine_reftable_logs || self.git_dir != self.common_dir;
+        let log_records = if combined {
+            std::mem::take(&mut reflogs)
                 .into_iter()
                 .map(|(name, entry)| {
                     Ok(ReftableLogRecord {
@@ -4618,34 +4668,26 @@ impl FileRefStore {
                         value: ReftableLogValue::Update(self.reftable_update_from_reflog(&entry)?),
                     })
                 })
-                .collect::<Result<Vec<_>>>()?;
-            self.append_reftable_table_with_compaction(records, log_records, false)?;
-            for name in &delete_names {
-                self.remove_reflog_file(name);
-            }
-            // Shared stacks use the native combined ref+log transaction shape
-            // for update-ref and should auto-compact at the transaction
-            // boundary. Per-worktree stacks currently retain their append-only
-            // shape: compacting a two-table worktree stack here would collapse
-            // a geometric sequence Git leaves intact.
-            if self.storage_dir == self.shared_reftable_storage_dir() {
-                self.auto_compact_reftable_stack()?;
-            }
-            return Ok(());
-        }
-        self.append_reftable_records(records)?;
-        // Git unlinks logs/refs/<name> (pruning now-empty dirs) on delete; do
-        // this before appending update reflogs so a delete+recreate does not race
-        // the new ref's reflog file.
-        for name in &delete_names {
-            self.remove_reflog_file(name);
-        }
-        let head_mirror = Self::head_reflog_mirror(head_branch.as_deref(), &reflogs);
-        reflogs.extend(head_mirror);
-        for (name, entry) in reflogs {
-            self.append_reflog(&name, &entry)?;
-        }
-        Ok(())
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        let table = self.stage_reftable_table(list_lock, records, log_records)?;
+        // Combined shared stacks compact at the transaction boundary.
+        // Combined per-worktree stacks retain their append-only shape.
+        let auto_compact = if combined {
+            self.storage_dir == self.shared_reftable_storage_dir()
+        } else {
+            table.compact_after_append
+        };
+        Ok(StagedReftableTransaction {
+            store: self,
+            table,
+            auto_compact,
+            combined,
+            delete_names,
+            reflogs,
+        })
     }
 
     fn route_reftable_changes(
@@ -4680,14 +4722,13 @@ impl FileRefStore {
 
     /// Atomic, all-or-nothing commit for the loose-ref backend, firing the
     /// `reference-transaction` hook at `prepared` (after every ref is locked and
-    /// staged, before any rename) and `committed` (after every change lands).
+    /// staged, before any rename).
     /// A nonzero hook exit in the `prepared` phase rolls the staged changes back
     /// and surfaces the git-shaped abort error.
     fn commit_loose_hooked(
         &self,
         changes: Vec<CoalescedRefChange>,
-        hook: Option<&dyn ReferenceTransactionHook>,
-        hook_updates: Option<&[RefTransactionHookUpdate]>,
+        hooks: &RefTransactionHooks<'_>,
     ) -> Result<()> {
         // Capture HEAD's symref target only when there is a reflog to mirror.
         let has_reflogs = changes.iter().any(|change| {
@@ -5059,12 +5100,9 @@ impl FileRefStore {
         // git fires the `prepared` hook once every ref is locked, before any
         // value is renamed into place. A nonzero exit drops the staged lock
         // files (no on-disk change happened yet) and aborts.
-        if let (Some(hook), Some(updates)) = (hook, hook_updates)
-            && hook.run(RefTransactionPhase::Prepared, updates)?
-        {
-            release_pending_locks(&pending);
-            return Err(ref_transaction_hook_abort(RefTransactionPhase::Prepared));
-        }
+        hooks.check(RefTransactionPhase::Prepared, || {
+            release_pending_locks(&pending)
+        })?;
 
         // Apply each staged path change; on failure restore paths already
         // changed and drop the remaining lock files.
@@ -5101,13 +5139,7 @@ impl FileRefStore {
         let head_mirror = Self::head_reflog_mirror(head_branch.as_deref(), &reflogs);
         reflogs.extend(head_mirror);
         // All refs are durable; append reflogs last, matching git's ordering.
-        self.append_loose_reflogs(reflogs)?;
-        // git fires the `committed` hook once every ref change has landed. Its
-        // exit status is ignored — the transaction has already succeeded.
-        if let (Some(hook), Some(updates)) = (hook, hook_updates) {
-            hook.run(RefTransactionPhase::Committed, updates)?;
-        }
-        Ok(())
+        self.append_loose_reflogs(reflogs)
     }
 
     fn read_locked_ref_state(
@@ -5125,6 +5157,59 @@ impl FileRefStore {
             current,
             has_loose: loose.is_some(),
         })
+    }
+}
+
+struct StagedReftableTransaction {
+    store: FileRefStore,
+    table: StagedReftableTable,
+    auto_compact: bool,
+    combined: bool,
+    delete_names: Vec<String>,
+    reflogs: Vec<(String, ReflogEntry)>,
+}
+
+impl StagedReftableTransaction {
+    fn publish(&mut self) -> Result<()> {
+        self.table.publish(&self.store)
+    }
+
+    fn finish(self) -> Result<()> {
+        self.table
+            .finish(&self.store, !self.combined && self.auto_compact)?;
+        // Remove deleted refs' reflogs before appending any new entries.
+        for name in &self.delete_names {
+            self.store.remove_reflog_file(name);
+        }
+        if self.combined && self.auto_compact {
+            self.store.auto_compact_reftable_stack()?;
+        }
+        for (name, entry) in self.reflogs {
+            self.store.append_reflog(&name, &entry)?;
+        }
+        Ok(())
+    }
+}
+
+struct StagedReftableTable {
+    list_lock: ReftableListLock,
+    list: Vec<u8>,
+    update_index: u64,
+    compact_after_append: bool,
+}
+
+impl StagedReftableTable {
+    fn publish(&mut self, store: &FileRefStore) -> Result<()> {
+        self.list_lock
+            .commit(&self.list, store.reference_fsync.method_if_enabled())
+    }
+
+    fn finish(&self, store: &FileRefStore, auto_compact: bool) -> Result<()> {
+        store.apply_reftable_shared_file_mode(&self.list_lock.list_path)?;
+        if auto_compact {
+            store.auto_compact_reftable_stack()?;
+        }
+        Ok(())
     }
 }
 
@@ -5361,6 +5446,7 @@ struct ReftableListLock {
     list_path: PathBuf,
     lock_path: PathBuf,
     file: Option<fs::File>,
+    staged_table: Option<PathBuf>,
     active: bool,
 }
 
@@ -5378,6 +5464,7 @@ impl ReftableListLock {
                         list_path,
                         lock_path,
                         file: Some(file),
+                        staged_table: None,
                         active: true,
                     });
                 }
@@ -5412,7 +5499,7 @@ impl ReftableListLock {
         }
     }
 
-    fn commit(mut self, bytes: &[u8], fsync_method: Option<ReferenceFsyncMethod>) -> Result<()> {
+    fn commit(&mut self, bytes: &[u8], fsync_method: Option<ReferenceFsyncMethod>) -> Result<()> {
         let Some(mut file) = self.file.take() else {
             return Err(GitError::IoKind {
                 kind: std::io::ErrorKind::Other,
@@ -5434,6 +5521,9 @@ impl ReftableListLock {
 impl Drop for ReftableListLock {
     fn drop(&mut self) {
         if self.active {
+            if let Some(path) = self.staged_table.take() {
+                let _ = fs::remove_file(path);
+            }
             let _ = self.file.take();
             let _ = fs::remove_file(&self.lock_path);
         }
