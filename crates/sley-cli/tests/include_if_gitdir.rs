@@ -167,3 +167,73 @@ fn include_if_gitdir_uses_the_linked_worktree_git_dir() {
         );
     }
 }
+
+fn assert_gitdir_path_parity(condition: &str, symlink_home: bool) {
+    let fixture = HermeticRepo::new("include-if-gitdir-path");
+    let physical_home = fixture.mkdir("home").canonicalize().expect("physical home");
+    let project = fixture
+        .mkdir("home/project")
+        .canonicalize()
+        .expect("physical checkout");
+    let home = if symlink_home {
+        #[cfg(unix)]
+        {
+            let link = fixture.path().join("home-link");
+            std::os::unix::fs::symlink(&physical_home, &link).expect("symlink home");
+            link
+        }
+        #[cfg(not(unix))]
+        unreachable!("symlinked home tests require Unix")
+    } else {
+        physical_home
+    };
+
+    let git = oracle_git();
+    let init = ["init", "--quiet"];
+    assert_success(
+        &run(&mut command(git, &project, &home), &init),
+        "Git",
+        &init,
+    );
+    let conditions = format!("[includeIf \"{condition}\"]\n\tpath = included\n");
+    fixture.write_file("home/project/conditions", conditions.as_bytes());
+    fixture.write_file("home/project/included", b"[parity]\n\tincluded = yes\n");
+
+    let args = [
+        "config",
+        "--includes",
+        "--file",
+        "conditions",
+        "--get",
+        "parity.included",
+    ];
+    let oracle = run(&mut command(git, &project, &home), &args);
+    assert_success(&oracle, "Git", &args);
+    assert_eq!(oracle.stdout, b"yes\n");
+    assert!(oracle.stderr.is_empty());
+
+    let sley = run(&mut command(sley_bin!(), &project, &home), &args);
+    assert_eq!(sley, oracle, "CLI parity for {condition}");
+}
+
+#[test]
+fn include_if_gitdir_dot_relative() {
+    assert_gitdir_path_parity("gitdir:./.git", false);
+}
+
+#[test]
+fn include_if_gitdir_icase_dot_relative() {
+    assert_gitdir_path_parity("gitdir/i:./.GIT", false);
+}
+
+#[cfg(unix)]
+#[test]
+fn include_if_gitdir_symlinked_home() {
+    assert_gitdir_path_parity("gitdir:~/project/.git", true);
+}
+
+#[cfg(unix)]
+#[test]
+fn include_if_gitdir_icase_symlinked_home() {
+    assert_gitdir_path_parity("gitdir/i:~/PROJECT/.GIT", true);
+}
