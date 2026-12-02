@@ -4238,7 +4238,8 @@ pub enum RefTransactionPhase {
     Prepared,
     /// After every ref change has landed. The hook's exit status is ignored.
     Committed,
-    /// When a prepared transaction is rolled back. The exit status is ignored.
+    /// When a prepared transaction is rolled back, or when a reftable
+    /// transaction is vetoed at `preparing`. The exit status is ignored.
     Aborted,
 }
 
