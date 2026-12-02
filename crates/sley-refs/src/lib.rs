@@ -3575,10 +3575,10 @@ impl FileRefStore {
     /// rebase's finish step, which manages `logs/HEAD` itself). When the
     /// transaction explicitly updates `HEAD` it owns the HEAD reflog and nothing
     /// is mirrored.
-    fn head_reflog_mirror(
+    fn head_reflog_mirror<T: Clone>(
         head_branch: Option<&str>,
-        reflogs: &[(String, ReflogEntry)],
-    ) -> Vec<(String, ReflogEntry)> {
+        reflogs: &[(String, T)],
+    ) -> Vec<(String, T)> {
         let Some(head_branch) = head_branch else {
             return Vec::new();
         };
@@ -4637,24 +4637,12 @@ impl FileRefStore {
 
     fn stage_reftable_transaction(
         self,
-        changes: Vec<CoalescedRefChange>,
+        mut changes: Vec<CoalescedRefChange>,
     ) -> Result<StagedReftableTransaction> {
-        // Recheck the preconditions under the lock before staging any writes.
-        let list_lock = self.lock_reftable_stack()?;
-        self.verify_reftable_transaction(&changes)?;
-        // Capture HEAD's symref target only when there is a reflog to mirror.
-        let has_reflogs = changes.iter().any(|change| {
-            matches!(change, CoalescedRefChange::Update(update) if !update.reflog.is_empty())
-        });
-        let head_branch = if has_reflogs {
-            self.head_symref_target()
-        } else {
-            None
-        };
         let mut records = Vec::with_capacity(changes.len());
         let mut reflogs = Vec::new();
         let mut delete_names = Vec::new();
-        for change in changes {
+        for change in &mut changes {
             match change {
                 CoalescedRefChange::Update(update) => {
                     records.push(ReftableRefRecord {
@@ -4662,7 +4650,7 @@ impl FileRefStore {
                         update_index: 0,
                         value: reftable_value_from_ref_target(&update.new),
                     });
-                    for entry in update.reflog {
+                    for entry in std::mem::take(&mut update.reflog) {
                         reflogs.push((update.name.clone(), entry));
                     }
                 }
@@ -4672,27 +4660,40 @@ impl FileRefStore {
                         update_index: 0,
                         value: ReftableRefValue::Deletion,
                     });
-                    delete_names.push(delete.name);
+                    delete_names.push(delete.name.clone());
                 }
             }
         }
-        let head_mirror = Self::head_reflog_mirror(head_branch.as_deref(), &reflogs);
-        reflogs.extend(head_mirror);
         let combined = self.combine_reftable_logs || self.git_dir != self.common_dir;
-        let log_records = if combined {
+        // Validate combined logs before a busy stack can mask a malformed entry.
+        let mut combined_logs = if combined {
             std::mem::take(&mut reflogs)
                 .into_iter()
-                .map(|(name, entry)| {
-                    Ok(ReftableLogRecord {
-                        refname: name,
-                        update_index: 0,
-                        value: ReftableLogValue::Update(self.reftable_update_from_reflog(&entry)?),
-                    })
-                })
+                .map(|(name, entry)| Ok((name, self.reftable_update_from_reflog(&entry)?)))
                 .collect::<Result<Vec<_>>>()?
         } else {
             Vec::new()
         };
+        // Recheck the preconditions under the lock before staging any writes.
+        let list_lock = self.lock_reftable_stack()?;
+        self.verify_reftable_transaction(&changes)?;
+        // Take the HEAD snapshot under the lock, after log conversion.
+        if (!combined_logs.is_empty() || !reflogs.is_empty())
+            && let Some(head_branch) = self.head_symref_target()
+        {
+            let head_mirror = Self::head_reflog_mirror(Some(&head_branch), &combined_logs);
+            combined_logs.extend(head_mirror);
+            let head_mirror = Self::head_reflog_mirror(Some(&head_branch), &reflogs);
+            reflogs.extend(head_mirror);
+        }
+        let log_records = combined_logs
+            .into_iter()
+            .map(|(refname, update)| ReftableLogRecord {
+                refname,
+                update_index: 0,
+                value: ReftableLogValue::Update(update),
+            })
+            .collect();
         let table = self.stage_reftable_table(list_lock, records, log_records)?;
         // Combined shared stacks compact at the transaction boundary.
         // Combined per-worktree stacks retain their append-only shape.
