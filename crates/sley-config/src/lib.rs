@@ -993,14 +993,13 @@ fn gitdir_condition_matches(
     let expanded = expand_gitdir_pattern(pattern, base_dir);
     let mut pattern = normalize_separators(&expanded);
 
-    // A trailing slash means "match this directory and everything under it",
-    // i.e. an implicit `/**` suffix.
+    // Git appends `**` to a trailing slash, so the slash must match too.
     if pattern.ends_with('/') {
         pattern.push_str("**");
     }
     gitdir_match_targets(git_dir)
         .into_iter()
-        .any(|target| glob_match_dir(&pattern, &target, case_insensitive))
+        .any(|target| glob_match(&pattern, &target, case_insensitive))
 }
 
 // ---------------------------------------------------------------------------
@@ -1622,36 +1621,14 @@ fn onbranch_pattern_matches(pattern: &str, branch: &str) -> bool {
 /// `*`/`?` do not cross `/` and classes never match `/` (upstream
 /// `wildmatch` with `WM_PATHNAME`, verified against git 2.55: includeIf
 /// `onbranch:feature/*` does not match `feature/deep/x`). `**` crosses
-/// `/` boundaries including none. This plain form does NOT let `x/**`
-/// match bare `x` — oracle-verified for `includeIf "onbranch:main/"`,
-/// which must NOT match branch `main`.
+/// `/` boundaries including none. A pattern ending in `/**` still
+/// requires the slash, so `x/**` matches `x/child` but not bare `x`.
 fn glob_match(pattern: &str, text: &str, case_insensitive: bool) -> bool {
     let mut flags = sley_pathspec::WM_PATHNAME;
     if case_insensitive {
         flags |= sley_pathspec::WM_CASEFOLD;
     }
     sley_pathspec::wildmatch(pattern.as_bytes(), text.as_bytes(), flags)
-}
-
-/// Like [`glob_match`] but additionally lets `x/**` match bare `x`
-/// ("this directory and everything under it"). Oracle-verified for
-/// `includeIf "gitdir:<dir>/"`: the directory itself matches while a
-/// bare non-slash pattern (`<dir>` with no trailing slash) does not.
-fn glob_match_dir(pattern: &str, text: &str, case_insensitive: bool) -> bool {
-    if glob_match(pattern, text, case_insensitive) {
-        return true;
-    }
-    if let Some(prefix) = pattern.strip_suffix("/**") {
-        return !prefix.is_empty() && {
-            let (prefix, text) = if case_insensitive {
-                (prefix.to_lowercase(), text.to_lowercase())
-            } else {
-                (prefix.to_string(), text.to_string())
-            };
-            prefix == text
-        };
-    }
-    false
 }
 
 /// Character-level parser for the gitconfig file format.
@@ -3797,16 +3774,17 @@ mod tests {
         assert!(glob_match("a/**/b", "a/b", false));
         assert!(glob_match("a/**/b", "a/x/y/b", false));
         assert!(!glob_match("a/**/b", "a/xb", false));
-        // ...but `x/**` does NOT match bare `x` (oracle: includeIf
-        // "onbranch:main/" must not match branch `main`).
+        // The slash in a trailing `/**` is required.
         assert!(!glob_match("/home/**", "/home", false));
-        assert!(glob_match_dir("/home/**", "/home", false));
-        assert!(glob_match_dir("/home/**", "/home/user/.git", false));
-        assert!(!glob_match_dir("/home/*", "/home", false));
+        assert!(!glob_match("/Repo/.git/**", "/Repo/.git", false));
+        assert!(glob_match("/Repo/.git", "/Repo/.git", false));
+        assert!(glob_match("/Repo/**", "/Repo/.git", false));
+        assert!(!glob_match("/home/*", "/home", false));
         // Case-insensitive matching.
         assert!(glob_match("/Home/**", "/home/user/.git", true));
         assert!(!glob_match("/Home/**", "/home/user/.git", false));
-        assert!(glob_match_dir("/Home/**", "/home", true));
+        assert!(!glob_match("/rEPO/.gIT/**", "/Repo/.git", true));
+        assert!(glob_match("/rEPO/.gIT", "/Repo/.git", true));
     }
 
     #[test]

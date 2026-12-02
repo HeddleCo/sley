@@ -72,7 +72,7 @@ fn trace2_dispatch_config(cli_session: &session::CliSession) -> Result<GitConfig
         .as_deref()
         .and_then(|git_dir| common_git_dir_for_git_dir(git_dir).ok());
     let branch = git_dir.as_deref().and_then(repo_current_branch_name);
-    let context = sley_config::ConfigIncludeContext::new(common_git_dir.clone(), branch);
+    let context = sley_config::ConfigIncludeContext::new(git_dir, branch);
     let mut config = sley_config::load_pre_dispatch_config(common_git_dir.as_deref(), &context)?;
     let parameters = injected_config_parameters()?;
     sley_config::append_injected_config_sections_with_includes(

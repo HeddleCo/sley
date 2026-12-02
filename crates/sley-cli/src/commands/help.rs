@@ -866,7 +866,7 @@ fn config_value(cli_session: &crate::session::CliSession, key: &str) -> Result<O
     let common_git_dir = git_dir
         .as_ref()
         .and_then(|dir| common_git_dir_for_git_dir(dir).ok());
-    let context = ConfigIncludeContext::new(common_git_dir.clone(), None);
+    let context = ConfigIncludeContext::new(git_dir, None);
     let mut config = sley_config::load_pre_dispatch_config(common_git_dir.as_deref(), &context)
         .map_err(report_config_setup_error)?;
     let parameters = injected_config_parameters()?;
