@@ -214,6 +214,12 @@ impl Repo {
         assert_eq!(trace.lines().collect::<Vec<_>>(), expected);
     }
 
+    fn assert_hook_completions(&self, expected: &[&str]) {
+        let completed = fs::read_to_string(self.git_dir().join("hook-completions"))
+            .expect("the hook recorded its completed invocations");
+        assert_eq!(completed.lines().collect::<Vec<_>>(), expected);
+    }
+
     fn assert_denied(&self, operations: &[&str]) {
         let errors = fs::read_to_string(self.git_dir().join("hook-errors"))
             .expect("the prepared hook recorded the results of its operations");
@@ -237,7 +243,14 @@ impl Repo {
 
 impl Drop for Repo {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if let Err(err) = fs::remove_dir_all(&self.0) {
+            let message = format!("remove Windows test repository {}: {err}", self.0.display());
+            if std::thread::panicking() {
+                eprintln!("{message}");
+            } else {
+                panic!("{message}");
+            }
+        }
     }
 }
 
@@ -301,6 +314,7 @@ fn prepared_veto_releases_the_lock_for_the_next_transaction() {
 
     assert_prepared_veto(repo.update_with_hook(old, new));
     repo.assert_trace(&["preparing", "prepared", "aborted"]);
+    repo.assert_hook_completions(&["preparing 0", "prepared 1", "aborted 0"]);
     repo.assert_unlocked();
     assert_eq!(repo.list(), before);
     repo.assert_ref(old);
@@ -315,6 +329,14 @@ fn prepared_veto_releases_the_lock_for_the_next_transaction() {
         "preparing",
         "prepared",
         "committed",
+    ]);
+    repo.assert_hook_completions(&[
+        "preparing 0",
+        "prepared 1",
+        "aborted 0",
+        "preparing 0",
+        "prepared 0",
+        "committed 0",
     ]);
     repo.assert_unlocked();
 }

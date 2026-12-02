@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
 use std::io::{self, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 fn main() -> io::Result<ExitCode> {
@@ -15,9 +15,20 @@ fn main() -> io::Result<ExitCode> {
         .open(git_dir.join("hook-trace"))?;
     writeln!(trace, "{phase}")?;
 
-    if phase != "prepared" {
-        return Ok(ExitCode::SUCCESS);
-    }
+    let exit_code = if phase == "prepared" {
+        prepared(&git_dir)?
+    } else {
+        0
+    };
+    let mut completed = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(git_dir.join("hook-completions"))?;
+    writeln!(completed, "{phase} {exit_code}")?;
+    Ok(ExitCode::from(exit_code))
+}
+
+fn prepared(git_dir: &Path) -> io::Result<u8> {
     let request = fs::read_to_string(git_dir.join("hook-action"))?;
     let mut lines = request.lines();
     let action = lines.next().expect("prepared hook action");
@@ -51,5 +62,5 @@ fn main() -> io::Result<ExitCode> {
         _ => panic!("unknown prepared hook action {action}"),
     }
     fs::write(git_dir.join("hook-errors"), results)?;
-    Ok(ExitCode::from(exit_code))
+    Ok(exit_code)
 }
