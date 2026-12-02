@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use sley_core::{GitError, ObjectFormat, ObjectId, Result};
 use sley_refs::{
     FileRefStore, RefPrecondition, RefTarget, RefTransactionHookUpdate, RefTransactionPhase,
-    ReferenceTransactionHook,
+    ReferenceTransactionHook, ReflogEntry,
 };
 
 const EXISTING: &str = "refs/tags/z-existing";
@@ -633,6 +633,77 @@ fn reftable_hooked_stale_oid_fires_only_preparing() {
         assert!(matches!(error, GitError::Transaction(_)), "{error:?}");
         assert_eq!(lock.exists(), busy);
     }
+}
+
+#[test]
+fn reftable_stale_worktree_oid_precedes_busy_shared_lock() {
+    let repo = Repo::new("reftable");
+    let (old, new) = repo.seed();
+    let linked_git_dir = repo.add_worktree();
+    assert_git_success(repo.git(&["-C", "linked", "update-ref", LOCAL, &old.to_string()], ""));
+    let shared = repo.tables_list();
+    let worktree = linked_git_dir.join("reftable/tables.list");
+    let before = [&shared, &worktree].map(|list| fs::read(list).expect("read list"));
+    let shared_lock = shared.with_extension("list.lock");
+    fs::write(&shared_lock, b"other writer").expect("hold shared stack lock");
+
+    let store = FileRefStore::new_without_reference_backend_env(linked_git_dir, ObjectFormat::Sha1);
+    let hook = Recorder::default();
+    let mut tx = store.transaction().with_hook(&hook);
+    for (name, expected) in [(EXISTING, old), (LOCAL, new)] {
+        tx.update_to(
+            name,
+            RefTarget::Direct(new),
+            RefPrecondition::MustExistAndMatch(RefTarget::Direct(expected)),
+            None,
+        );
+    }
+    let error = tx.commit().expect_err("worktree expected OID is stale");
+    assert!(
+        matches!(&error, GitError::Transaction(message) if message.contains(LOCAL)),
+        "{error:?}"
+    );
+    assert_eq!(phases(&hook.trace.borrow()), ["preparing"]);
+    assert_eq!(
+        fs::read(shared_lock).expect("other writer keeps its lock"),
+        b"other writer"
+    );
+    assert!(!worktree.with_extension("list.lock").exists());
+    assert_eq!(
+        [&shared, &worktree].map(|list| fs::read(list).expect("read list")),
+        before
+    );
+}
+
+#[test]
+fn reftable_invalid_combined_reflog_precedes_busy_lock() {
+    let repo = Repo::new("reftable");
+    let (old, new) = repo.seed();
+    let list = repo.tables_list();
+    let before = fs::read(&list).expect("read list");
+    let lock = list.with_extension("list.lock");
+    fs::write(&lock, b"other writer").expect("hold stack lock");
+
+    let store = repo.store().with_reftable_combined_logs(true);
+    let mut tx = store.transaction();
+    tx.update_to(
+        EXISTING,
+        RefTarget::Direct(new),
+        RefPrecondition::MustExistAndMatch(RefTarget::Direct(old)),
+        Some(ReflogEntry {
+            old_oid: old,
+            new_oid: new,
+            committer: b"malformed committer".to_vec(),
+            message: b"update ref".to_vec(),
+        }),
+    );
+    let error = tx.commit().expect_err("invalid combined reflog");
+    assert!(matches!(error, GitError::InvalidFormat(_)), "{error:?}");
+    assert_eq!(
+        fs::read(lock).expect("other writer keeps its lock"),
+        b"other writer"
+    );
+    assert_eq!(fs::read(list).expect("read list"), before);
 }
 
 #[test]
