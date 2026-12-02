@@ -4467,7 +4467,16 @@ impl<'a> FileRefTransaction<'a> {
         } else {
             store.commit_loose_hooked(changes, &hooks)?;
         }
-        hooks.run(RefTransactionPhase::Committed).map(|_| ())
+        match hooks.run(RefTransactionPhase::Committed) {
+            Err(err) if reftable => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "reference-transaction hook failed in 'committed' phase: {err}"
+                );
+                Ok(())
+            }
+            result => result.map(|_| ()),
+        }
     }
 }
 
