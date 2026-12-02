@@ -5468,6 +5468,8 @@ impl Drop for DeleteLock {
 
 struct ReftableListLock {
     list_path: PathBuf,
+    #[cfg(windows)]
+    publish_destination: PathBuf,
     lock_path: PathBuf,
     file: Option<fs::File>,
     staged_table: Option<PathBuf>,
@@ -5476,6 +5478,8 @@ struct ReftableListLock {
 
 impl ReftableListLock {
     fn acquire(list_path: PathBuf, lock_path: PathBuf, timeout_millis: u64) -> Result<Self> {
+        #[cfg(windows)]
+        let publish_destination = reftable_windows::publish_destination(&list_path)?;
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(windows)]
@@ -5498,6 +5502,8 @@ impl ReftableListLock {
                 Ok(file) => {
                     return Ok(Self {
                         list_path,
+                        #[cfg(windows)]
+                        publish_destination,
                         lock_path,
                         file: Some(file),
                         staged_table: None,
@@ -5558,7 +5564,7 @@ impl ReftableListLock {
             });
         }
         #[cfg(windows)]
-        reftable_windows::publish(file, &self.list_path)?;
+        reftable_windows::publish(file, &self.publish_destination)?;
         #[cfg(not(windows))]
         {
             #[cfg(not(unix))]

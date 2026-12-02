@@ -1,9 +1,10 @@
+use std::ffi::OsString;
 use std::fs::File;
 use std::io;
 use std::mem::offset_of;
-use std::os::windows::ffi::OsStrExt as _;
+use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::windows::io::AsRawHandle as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -11,12 +12,30 @@ use windows_sys::Win32::Storage::FileSystem::{
     SetFileInformationByHandle,
 };
 
+pub(super) fn publish_destination(path: &Path) -> io::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    let name = path.as_os_str();
+    // Apply the same verbatim prefixes as std's Windows filesystem operations
+    // after normalization. The skipped prefix characters are all ASCII.
+    let (prefix, skip) = match name.as_encoded_bytes() {
+        [_, b':', b'\\', ..] => (r"\\?\", 0),
+        bytes if bytes.starts_with(br"\\?\") || bytes.starts_with(br"\??\") => return Ok(path),
+        bytes if bytes.starts_with(br"\\.\") => (r"\\?\", 4),
+        bytes if bytes.starts_with(br"\\") => (r"\\?\UNC\", 2),
+        _ => return Ok(path),
+    };
+    let verbatim: Vec<_> = prefix
+        .encode_utf16()
+        .chain(name.encode_wide().skip(skip))
+        .collect();
+    Ok(OsString::from_wide(&verbatim).into())
+}
+
 #[allow(unsafe_code)]
 pub(super) fn publish(file: &File, destination: &Path) -> io::Result<()> {
     const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 1;
     const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 2;
 
-    let destination = std::path::absolute(destination)?;
     let mut name: Vec<u16> = destination.as_os_str().encode_wide().collect();
     let invalid_name =
         |_| io::Error::new(io::ErrorKind::InvalidInput, "reftable list path too long");
