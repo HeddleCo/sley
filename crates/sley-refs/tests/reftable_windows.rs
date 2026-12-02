@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::fs;
 use std::io::Write as _;
+use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -313,6 +314,36 @@ fn no_hook_publishes_the_new_table() {
     );
     tx.commit()
         .expect("publish with no reference-transaction hook");
+    repo.assert_published(&before, new);
+    repo.assert_unlocked();
+}
+
+#[test]
+fn update_ref_publishes_tables_list_beyond_max_path() {
+    let shallow = Repo::new();
+    let (old, new) = shallow.seed();
+    let repo = Repo(shallow.0.join("a".repeat(120)).join("b".repeat(120)));
+    fs::create_dir_all(&repo.0).expect("create the deep checkout");
+    let git_dir = repo.git_dir();
+    fs::rename(shallow.git_dir(), &git_dir).expect("move the seeded repository into the checkout");
+    let list = repo.reftable_dir().join("tables.list");
+    assert!(list.as_os_str().encode_wide().count() > 260);
+    let before = repo.list();
+
+    // Keep the child process's working directory short while targeting the deep checkout.
+    command_succeeded(shallow.sley(
+        &[
+            "--git-dir",
+            git_dir.to_str().expect("test git directory is UTF-8"),
+            "--work-tree",
+            repo.0.to_str().expect("test worktree is UTF-8"),
+            "update-ref",
+            REF,
+            &new.to_string(),
+            &old.to_string(),
+        ],
+        b"",
+    ));
     repo.assert_published(&before, new);
     repo.assert_unlocked();
 }
