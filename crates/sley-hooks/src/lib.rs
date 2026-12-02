@@ -556,9 +556,9 @@ fn resolve_hook_git_dir(hook_env: &HookEnvironment) -> Option<PathBuf> {
 }
 
 fn hook_config(hook_env: &HookEnvironment) -> Vec<ScopedSection> {
-    let common_git_dir =
-        resolve_hook_git_dir(hook_env).map(|git_dir| repository_common_dir(&git_dir));
-    let context = sley_config::ConfigIncludeContext::new(common_git_dir.clone(), None);
+    let git_dir = resolve_hook_git_dir(hook_env);
+    let common_git_dir = git_dir.as_deref().map(repository_common_dir);
+    let context = sley_config::ConfigIncludeContext::new(git_dir, None);
     let mut out = Vec::new();
     if let Ok(config) = sley_config::load_pre_dispatch_config(None, &context) {
         out.extend(config.sections.into_iter().map(|section| ScopedSection {

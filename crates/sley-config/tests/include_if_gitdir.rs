@@ -24,7 +24,7 @@ impl Drop for TestDir {
     }
 }
 
-fn git(cwd: &Path) -> Command {
+fn git(cwd: &Path, home: &Path) -> Command {
     let mut command = Command::new("git");
     command
         .current_dir(cwd)
@@ -34,13 +34,21 @@ fn git(cwd: &Path) -> Command {
         .env_remove("GIT_CONFIG")
         .env_remove("GIT_CONFIG_COUNT")
         .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_TEMPLATE_DIR")
+        .env("HOME", home)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", cwd.join("missing-global-config"));
     command
 }
 
+fn git_output(command: &mut Command) -> Output {
+    command
+        .output()
+        .expect("Git is required for includeIf.gitdir parity tests. Install it and put it on PATH")
+}
+
 fn git_ok(command: &mut Command) -> Output {
-    let output = command.output().expect("run Git");
+    let output = git_output(command);
     assert!(
         output.status.success(),
         "Git setup failed: {}",
@@ -49,8 +57,8 @@ fn git_ok(command: &mut Command) -> Output {
     output
 }
 
-fn absolute_git_dir(repo: &Path) -> PathBuf {
-    let output = git_ok(git(repo).args(["rev-parse", "--absolute-git-dir"]));
+fn absolute_git_dir(command: &mut Command) -> PathBuf {
+    let output = git_ok(command.args(["rev-parse", "--absolute-git-dir"]));
     PathBuf::from(
         String::from_utf8(output.stdout)
             .expect("UTF-8 Git directory")
@@ -61,9 +69,12 @@ fn absolute_git_dir(repo: &Path) -> PathBuf {
 #[test]
 fn include_if_gitdir_matches_git() {
     let fixture = TestDir::new();
+    let home = fixture.0.join("home");
+    fs::create_dir(&home).expect("create isolated Git home");
+    let git = |cwd: &Path| git(cwd, &home);
     let repo = fixture.0.join("Repo");
     git_ok(git(&fixture.0).args(["init", "--quiet"]).arg(&repo));
-    let git_dir = absolute_git_dir(&repo);
+    let git_dir = absolute_git_dir(&mut git(&repo));
     let git_dir_pattern = git_dir.to_str().expect("UTF-8 Git directory");
     let repo_pattern = git_dir_pattern
         .strip_suffix("/.git")
@@ -94,7 +105,7 @@ fn include_if_gitdir_matches_git() {
             .args(["worktree", "add", "--quiet", "--detach"])
             .arg(&worktree),
     );
-    let worktree_git_dir = absolute_git_dir(&worktree);
+    let worktree_git_dir = absolute_git_dir(&mut git(&worktree));
     let worktree_pattern = worktree_git_dir
         .to_str()
         .expect("UTF-8 worktree Git directory");
@@ -118,14 +129,14 @@ fn include_if_gitdir_matches_git() {
             )
             .expect("write conditional config");
             // Pass the gitdir explicitly so Git can see the symlink spelling in those rows.
-            let output = git(repo)
-                .arg("--git-dir")
-                .arg(git_dir)
-                .args(["config", "--includes", "--file"])
-                .arg(&config)
-                .args(["--get", "parity.included"])
-                .output()
-                .expect("read conditional include with Git");
+            let output = git_output(
+                git(repo)
+                    .arg("--git-dir")
+                    .arg(git_dir)
+                    .args(["config", "--includes", "--file"])
+                    .arg(&config)
+                    .args(["--get", "parity.included"]),
+            );
             let git_included = match output.status.code() {
                 Some(0) if output.stdout == b"yes\n" => true,
                 Some(1) if output.stdout.is_empty() && output.stderr.is_empty() => false,

@@ -173,7 +173,7 @@ fn read_repo_paths(cli_session: &crate::session::CliSession, key: &str) -> Resul
     let branch = git_dir
         .as_ref()
         .and_then(|dir| repo_current_branch_name(dir));
-    let context = ConfigIncludeContext::new(common_git_dir.clone(), branch);
+    let context = ConfigIncludeContext::new(git_dir, branch);
 
     let mut config = sley_config::load_pre_dispatch_config(common_git_dir.as_deref(), &context)
         .map_err(GitError::from)?;
