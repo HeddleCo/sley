@@ -37,6 +37,9 @@ fn prepared(git_dir: &Path) -> io::Result<u8> {
         .expect("prepared hook exit code")
         .parse()
         .expect("numeric exit code");
+    if action == "none" && exit_code == 1 {
+        std::process::exit(i32::from(exit_code));
+    }
     let lock = git_dir.join("reftable/tables.list.lock");
     let mut results = String::new();
     let mut record = |operation, result: io::Result<()>| {
