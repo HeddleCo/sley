@@ -4573,20 +4573,7 @@ fn hook_target_value(zero: &str, target: Option<&RefTarget>) -> String {
 }
 
 impl FileRefStore {
-    fn stage_reftable_transaction(
-        self,
-        changes: Vec<CoalescedRefChange>,
-    ) -> Result<StagedReftableTransaction> {
-        let list_lock = self.lock_reftable_stack()?;
-        // Capture HEAD's symref target only when there is a reflog to mirror.
-        let has_reflogs = changes.iter().any(|change| {
-            matches!(change, CoalescedRefChange::Update(update) if !update.reflog.is_empty())
-        });
-        let head_branch = if has_reflogs {
-            self.head_symref_target()
-        } else {
-            None
-        };
+    fn verify_reftable_transaction(&self, changes: &[CoalescedRefChange]) -> Result<()> {
         if changes
             .iter()
             .any(|change| matches!(change, CoalescedRefChange::Update(_)))
@@ -4603,20 +4590,17 @@ impl FileRefStore {
                 .into_iter()
                 .map(|reference| reference.name)
                 .collect::<BTreeSet<_>>();
-            for change in &changes {
+            for change in changes {
                 if let CoalescedRefChange::Update(update) = change {
                     names.insert(update.name.clone());
                 }
             }
-            for change in &changes {
+            for change in changes {
                 if let CoalescedRefChange::Update(update) = change {
                     check_ref_directory_conflict_in_names(&update.name, &names)?;
                 }
             }
         }
-        let mut records = Vec::with_capacity(changes.len());
-        let mut reflogs = Vec::new();
-        let mut delete_names = Vec::new();
         for change in changes {
             match change {
                 CoalescedRefChange::Update(update) => {
@@ -4628,6 +4612,48 @@ impl FileRefStore {
                             ));
                         }
                     }
+                }
+                CoalescedRefChange::Delete(delete) => {
+                    let current = self.read_ref(&delete.name)?;
+                    // Enforce the precondition; git unlinks logs/refs/<name> on
+                    // delete rather than appending a deletion reflog entry, so the
+                    // returned OID is unused.
+                    verify_delete_precondition(
+                        self,
+                        &delete.name,
+                        current.as_ref(),
+                        &delete.precondition,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_reftable_transaction(
+        self,
+        changes: Vec<CoalescedRefChange>,
+    ) -> Result<StagedReftableTransaction> {
+        // Preserve the pre-lock error precedence, then close the race with a
+        // writer that committed before we acquired the lock.
+        self.verify_reftable_transaction(&changes)?;
+        let list_lock = self.lock_reftable_stack()?;
+        self.verify_reftable_transaction(&changes)?;
+        // Capture HEAD's symref target only when there is a reflog to mirror.
+        let has_reflogs = changes.iter().any(|change| {
+            matches!(change, CoalescedRefChange::Update(update) if !update.reflog.is_empty())
+        });
+        let head_branch = if has_reflogs {
+            self.head_symref_target()
+        } else {
+            None
+        };
+        let mut records = Vec::with_capacity(changes.len());
+        let mut reflogs = Vec::new();
+        let mut delete_names = Vec::new();
+        for change in changes {
+            match change {
+                CoalescedRefChange::Update(update) => {
                     records.push(ReftableRefRecord {
                         name: update.name.clone(),
                         update_index: 0,
@@ -4638,16 +4664,6 @@ impl FileRefStore {
                     }
                 }
                 CoalescedRefChange::Delete(delete) => {
-                    let current = self.read_ref(&delete.name)?;
-                    // Enforce the precondition; git unlinks logs/refs/<name> on
-                    // delete rather than appending a deletion reflog entry, so the
-                    // returned OID is unused.
-                    verify_delete_precondition(
-                        &self,
-                        &delete.name,
-                        current.as_ref(),
-                        &delete.precondition,
-                    )?;
                     records.push(ReftableRefRecord {
                         name: delete.name.clone(),
                         update_index: 0,
