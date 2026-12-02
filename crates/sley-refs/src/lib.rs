@@ -5445,13 +5445,20 @@ struct ReftableListLock {
 
 impl ReftableListLock {
     fn acquire(list_path: PathBuf, lock_path: PathBuf, timeout_millis: u64) -> Result<Self> {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+
+            const FILE_SHARE_READ: u32 = 1;
+            const FILE_SHARE_WRITE: u32 = 2;
+            // Deny deletion and renaming while the lock handle is open.
+            options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+        }
         let start = SystemTime::now();
         loop {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
+            match options.open(&lock_path) {
                 Ok(file) => {
                     return Ok(Self {
                         list_path,
@@ -5493,7 +5500,7 @@ impl ReftableListLock {
     }
 
     fn commit(&mut self, bytes: &[u8], fsync_method: Option<ReferenceFsyncMethod>) -> Result<()> {
-        let Some(mut file) = self.file.take() else {
+        let Some(file) = self.file.as_mut() else {
             return Err(GitError::IoKind {
                 kind: std::io::ErrorKind::Other,
                 message: "reftable list lock is already closed".into(),
@@ -5502,11 +5509,23 @@ impl ReftableListLock {
         file.set_len(0)?;
         file.write_all(bytes)?;
         if let Some(method) = fsync_method {
-            sync_reference_file(&file, method)?;
+            sync_reference_file(file, method)?;
         }
-        drop(file);
+        #[cfg(unix)]
+        if !reftable_list_lock_matches(file, &self.lock_path)? {
+            return Err(GitError::IoKind {
+                kind: std::io::ErrorKind::Other,
+                message: format!(
+                    "reftable list lock was replaced: {}",
+                    self.lock_path.display()
+                ),
+            });
+        }
+        #[cfg(not(unix))]
+        drop(self.file.take());
         fs::rename(&self.lock_path, &self.list_path).map_err(GitError::from)?;
         self.active = false;
+        drop(self.file.take());
         Ok(())
     }
 }
@@ -5517,10 +5536,26 @@ impl Drop for ReftableListLock {
             if let Some(path) = self.staged_table.take() {
                 let _ = fs::remove_file(path);
             }
-            let _ = self.file.take();
+            #[cfg(unix)]
+            if !self.file.as_ref().is_some_and(|file| {
+                matches!(reftable_list_lock_matches(file, &self.lock_path), Ok(true))
+            }) {
+                return;
+            }
+            #[cfg(not(unix))]
+            drop(self.file.take());
             let _ = fs::remove_file(&self.lock_path);
         }
     }
+}
+
+#[cfg(unix)]
+fn reftable_list_lock_matches(file: &fs::File, path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let held = file.metadata()?;
+    let named = fs::symlink_metadata(path)?;
+    Ok((held.dev(), held.ino()) == (named.dev(), named.ino()))
 }
 
 fn checked_delete_oid(
