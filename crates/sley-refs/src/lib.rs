@@ -4438,7 +4438,8 @@ impl<'a> FileRefTransaction<'a> {
                 let _ = hooks.run(RefTransactionPhase::Aborted);
             }
         })?;
-        let maintenance = if reftable? {
+        let reftable = reftable?;
+        if reftable {
             let routed = store.route_reftable_changes(changes)?;
             if hook.is_none() {
                 for (store, changes) in routed {
@@ -4453,29 +4454,20 @@ impl<'a> FileRefTransaction<'a> {
                 .into_iter()
                 .map(|(store, changes)| store.stage_reftable_transaction(changes))
                 .collect::<Result<Vec<_>>>()?;
-            let publish = hooks
-                .check(RefTransactionPhase::Prepared, || {})
-                .and_then(|()| {
-                    staged
-                        .iter_mut()
-                        .try_for_each(StagedReftableTransaction::publish)
-                });
-            if let Err(err) = publish {
-                drop(staged);
+            hooks.check(RefTransactionPhase::Prepared, || {
+                staged.clear();
                 let _ = hooks.run(RefTransactionPhase::Aborted);
-                return Err(err);
-            }
+            })?;
+            staged
+                .iter_mut()
+                .try_for_each(StagedReftableTransaction::publish)?;
             staged
                 .into_iter()
-                .try_for_each(StagedReftableTransaction::finish)
+                .try_for_each(StagedReftableTransaction::finish)?;
         } else {
             store.commit_loose_hooked(changes, &hooks)?;
-            Ok(())
-        };
-        // The refs have landed. Report Committed even if reftable maintenance fails.
-        let committed = hooks.run(RefTransactionPhase::Committed);
-        maintenance?;
-        committed.map(|_| ())
+        }
+        hooks.run(RefTransactionPhase::Committed).map(|_| ())
     }
 }
 
