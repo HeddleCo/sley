@@ -4443,11 +4443,16 @@ impl<'a> FileRefTransaction<'a> {
             let routed = store.route_reftable_changes(changes)?;
             if hook.is_none() {
                 for (store, changes) in routed {
+                    store.verify_reftable_transaction(&changes)?;
                     let mut staged = store.stage_reftable_transaction(changes)?;
                     staged.publish()?;
                     staged.finish()?;
                 }
                 return Ok(());
+            }
+            // Check every stack before a busy lock can mask a stale ref.
+            for (store, changes) in &routed {
+                store.verify_reftable_transaction(changes)?;
             }
             // Hold every affected stack lock before offering the hook a veto.
             let mut staged = routed
@@ -4634,9 +4639,7 @@ impl FileRefStore {
         self,
         changes: Vec<CoalescedRefChange>,
     ) -> Result<StagedReftableTransaction> {
-        // Preserve the pre-lock error precedence, then close the race with a
-        // writer that committed before we acquired the lock.
-        self.verify_reftable_transaction(&changes)?;
+        // Recheck the preconditions under the lock before staging any writes.
         let list_lock = self.lock_reftable_stack()?;
         self.verify_reftable_transaction(&changes)?;
         // Capture HEAD's symref target only when there is a reflog to mirror.
