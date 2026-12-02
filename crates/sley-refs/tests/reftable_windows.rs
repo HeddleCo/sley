@@ -1,15 +1,21 @@
 #![cfg(windows)]
 
+use std::cell::RefCell;
 use std::fs;
 use std::io::Write as _;
+use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use sley_core::{ObjectFormat, ObjectId};
-use sley_refs::{FileRefStore, RefPrecondition, RefTarget};
+use sley_core::{GitError, ObjectFormat, ObjectId, Result};
+use sley_refs::{
+    FileRefStore, RefPrecondition, RefTarget, RefTransactionHookUpdate, RefTransactionPhase,
+    ReferenceTransactionHook,
+};
+use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 
 const REF: &str = "refs/tags/windows-lock-test";
 const FOREIGN_CONTENT: &str = "foreign-writer-lock-content";
@@ -137,6 +143,22 @@ impl Repo {
 
     fn list(&self) -> String {
         fs::read_to_string(self.reftable_dir().join("tables.list")).expect("read tables.list")
+    }
+
+    fn table_names(&self) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(self.reftable_dir())
+            .expect("read reftable directory")
+            .map(|entry| {
+                entry
+                    .expect("read directory entry")
+                    .file_name()
+                    .into_string()
+                    .expect("reftable file name is UTF-8")
+            })
+            .filter(|name| name.ends_with(".ref"))
+            .collect();
+        names.sort();
+        names
     }
 
     fn assert_published(&self, before: &str, new: ObjectId) {
@@ -293,6 +315,126 @@ fn no_hook_publishes_the_new_table() {
         .expect("publish with no reference-transaction hook");
     repo.assert_published(&before, new);
     repo.assert_unlocked();
+}
+
+struct ObserveHook<F>(F);
+
+impl<F: Fn(RefTransactionPhase)> ReferenceTransactionHook for ObserveHook<F> {
+    fn run(&self, phase: RefTransactionPhase, _: &[RefTransactionHookUpdate]) -> Result<bool> {
+        (self.0)(phase);
+        Ok(false)
+    }
+}
+
+#[test]
+fn publish_replaces_existing_list_with_the_exact_staged_list() {
+    let repo = Repo::new();
+    let (old, new) = repo.seed();
+    let before = repo.list();
+    let lock = repo.reftable_dir().join("tables.list.lock");
+    let replacement = repo.reftable_dir().join("foreign.lock");
+    fs::write(&replacement, FOREIGN_CONTENT).expect("stage another writer's list");
+    let expected_list = RefCell::new(None);
+    let block_path_rename = RefCell::new(None);
+    let hook = ObserveHook(|phase| {
+        if phase != RefTransactionPhase::Prepared {
+            return;
+        }
+        let staged = repo.table_names();
+        let mut added = staged
+            .iter()
+            .filter(|name| !before.lines().any(|old| old == *name));
+        let name = added.next().expect("transaction staged a table");
+        assert!(
+            added.next().is_none(),
+            "transaction staged exactly one table"
+        );
+        expected_list.replace(Some(format!("{before}{name}\n")));
+
+        // A write-only lock handle (as in d402fe38) lets this reader open
+        // without sharing DELETE. Hold it through publish to make the old
+        // close-then-path-rename fail even if no writer wins the race.
+        match fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&lock)
+        {
+            Ok(reader) => {
+                block_path_rename.replace(Some(reader));
+            }
+            Err(err) => assert_eq!(err.raw_os_error(), Some(ERROR_SHARING_VIOLATION)),
+        }
+        let err = fs::rename(&replacement, &lock).expect_err("held lock denies replacement");
+        assert!(matches!(
+            err.raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED)
+        ));
+    });
+    let store = repo.store();
+    let mut tx = store.transaction().with_hook(&hook);
+    tx.update_to(
+        REF,
+        RefTarget::Direct(new),
+        RefPrecondition::MustExistAndMatch(RefTarget::Direct(old)),
+        None,
+    );
+    let result = tx.commit();
+    drop(block_path_rename.into_inner());
+    assert_eq!(
+        repo.list(),
+        expected_list
+            .into_inner()
+            .expect("prepared built the expected list"),
+        "publish must replace the old list with exactly its own staged bytes: {result:?}"
+    );
+    result.expect("publish succeeds while the deny-share handle is live");
+    assert_eq!(
+        fs::read_to_string(replacement).expect("read foreign list"),
+        FOREIGN_CONTENT
+    );
+    repo.assert_ref(new);
+    repo.assert_unlocked();
+}
+
+#[test]
+fn failed_handle_rename_removes_the_lock_without_commit_or_abort() {
+    use RefTransactionPhase::{Prepared, Preparing};
+
+    let repo = Repo::new();
+    let (old, new) = repo.seed();
+    let list = repo.reftable_dir().join("tables.list");
+    let saved = list.with_file_name("tables.saved");
+    let before = repo.list();
+    let tables = repo.table_names();
+    let trace = RefCell::new(Vec::new());
+    let hook = ObserveHook(|phase| {
+        trace.borrow_mut().push(phase);
+        if phase == Prepared {
+            fs::rename(&list, &saved).expect("move the original list aside");
+            fs::create_dir(&list).expect("block the rename destination");
+            fs::write(list.join("sentinel"), b"occupies the directory").expect("block replacement");
+        }
+    });
+    let store = repo.store();
+    let mut tx = store.transaction().with_hook(&hook);
+    tx.update_to(
+        REF,
+        RefTarget::Direct(new),
+        RefPrecondition::MustExistAndMatch(RefTarget::Direct(old)),
+        None,
+    );
+    let error = tx
+        .commit()
+        .expect_err("a file cannot replace the destination directory");
+    assert!(matches!(error, GitError::IoKind { .. }), "{error:?}");
+    assert_eq!(*trace.borrow(), [Preparing, Prepared]);
+    repo.assert_unlocked();
+    assert_eq!(repo.table_names(), tables);
+    assert!(list.join("sentinel").is_file());
+    fs::remove_dir_all(&list).expect("unblock the rename destination");
+    fs::rename(saved, &list).expect("restore the original list");
+    assert_eq!(repo.list(), before);
+    repo.assert_ref(old);
 }
 
 #[test]

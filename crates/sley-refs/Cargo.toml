@@ -12,5 +12,21 @@ sley-config.workspace = true
 sley-core.workspace = true
 sley-formats.workspace = true
 
-[lints]
-workspace = true
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
+
+# Allow one audited Win32 call site to override the unsafe-code lint.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+redundant_clone = "deny"
+unused_peekable = "deny"
+iter_with_drain = "deny"
+suspicious_operation_groupings = "deny"
+large_stack_arrays = "deny"
+needless_collect = "deny"
+clone_on_copy = "allow"

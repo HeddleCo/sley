@@ -23,6 +23,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod branch;
 pub mod migration;
+#[cfg(windows)]
+mod reftable_windows;
 
 /// Match a refname component against Git's ref-filter wildcard rules.
 ///
@@ -5479,11 +5481,16 @@ impl ReftableListLock {
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt as _;
+            use windows_sys::Win32::Foundation::GENERIC_WRITE;
+            use windows_sys::Win32::Storage::FileSystem::{
+                DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            };
 
-            const FILE_SHARE_READ: u32 = 1;
-            const FILE_SHARE_WRITE: u32 = 2;
-            // Deny deletion and renaming while the lock handle is open.
-            options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+            // DELETE lets this handle publish the file. The share mode
+            // denies DELETE access to other handles while we hold it.
+            options
+                .access_mode(GENERIC_WRITE | DELETE)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
         }
         let start = SystemTime::now();
         loop {
@@ -5550,9 +5557,14 @@ impl ReftableListLock {
                 ),
             });
         }
-        #[cfg(not(unix))]
-        drop(self.file.take());
-        fs::rename(&self.lock_path, &self.list_path).map_err(GitError::from)?;
+        #[cfg(windows)]
+        reftable_windows::publish(file, &self.list_path)?;
+        #[cfg(not(windows))]
+        {
+            #[cfg(not(unix))]
+            drop(self.file.take());
+            fs::rename(&self.lock_path, &self.list_path)?;
+        }
         self.active = false;
         drop(self.file.take());
         Ok(())
