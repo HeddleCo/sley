@@ -942,24 +942,12 @@ pub(crate) fn scan_pack_registry(
             )
         };
         // The trailer comes from the same descriptor that later serves reads.
-        // The stem binds MIDX-only packs, which have no individual index.
-        let stem_hash = stem
-            .to_str()
-            .and_then(|stem| stem.strip_prefix("pack-"))
-            .and_then(|hex| ObjectId::from_hex(format, hex).ok())
-            .ok_or_else(|| invalid_data(path, "pack name has no valid checksum".to_owned()))?;
         let mut raw = [0; 32];
         let raw = &mut raw[..format.raw_len()];
         file.seek(SeekFrom::End(-(raw.len() as i64)))
             .and_then(|_| file.read_exact(raw))
             .map_err(|source| open_error(path, source))?;
         let trailer = ObjectId::from_raw(format, raw)?;
-        if trailer != stem_hash {
-            return Err(invalid_data(
-                path,
-                format!("pack trailer {trailer} does not match name {stem_hash}"),
-            ));
-        }
         let pack = PinnedPack::from_sources(
             path.clone(),
             file,
@@ -967,16 +955,35 @@ pub(crate) fn scan_pack_registry(
             format,
             delta_base_cache_budget,
         )?;
-        if let Some(index) = pack.index()
-            && index.pack_checksum != trailer
-        {
-            return Err(invalid_data(
-                &idx,
-                format!(
-                    "index pack checksum {} does not match pack trailer {trailer}",
-                    index.pack_checksum
-                ),
-            ));
+        match pack.index() {
+            Some(index) if index.pack_checksum != trailer => {
+                return Err(invalid_data(
+                    &idx,
+                    format!(
+                        "index pack checksum {} does not match pack trailer {trailer}",
+                        index.pack_checksum
+                    ),
+                ));
+            }
+            Some(_) => {}
+            // MIDX offsets serve a pack without a usable index, so only its
+            // name binds it. JGit and older Git name indexed packs otherwise.
+            None if midx_stems.contains(stem.as_os_str()) => {
+                let stem_hash = stem
+                    .to_str()
+                    .and_then(|stem| stem.strip_prefix("pack-"))
+                    .and_then(|hex| ObjectId::from_hex(format, hex).ok())
+                    .ok_or_else(|| {
+                        invalid_data(path, "pack name has no valid checksum".to_owned())
+                    })?;
+                if trailer != stem_hash {
+                    return Err(invalid_data(
+                        path,
+                        format!("pack trailer {trailer} does not match name {stem_hash}"),
+                    ));
+                }
+            }
+            None => {}
         }
         by_stem.insert(stem, packs.len());
         packs.push(Arc::new(pack));

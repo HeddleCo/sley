@@ -87,6 +87,27 @@ fn r6_binding_refuses_a_mismatched_pack_and_index() {
 }
 
 #[test]
+fn r6b_binding_loads_a_jgit_named_pack_with_its_own_index() {
+    let store = Store::new("jgit-named-pack");
+    let first = blob("first jgit object");
+    let second = blob("second jgit object");
+    let pack = undeltified(&[&first, &second]);
+    // JGit and older Git name packs by a hash of the object list, not the trailer.
+    let stem = "pack-0123456789abcdef0123456789abcdef01234567";
+    assert_ne!(stem, format!("pack-{}", pack.checksum));
+    store.write(stem, &pack);
+
+    for (entry, object) in pack.entries.iter().zip([&first, &second]) {
+        let read = store
+            .db
+            .read_object(&entry.oid)
+            .expect("serve a pack whose own index binds its trailer");
+        assert_eq!(read.object_type, object.object_type);
+        assert_eq!(read.body, object.body);
+    }
+}
+
+#[test]
 fn r6_binding_refuses_a_mismatched_pack_named_by_midx_only() {
     use sley_pack::{MultiPackIndex, MultiPackIndexEntry};
 

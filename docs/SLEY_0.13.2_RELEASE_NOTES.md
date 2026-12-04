@@ -15,6 +15,6 @@ If a pack or its index cannot be opened, loading the pack store fails with a
 typed `PackOpenError`. It identifies the pack and the file that could not be
 opened, reports how many packs had loaded, preserves the operating system
 error, and suggests running `git repack` to consolidate packs.
-Loading also refuses a pack with a typed `PackOpenError` if its trailer checksum disagrees with its filename or its index.
+Loading also refuses a pack with a typed `PackOpenError` if its trailer checksum disagrees with its index, or, for a pack served only through a multi-pack index, with its filename.
 
 Pack and index formats remain compatible with existing repositories.
