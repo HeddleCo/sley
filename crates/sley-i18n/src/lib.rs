@@ -816,39 +816,91 @@ mod tests {
     }
 
     /// Subprocess launches for this test binary (sley#292).
+    ///
+    /// A fork inherits every fd open in the parent until the child execs. If
+    /// a sibling test forks while a launcher copy is open for writing, the
+    /// child holds that write fd and exec'ing the copy fails with ETXTBSY.
+    /// `LAUNCH_LOCK` orders the two: a copy holds the write side from open to
+    /// close, and a launch holds the read side from construction until its
+    /// `GuardedCommand` drops, which is after `spawn` has returned (the child
+    /// has exec'd and its CLOEXEC fds are closed).
     mod launch {
         use std::ffi::OsStr;
         use std::io;
         use std::ops::{Deref, DerefMut};
         use std::process::Command;
+        use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
+
+        static LAUNCH_LOCK: RwLock<()> = RwLock::new(());
 
         /// Held while a launcher copy is open for writing.
-        pub(super) struct CopyPermit(());
+        pub(super) struct CopyPermit {
+            _guard: RwLockWriteGuard<'static, ()>,
+        }
 
         impl CopyPermit {
             pub(super) fn acquire() -> Self {
-                Self(())
-            }
-        }
-
-        /// The only way this test module builds a subprocess.
-        pub(super) struct GuardedCommand {
-            command: Command,
-        }
-
-        impl GuardedCommand {
-            pub(super) fn new(program: impl AsRef<OsStr>) -> Self {
                 Self {
-                    command: Command::new(program),
+                    _guard: LAUNCH_LOCK.write().unwrap_or_else(PoisonError::into_inner),
                 }
             }
 
-            pub(super) fn try_new(program: impl AsRef<OsStr>) -> io::Result<Self> {
-                Ok(Self::new(program))
+            /// A launch made by the copy holder itself, still excluding every
+            /// other launch and copy.
+            pub(super) fn command(&self, program: impl AsRef<OsStr>) -> GuardedCommand<'_> {
+                GuardedCommand {
+                    command: Command::new(program),
+                    _permit: Permit::Exclusive { _copy: self },
+                }
             }
         }
 
-        impl Deref for GuardedCommand {
+        enum Permit<'a> {
+            Shared {
+                _guard: RwLockReadGuard<'static, ()>,
+            },
+            Exclusive {
+                _copy: &'a CopyPermit,
+            },
+        }
+
+        /// The only way this test module builds a subprocess. It cannot be
+        /// built without a `Permit`, and the `Command` is reachable only
+        /// through `Deref`, which borrows the value that owns the permit.
+        pub(super) struct GuardedCommand<'a> {
+            command: Command,
+            _permit: Permit<'a>,
+        }
+
+        impl GuardedCommand<'static> {
+            pub(super) fn new(program: impl AsRef<OsStr>) -> Self {
+                let guard = LAUNCH_LOCK.read().unwrap_or_else(PoisonError::into_inner);
+                Self::with_guard(program, guard)
+            }
+
+            pub(super) fn try_new(program: impl AsRef<OsStr>) -> io::Result<Self> {
+                let guard = match LAUNCH_LOCK.try_read() {
+                    Ok(guard) => guard,
+                    Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                    Err(TryLockError::WouldBlock) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "a launcher copy is open for writing",
+                        ));
+                    }
+                };
+                Ok(Self::with_guard(program, guard))
+            }
+
+            fn with_guard(program: impl AsRef<OsStr>, guard: RwLockReadGuard<'static, ()>) -> Self {
+                Self {
+                    command: Command::new(program),
+                    _permit: Permit::Shared { _guard: guard },
+                }
+            }
+        }
+
+        impl Deref for GuardedCommand<'_> {
             type Target = Command;
 
             fn deref(&self) -> &Command {
@@ -856,7 +908,7 @@ mod tests {
             }
         }
 
-        impl DerefMut for GuardedCommand {
+        impl DerefMut for GuardedCommand<'_> {
             fn deref_mut(&mut self) -> &mut Command {
                 &mut self.command
             }
@@ -1049,7 +1101,7 @@ mod tests {
         let path = env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
             .map_err(io::Error::other)?;
 
-        let probed = std::process::Command::new("sh")
+        let probed = launch::GuardedCommand::new("sh")
             .arg("-c")
             .arg(". \"$1\"; printf '%s\\n' \"$GIT_INTERNAL_GETTEXT_SH_SCHEME\"; gettext value")
             .arg("sh")
@@ -1059,7 +1111,7 @@ mod tests {
         assert!(probed.status.success());
         assert_eq!(probed.stdout, b"gnu\ngnu:value");
 
-        let fallback = std::process::Command::new("sh")
+        let fallback = launch::GuardedCommand::new("sh")
             .arg("-c")
             .arg("GIT_INTERNAL_GETTEXT_TEST_FALLBACKS=1; export GIT_INTERNAL_GETTEXT_TEST_FALLBACKS; . \"$1\"; printf '%s' \"$GIT_INTERNAL_GETTEXT_SH_SCHEME\"")
             .arg("sh")
@@ -1123,17 +1175,21 @@ mod tests {
     #[test]
     fn launcher_copy_is_text_file_busy_while_another_process_holds_its_write_fd() -> io::Result<()>
     {
-        use std::process::{Command, Stdio};
+        use std::process::Stdio;
 
         let temp = TestDir::new("etxtbsy-mechanism")?;
         let launcher = temp.path().join("launcher");
+        // The permit keeps every other launch out while this test holds the
+        // copy's write fd, so only the deliberate holder below inherits it.
+        let permit = launch::CopyPermit::acquire();
         let mut copy = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&launcher)?;
         io::copy(&mut fs::File::open(env::current_exe()?)?, &mut copy)?;
         set_mode(&launcher, 0o755)?;
-        let mut holder = Command::new("sh")
+        let mut holder = permit
+            .command("sh")
             .arg("-c")
             .arg("read line || :")
             .stdin(Stdio::piped())
@@ -1142,7 +1198,8 @@ mod tests {
             .spawn()?;
         drop(copy);
 
-        let busy = Command::new(&launcher)
+        let busy = permit
+            .command(&launcher)
             .arg("--list")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1167,7 +1224,8 @@ mod tests {
             "fd holder exited with {holder_status}"
         );
 
-        let released = Command::new(&launcher)
+        let released = permit
+            .command(&launcher)
             .arg("--list")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1262,11 +1320,14 @@ mod tests {
             if let Some(extension) = current_exe.extension() {
                 launcher.set_extension(extension);
             }
-            if fs::hard_link(&current_exe, &launcher).is_err() {
-                fs::copy(&current_exe, &launcher)?;
-                set_mode(&launcher, 0o755)?;
+            {
+                let _copy = launch::CopyPermit::acquire();
+                if fs::hard_link(&current_exe, &launcher).is_err() {
+                    fs::copy(&current_exe, &launcher)?;
+                    set_mode(&launcher, 0o755)?;
+                }
             }
-            let child = std::process::Command::new(&launcher)
+            let child = launch::GuardedCommand::new(&launcher)
                 .arg("--exact")
                 .arg("tests::concurrent_processes_materialize_one_invariant_helper_generation")
                 .arg("--nocapture")
@@ -1376,7 +1437,7 @@ mod tests {
             }
         }
 
-        let output = std::process::Command::new(env::current_exe()?)
+        let output = launch::GuardedCommand::new(env::current_exe()?)
             .arg("--exact")
             .arg("tests::materialization_ignores_hostile_git_environments")
             .arg("--nocapture")
