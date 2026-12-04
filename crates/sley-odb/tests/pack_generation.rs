@@ -1,4 +1,4 @@
-use sley_core::ObjectFormat;
+use sley_core::{GitError, ObjectFormat};
 use sley_object::{EncodedObject, ObjectType};
 use sley_odb::{FileObjectDatabase, ObjectReader};
 use sley_pack::{PackFile, PackWrite};
@@ -26,6 +26,10 @@ impl Store {
         fs::write(self.pack_dir.join(format!("{name}.idx")), &pack.index).expect("write index");
     }
 
+    fn install(&self, pack: &PackWrite) -> sley_odb::PackInstallResult {
+        self.db.install_pack(pack).expect("install fixture pack")
+    }
+
     fn rename(&self, from: &str, to: &str) {
         for extension in ["pack", "idx"] {
             fs::rename(
@@ -51,6 +55,165 @@ fn undeltified(objects: &[&EncodedObject]) -> PackWrite {
     PackFile::write_undeltified(objects, FORMAT).expect("write undeltified fixture")
 }
 
+fn assert_pack_binding_error(error: GitError, pack_path: &std::path::Path, extension: &str) {
+    use std::error::Error;
+
+    let open = error
+        .source()
+        .and_then(Error::source)
+        .and_then(|source| source.downcast_ref::<sley_odb::PackOpenError>())
+        .unwrap_or_else(|| panic!("expected a typed pack binding error, got {error:?}"));
+    assert_eq!(open.pack_path, pack_path);
+    assert_eq!(open.failed_path, pack_path.with_extension(extension));
+    assert_eq!(open.source.kind(), std::io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains(&*pack_path.to_string_lossy()));
+}
+
+#[test]
+fn r6_binding_refuses_a_mismatched_pack_and_index() {
+    let store = Store::new("mismatched-pack-index");
+    let expected = undeltified(&[&blob("requested object")]);
+    let actual = undeltified(&[&blob("different object")]);
+    let stem = format!("pack-{}", actual.checksum);
+    store.write(&stem, &actual);
+    let pack_path = store.pack_dir.join(format!("{stem}.pack"));
+    fs::write(pack_path.with_extension("idx"), expected.index).expect("install mismatched index");
+
+    let error = store
+        .db
+        .read_object(&expected.entries[0].oid)
+        .expect_err("refuse the mismatched index instead of serving a different body");
+    assert_pack_binding_error(error, &pack_path, "idx");
+}
+
+#[test]
+fn r6_binding_refuses_a_mismatched_pack_named_by_midx_only() {
+    use sley_pack::{MultiPackIndex, MultiPackIndexEntry};
+
+    let store = Store::new("mismatched-midx-pack");
+    let expected = undeltified(&[&blob("requested object")]);
+    let actual = undeltified(&[&blob("different length object")]);
+    let stem = format!("pack-{}", expected.checksum);
+    let pack_path = store.pack_dir.join(format!("{stem}.pack"));
+    fs::write(&pack_path, actual.pack).expect("install pack with the wrong name");
+    let entry = &expected.entries[0];
+    let midx = MultiPackIndex::write(
+        FORMAT,
+        1,
+        &[format!("{stem}.idx")],
+        &[MultiPackIndexEntry {
+            oid: entry.oid,
+            pack_int_id: 0,
+            offset: entry.offset,
+            force_large_offset: false,
+        }],
+    )
+    .expect("write MIDX");
+    fs::write(store.pack_dir.join("multi-pack-index"), midx).expect("install MIDX");
+
+    let error = store
+        .db
+        .read_object_header(&entry.oid)
+        .expect_err("refuse the mismatched pack name instead of serving a different header");
+    assert_pack_binding_error(error, &pack_path, "pack");
+}
+
+#[cfg(unix)]
+#[test]
+fn r6_refresh_detects_same_tick_pack_replacement() {
+    let store = Store::new("same-tick-repack");
+    let original = undeltified(&[&blob("old object")]);
+    let target = blob("new object");
+    let replacement = undeltified(&[&target]);
+    let old = store.db.install_pack(&original).expect("install A");
+    let directory = fs::File::open(&store.pack_dir).expect("open pack directory");
+    let tick = directory.metadata().unwrap().modified().unwrap();
+    store
+        .db
+        .read_object(&original.entries[0].oid)
+        .expect("warm snapshot with A");
+
+    store.db.install_pack(&replacement).expect("install B");
+    fs::remove_file(old.pack_path).expect("remove pack A");
+    fs::remove_file(old.index_path).expect("remove index A");
+    directory
+        .set_modified(tick)
+        .expect("restore directory mtime");
+    assert_eq!(directory.metadata().unwrap().modified().unwrap(), tick);
+
+    let oid = replacement.entries[0].oid;
+    assert_eq!(
+        *store
+            .db
+            .read_object(&oid)
+            .expect("same-tick repack must discover B's object"),
+        target,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn r6_reuse_ignores_an_unreadable_unused_alternate() {
+    use sley_odb::{ObjectWriter, build_reachable_pack_with_reuse_stats};
+    use std::collections::HashSet;
+
+    let (store, _alternate, _, _) = store_with_unreadable_alternate("unused");
+    let local = blob("local loose object");
+    let oid = store
+        .db
+        .loose()
+        .write_object(local.clone())
+        .expect("write local blob");
+    let build = build_reachable_pack_with_reuse_stats(&store.db, FORMAT, [oid], &HashSet::new())
+        .expect("an unused unreadable alternate must not fail the transfer")
+        .expect("nonempty transfer");
+    assert_eq!(build.reuse.redeltified_entries, 1);
+    let parsed = PackFile::parse(&build.pack.pack, FORMAT).expect("read fresh pack");
+    assert_eq!(parsed.entries[0].object, local);
+}
+
+#[cfg(unix)]
+#[test]
+fn r6_reuse_preserves_typed_failure_for_a_required_alternate() {
+    use sley_odb::{PackOpenError, build_reachable_pack_with_reuse_stats};
+    use std::{collections::HashSet, error::Error};
+
+    let (store, _alternate, installed_path, oid) = store_with_unreadable_alternate("required");
+    let error = build_reachable_pack_with_reuse_stats(&store.db, FORMAT, [oid], &HashSet::new())
+        .expect_err("a transfer needing the unreadable pack must fail");
+    let open = error
+        .source()
+        .and_then(Error::source)
+        .and_then(|source| source.downcast_ref::<PackOpenError>())
+        .unwrap_or_else(|| panic!("expected the alternate's PackOpenError, got {error:?}"));
+    assert_eq!(open.pack_path, installed_path);
+    assert_eq!(open.source.kind(), std::io::ErrorKind::NotFound);
+}
+
+#[cfg(unix)]
+fn store_with_unreadable_alternate(label: &str) -> (Store, Store, PathBuf, sley_core::ObjectId) {
+    use std::os::unix::fs::symlink;
+
+    let mut store = Store::new(&format!("r6-{label}-local"));
+    let alternate = Store::new(&format!("r6-{label}-alternate"));
+    let pack = undeltified(&[&blob("object only in the alternate")]);
+    let installed = alternate
+        .db
+        .install_pack(&pack)
+        .expect("install alternate pack");
+    fs::remove_file(&installed.pack_path).expect("remove alternate payload");
+    symlink(alternate.pack_dir.join("missing"), &installed.pack_path).expect("break pack open");
+    let info = store.db.objects_dir().join("info");
+    fs::create_dir(&info).expect("create info directory");
+    fs::write(
+        info.join("alternates"),
+        format!("{}\n", alternate.db.objects_dir().display()),
+    )
+    .expect("configure alternate");
+    store.db = FileObjectDatabase::new(store.db.objects_dir(), FORMAT);
+    (store, alternate, installed.pack_path, pack.entries[0].oid)
+}
+
 #[cfg(unix)]
 fn assert_open_failure_rejects_snapshot(extension: &str) {
     use sley_core::NotFoundKind;
@@ -60,9 +223,9 @@ fn assert_open_failure_rejects_snapshot(extension: &str) {
     let store = Store::new(&format!("pinned-open-{extension}"));
     let healthy = blob("healthy object");
     let oid = healthy.object_id(FORMAT).expect("healthy object ID");
-    store.write("pack-healthy", &undeltified(&[&healthy]));
-    store.write("pack-broken", &undeltified(&[&blob("broken pack object")]));
-    let pack_path = store.pack_dir.join("pack-broken.pack");
+    let healthy_pack = store.install(&undeltified(&[&healthy]));
+    let broken_pack = store.install(&undeltified(&[&blob("broken pack object")]));
+    let pack_path = broken_pack.pack_path;
     // The healthy pack must be loaded first, even on a coarse-mtime filesystem.
     fs::File::open(&pack_path)
         .and_then(|file| file.set_modified(UNIX_EPOCH))
@@ -91,13 +254,13 @@ fn assert_open_failure_rejects_snapshot(extension: &str) {
     assert_eq!(source.kind(), os_error.kind());
     assert_eq!(source.to_string(), os_error.to_string());
     let message = error.to_string();
-    assert!(message.contains("pack-broken.pack"), "{message}");
+    assert!(message.contains(&*pack_path.to_string_lossy()), "{message}");
     assert!(message.contains("with 1 already loaded"), "{message}");
     assert!(message.contains(&os_error.to_string()), "{message}");
     assert!(message.contains("git repack"), "{message}");
 
-    for name in ["pack-broken.pack", "pack-broken.idx", "pack-healthy.pack"] {
-        fs::remove_file(store.pack_dir.join(name)).expect("remove pack fixture");
+    for path in [pack_path, broken_pack.index_path, healthy_pack.pack_path] {
+        fs::remove_file(path).expect("remove pack fixture");
     }
     let error = store
         .db
@@ -148,8 +311,8 @@ fn same_path_rename_keeps_original_offset_mapping() {
         "exercise the recycled offset"
     );
 
-    store.write("pack-A", &original);
-    store.write("pack-B", &undeltified(&[&switch]));
+    let original = store.install(&original);
+    store.install(&undeltified(&[&switch]));
     for warmup in [warm, switch] {
         let oid = warmup.object_id(FORMAT).expect("warmup id");
         assert_eq!(
@@ -160,7 +323,7 @@ fn same_path_rename_keeps_original_offset_mapping() {
     store.write("staged", &replacement);
     thread::scope(|scope| {
         scope
-            .spawn(|| store.rename("staged", "pack-A"))
+            .spawn(|| store.rename("staged", &original.pack_name))
             .join()
             .expect("replace A");
     });
@@ -182,8 +345,8 @@ fn pinned_header_memo_survives_unlink() {
     let store = Store::new("generation-header-memo");
     let memoized = blob("memoized header");
     let switch = blob("second pack");
-    store.write("pack-A", &undeltified(&[&memoized]));
-    store.write("pack-B", &undeltified(&[&switch]));
+    let original = store.install(&undeltified(&[&memoized]));
+    store.install(&undeltified(&[&switch]));
     let oid = memoized.object_id(FORMAT).expect("memoized id");
     let expected = store.db.read_object_header(&oid).expect("memoize header");
     assert_eq!(
@@ -194,7 +357,7 @@ fn pinned_header_memo_survives_unlink() {
         .db
         .read_object_header(&switch.object_id(FORMAT).expect("switch id"))
         .expect("read the second pack");
-    fs::remove_file(store.pack_dir.join("pack-A.pack")).expect("unlink the first pack");
+    fs::remove_file(original.pack_path).expect("unlink the first pack");
 
     assert_eq!(
         store
@@ -214,8 +377,8 @@ fn pinned_cold_header_survives_same_path_rename() {
     let unrelated = blob("replacement of a different length");
     let target_oid = target.object_id(FORMAT).expect("target id");
 
-    store.write("pack-A", &undeltified(&[&warm, &target]));
-    store.write("pack-B", &undeltified(&[&switch]));
+    let original = store.install(&undeltified(&[&warm, &target]));
+    store.install(&undeltified(&[&switch]));
     for warmup in [warm.clone(), switch] {
         store
             .db
@@ -223,7 +386,7 @@ fn pinned_cold_header_survives_same_path_rename() {
             .expect("warm the source");
     }
     store.write("staged", &undeltified(&[&warm, &unrelated, &target]));
-    store.rename("staged", "pack-A");
+    store.rename("staged", &original.pack_name);
     assert_eq!(
         store
             .db
@@ -264,7 +427,7 @@ fn pinned_midx_pack_survives_unlink_after_repack() {
     .expect("write old MIDX preferring A");
     fs::write(store.pack_dir.join("multi-pack-index"), midx).expect("install MIDX");
     let switch = blob("standalone pack");
-    store.write("pack-switch", &undeltified(&[&switch]));
+    store.install(&undeltified(&[&switch]));
     assert_eq!(*store.db.read_object(&warm_oid).expect("read warm A"), warm);
     store
         .db
@@ -273,10 +436,7 @@ fn pinned_midx_pack_survives_unlink_after_repack() {
 
     let replacement = undeltified(&[&target, &warm]);
     assert_ne!(replacement.checksum, original.checksum);
-    store.write(
-        &format!("pack-{}", replacement.checksum.to_hex()),
-        &replacement,
-    );
+    store.install(&replacement);
     fs::remove_file(original_path).expect("unlink repacked A");
     assert_eq!(
         *store

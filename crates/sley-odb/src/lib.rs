@@ -471,7 +471,7 @@ mod tests {
             })
             .collect();
         let pack = PackFile::write_undeltified_sha1(&objects).expect("write pack");
-        let pack_path = pack_dir.join("walk.pack");
+        let pack_path = pack_dir.join(format!("pack-{}.pack", pack.checksum));
         let pack_len = pack.pack.len();
         assert!(
             pack_len > 4 * 1024 * 1024,

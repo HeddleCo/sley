@@ -2382,6 +2382,101 @@ mod pack_reuse_tests {
         }
     }
 
+    #[test]
+    fn r6_crc_reuses_generic_bytes_with_v1_entries() {
+        let format = ObjectFormat::Sha1;
+        let blob = EncodedObject::new(ObjectType::Blob, b"v1 source entry".to_vec());
+        let pack = PackFile::write_undeltified_sha1(std::slice::from_ref(&blob)).unwrap();
+        let sidecar = PackIndex::write_v1(format, &pack.entries, &pack.checksum).unwrap();
+        let index = PackIndex::parse(&sidecar, format).unwrap();
+        assert_ne!(pack.entries[0].crc32, 0);
+        assert_eq!(index.entries[0].crc32, 0);
+        let oid = index.entries[0].oid;
+        let reader = CandidateReader {
+            objects: HashMap::from([(oid, Arc::new(blob))]),
+            candidates: vec![ReusablePackCandidate {
+                entries: index.entries,
+                ..reusable_candidate(&pack)
+            }],
+        };
+
+        let build = build_reachable_pack_with_reuse_stats(&reader, format, [oid], &HashSet::new())
+            .unwrap()
+            .expect("nonempty transfer");
+        assert!(
+            build.reuse.whole_pack,
+            "generic v1 entries must reuse the source pack"
+        );
+        assert_eq!(build.pack.pack, pack.pack);
+    }
+
+    #[test]
+    fn r6_crc_v1_sidecar_cannot_override_a_supplied_crc() {
+        let root = unique_temp_path(&env::temp_dir());
+        fs::create_dir(&root).expect("create pack directory");
+        let format = ObjectFormat::Sha1;
+        let blob = EncodedObject::new(ObjectType::Blob, b"legacy source entry".to_vec());
+        let pack = PackFile::write_undeltified_sha1(std::slice::from_ref(&blob)).unwrap();
+        let path = root.join("legacy.pack");
+        let mut candidate = file_candidate(&path, &pack);
+        let sidecar = PackIndex::write_v1(format, &pack.entries, &pack.checksum).unwrap();
+        fs::write(path.with_extension("idx"), sidecar).expect("install legacy v1 index");
+        candidate.entries[0].crc32 = if pack.entries[0].crc32 == 1 { 2 } else { 1 };
+        let oid = candidate.entries[0].oid;
+        let reader = CandidateReader {
+            objects: HashMap::from([(oid, Arc::new(blob))]),
+            candidates: vec![candidate],
+        };
+
+        let build = build_reachable_pack_with_reuse_stats(&reader, format, [oid], &HashSet::new())
+            .unwrap()
+            .expect("nonempty transfer");
+        fs::remove_dir_all(root).expect("remove pack directory");
+        assert_eq!(
+            build.reuse.verbatim_entries, 0,
+            "v1 sidecar must not hide a wrong candidate CRC"
+        );
+    }
+
+    #[test]
+    fn r6_crc_real_zero_v2_crc_is_checked() {
+        // Empty blob with seven empty nonfinal stored DEFLATE blocks. The ignored
+        // alignment bits make the packed entry's CRC32 exactly zero.
+        let entry = b"\x30\x78\x01\x58\x00\x00\xff\xff\x90\x00\x00\xff\xff\x90\x00\x00\xff\xff\x60\x00\x00\xff\xff\x10\x00\x00\xff\xff\x48\x00\x00\xff\xff\x28\x00\x00\xff\xff\x01\x00\x00\xff\xff\x00\x00\x00\x01";
+        let format = ObjectFormat::Sha1;
+        let mut bytes = b"PACK\0\0\0\x02\0\0\0\x01".to_vec();
+        bytes.extend_from_slice(entry);
+        let checksum = sley_core::digest_bytes(format, &bytes).unwrap();
+        bytes.extend_from_slice(checksum.as_bytes());
+        let index = PackIndex::write_v2_for_pack(&bytes, format).unwrap();
+        let index = PackIndex::parse(&index.index, format).unwrap();
+        assert_eq!(index.version, 2);
+        assert_eq!(index.entries[0].crc32, 0);
+        let oid = index.entries[0].oid;
+        let candidate = ReusablePackCandidate {
+            pack: Arc::from(bytes),
+            pack_path: None,
+            entries: index.entries,
+            pack_checksum: checksum,
+        };
+        let mut reader = CandidateReader {
+            objects: HashMap::from([(oid, Arc::new(EncodedObject::new(ObjectType::Blob, vec![])))]),
+            candidates: vec![candidate],
+        };
+        let build = build_reachable_pack_with_reuse_stats(&reader, format, [oid], &HashSet::new())
+            .unwrap()
+            .expect("nonempty transfer");
+        assert!(build.reuse.whole_pack, "zero is a valid v2 CRC");
+        reader.candidates[0].entries[0].crc32 = 1;
+        let build = build_reachable_pack_with_reuse_stats(&reader, format, [oid], &HashSet::new())
+            .unwrap()
+            .expect("nonempty transfer");
+        assert_eq!(
+            build.reuse.verbatim_entries, 0,
+            "v2 CRC provenance must be enforced"
+        );
+    }
+
     fn change_pack_byte(path: &Path, offset: u64, byte: u8) {
         let mut file = fs::OpenOptions::new()
             .write(true)
