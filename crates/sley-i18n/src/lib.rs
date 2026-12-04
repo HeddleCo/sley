@@ -815,15 +815,15 @@ mod tests {
         }
     }
 
-    /// Subprocess launches for this test binary (sley#292).
+    /// Every subprocess launch in this test module goes through `launch` to prevent ETXTBSY (sley#292).
     ///
     /// A fork inherits every fd open in the parent until the child execs. If
     /// a sibling test forks while a launcher copy is open for writing, the
     /// child holds that write fd and exec'ing the copy fails with ETXTBSY.
     /// `LAUNCH_LOCK` orders the two: a copy holds the write side from open to
     /// close, and a launch holds the read side from construction until its
-    /// `GuardedCommand` drops, which is after `spawn` has returned (the child
-    /// has exec'd and its CLOEXEC fds are closed).
+    /// `GuardedCommand` drops. When a read-side launch forks, the launcher's
+    /// write fd is absent from the parent's fd table and cannot be inherited.
     mod launch {
         use std::ffi::OsStr;
         use std::io;
@@ -847,6 +847,7 @@ mod tests {
 
             /// A launch made by the copy holder itself, still excluding every
             /// other launch and copy.
+            #[cfg(target_os = "linux")]
             pub(super) fn command(&self, program: impl AsRef<OsStr>) -> GuardedCommand<'_> {
                 GuardedCommand {
                     command: Command::new(program),
@@ -857,8 +858,9 @@ mod tests {
 
         enum Permit<'a> {
             Shared {
-                _guard: RwLockReadGuard<'static, ()>,
+                _guard: RwLockReadGuard<'a, ()>,
             },
+            #[cfg(target_os = "linux")]
             Exclusive {
                 _copy: &'a CopyPermit,
             },
@@ -924,8 +926,9 @@ mod tests {
     /// for writing, so a launch attempted during a copy must not proceed.
     #[test]
     fn launches_cannot_start_while_a_launcher_copy_is_open() -> io::Result<()> {
+        let current_exe = std::env::current_exe()?;
         let copy = launch::CopyPermit::acquire();
-        let during_copy = launch::GuardedCommand::try_new("true").map(drop);
+        let during_copy = launch::GuardedCommand::try_new(&current_exe).map(drop);
         drop(copy);
         match during_copy {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
@@ -937,7 +940,10 @@ mod tests {
             }
         }
 
-        let status = launch::GuardedCommand::new("true").status()?;
+        let status = launch::GuardedCommand::new(&current_exe)
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .status()?;
         assert!(
             status.success(),
             "a launch must proceed once the copy's guard drops: {status}"
