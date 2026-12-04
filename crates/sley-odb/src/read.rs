@@ -12,6 +12,7 @@
 //! alternates, followed by a refreshed loose probe; or, when a packed copy is corrupt,
 //! every redundant copy before the original error is reported.
 
+use crate::alternates::AlternateErrors;
 use crate::pack::verify_reads_enabled;
 use crate::registry::{PackLookup, PinnedPack};
 use crate::{FileObjectDatabase, ObjectReader, implied_empty_tree_object};
@@ -78,18 +79,20 @@ enum Stage {
     /// The registry-selected pack copy is being read.
     Primary { source: usize },
     /// No pack copy: alternates are being read, then loose storage is
-    /// re-probed. `first_error` is the earliest loose or alternate failure,
-    /// reported only if no remaining source supplies the object.
+    /// re-probed. `errors` holds the earliest loose or alternate failure
+    /// under the alternates policy, reported only if no remaining source
+    /// supplies the object.
     Alternates {
         remaining: VecDeque<Location>,
-        first_error: Option<GitError>,
+        errors: AlternateErrors,
     },
-    /// A copy was corrupt: try every redundant copy, ignoring their errors,
-    /// then report `error`. Search other packs in the same snapshot first.
+    /// A copy was corrupt: try every redundant copy, then report the copy's
+    /// error, which `errors` already holds as the first failure. Search other
+    /// packs in the same snapshot first.
     Redundant {
         packs: PackScan,
         alternates: Option<VecDeque<Location>>,
-        error: GitError,
+        errors: AlternateErrors,
     },
 }
 
@@ -227,11 +230,28 @@ impl<'a> Reader<'a> {
         Some(self.copy(store, oid, lookup))
     }
 
-    fn redundant_stage(exclude: usize, error: GitError) -> Stage {
+    fn redundant_stage(exclude: usize, oid: ObjectId, error: GitError) -> Stage {
         Stage::Redundant {
             packs: PackScan { next: 0, exclude },
             alternates: None,
-            error,
+            errors: AlternateErrors::after(oid, Some(error)),
+        }
+    }
+
+    /// A lookup's final outcome once every source was tried: the loose
+    /// retry, else the first remembered failure, else a plain miss.
+    fn conclude(
+        oid: ObjectId,
+        errors: &mut AlternateErrors,
+        retry: Result<Option<Arc<EncodedObject>>>,
+    ) -> Result<Next> {
+        let errors = std::mem::replace(errors, AlternateErrors::after(oid, None));
+        match errors.conclude(retry)? {
+            Some(object) => Ok(Next::Resolved(object)),
+            None => Err(GitError::object_not_found_in(
+                oid,
+                MissingObjectContext::Read,
+            )),
         }
     }
 
@@ -289,7 +309,7 @@ impl<'a> Reader<'a> {
     /// No packed copy: try loose storage, then the alternates.
     fn without_pack_copy(&mut self, store: usize, oid: ObjectId) -> Result<Start> {
         let db = self.store(store);
-        let first_error = match db.loose.read_object(&oid) {
+        let loose_error = match db.loose.read_object(&oid) {
             Ok(object) => return Ok(Start::Resolved(object)),
             Err(GitError::NotFound(_)) => None,
             Err(error) => Some(error),
@@ -299,7 +319,7 @@ impl<'a> Reader<'a> {
         }
         let mut stage = Stage::Alternates {
             remaining: self.alternate_locations(store, oid),
-            first_error,
+            errors: AlternateErrors::after(oid, loose_error),
         };
         Ok(match self.advance(store, oid, &mut stage)? {
             Next::Resolved(object) => Start::Resolved(object),
@@ -311,10 +331,7 @@ impl<'a> Reader<'a> {
     fn advance(&mut self, store: usize, oid: ObjectId, stage: &mut Stage) -> Result<Next> {
         match stage {
             Stage::Primary { .. } => Err(invariant("single-copy stage advanced")),
-            Stage::Alternates {
-                remaining,
-                first_error,
-            } => {
+            Stage::Alternates { remaining, errors } => {
                 if let Some(location) = remaining.pop_front() {
                     return Ok(Next::Attempt(location));
                 }
@@ -322,19 +339,17 @@ impl<'a> Reader<'a> {
                 // object loose after the loose cache was built.
                 let loose = &self.store(store).loose;
                 loose.invalidate_cache();
-                match loose.read_object(&oid) {
-                    Ok(object) => return Ok(Next::Resolved(object)),
-                    Err(GitError::NotFound(_)) => {}
-                    Err(error) => return Err(error),
-                }
-                Err(first_error.take().unwrap_or_else(|| {
-                    GitError::object_not_found_in(oid, MissingObjectContext::Read)
-                }))
+                let retry = match loose.read_object(&oid) {
+                    Ok(object) => Ok(Some(object)),
+                    Err(GitError::NotFound(_)) => Ok(None),
+                    Err(error) => Err(error),
+                };
+                Self::conclude(oid, errors, retry)
             }
             Stage::Redundant {
                 packs,
                 alternates,
-                error,
+                errors,
             } => {
                 if let Some(location) = self.next_pack_copy(store, oid, packs) {
                     return Ok(Next::Attempt(location));
@@ -343,10 +358,7 @@ impl<'a> Reader<'a> {
                     alternates.get_or_insert_with(|| self.alternate_locations(store, oid));
                 match alternates.pop_front() {
                     Some(location) => Ok(Next::Attempt(location)),
-                    None => Err(std::mem::replace(
-                        error,
-                        GitError::object_not_found_in(oid, MissingObjectContext::Read),
-                    )),
+                    None => Self::conclude(oid, errors, Ok(None)),
                 }
             }
         }
@@ -409,18 +421,15 @@ impl<'a> Reader<'a> {
                 if let Ok(object) = self.store(store).loose.read_object(&oid) {
                     return Ok(Next::Resolved(object));
                 }
-                lookup.stage = Self::redundant_stage(source, error);
+                lookup.stage = Self::redundant_stage(source, oid, error);
                 self.advance(store, oid, &mut lookup.stage)
             }
             // A broken alternate must not hide a healthy later one; its error
             // is still returned when no remaining source has the object.
-            Stage::Alternates { first_error, .. } => {
-                if !matches!(error, GitError::NotFound(_)) {
-                    first_error.get_or_insert(error);
-                }
+            Stage::Alternates { errors, .. } | Stage::Redundant { errors, .. } => {
+                errors.record(error);
                 self.advance(store, oid, &mut lookup.stage)
             }
-            stage => self.advance(store, oid, stage),
         }
     }
 
@@ -474,7 +483,7 @@ impl<'a> Reader<'a> {
         let lookup = Lookup {
             store,
             oid,
-            stage: Self::redundant_stage(source, error),
+            stage: Self::redundant_stage(source, oid, error),
         };
         self.queued.push(Some(lookup));
         Ok(DeltaChainBase::Location(Location::Queued(

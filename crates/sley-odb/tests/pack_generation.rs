@@ -279,20 +279,47 @@ fn r6_reuse_ignores_an_unreadable_unused_alternate() {
 
 #[cfg(unix)]
 #[test]
-fn r6_reuse_preserves_typed_failure_for_a_required_alternate() {
+fn r8_reuse_reads_a_vanished_required_alternate_pack_as_missing() {
+    use sley_core::NotFoundKind;
+    use sley_odb::build_reachable_pack_with_reuse_stats;
+    use std::collections::HashSet;
+
+    // A pack gone at open is a concurrent repack: skipped, as git does
+    // (ruling c-7411775224), so the object is reported missing.
+    let (store, _alternate, _, oid) = store_with_unreadable_alternate("required");
+    let error = build_reachable_pack_with_reuse_stats(&store.db, FORMAT, [oid], &HashSet::new())
+        .expect_err("a transfer needing the vanished pack must fail");
+    assert!(
+        matches!(&error, GitError::NotFound(NotFoundKind::Object { oid: missing, .. }) if *missing == oid),
+        "{error:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn r8_reuse_preserves_typed_failure_for_a_required_unbound_alternate() {
     use sley_odb::{PackOpenError, build_reachable_pack_with_reuse_stats};
     use std::{collections::HashSet, error::Error};
 
-    let (store, _alternate, installed_path, oid) = store_with_unreadable_alternate("required");
+    let (store, _alternate, installed_path, oid) = store_with_unreadable_alternate("unbound");
+    // Restore the payload, then make its index unparseable: a bind failure.
+    let payload = undeltified(&[&blob("object only in the alternate")]);
+    fs::remove_file(&installed_path).expect("remove dangling link");
+    fs::write(&installed_path, &payload.pack).expect("restore payload");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(installed_path.with_extension("idx"))
+        .and_then(|index| index.set_len(4))
+        .expect("truncate index");
     let error = build_reachable_pack_with_reuse_stats(&store.db, FORMAT, [oid], &HashSet::new())
-        .expect_err("a transfer needing the unreadable pack must fail");
+        .expect_err("a transfer needing the unbound pack must fail");
     let open = error
         .source()
         .and_then(Error::source)
         .and_then(|source| source.downcast_ref::<PackOpenError>())
         .unwrap_or_else(|| panic!("expected the alternate's PackOpenError, got {error:?}"));
     assert_eq!(open.pack_path, installed_path);
-    assert_eq!(open.source.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(open.source.kind(), std::io::ErrorKind::InvalidData);
 }
 
 #[cfg(unix)]

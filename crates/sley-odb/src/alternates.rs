@@ -1,0 +1,100 @@
+//! The one alternates-traversal policy (ruling c-7411775224).
+//!
+//! Every lookup that walks a store's alternates records their failures here:
+//!
+//! 1. A pack enumerated but gone at open (a concurrent repack, a dangling
+//!    pack) is skipped, as git does: it is not remembered. So is a store
+//!    that reports the looked-up object itself missing.
+//! 2. Any other failure, such as a pack that cannot be bound to its index, is
+//!    remembered (first error wins) and the walk continues.
+//! 3. A later source that supplies the object wins. Otherwise the remembered
+//!    error is returned, never a plain miss.
+//! 4. The loose retry after the walk wins if it finds the object; its failure
+//!    never replaces a remembered error.
+//!
+//! Objects are still served only from packs bound to their index: this only
+//! decides which failures stop a lookup.
+
+use crate::FileObjectDatabase;
+use crate::registry::PackOpenError;
+use sley_core::{GitError, NotFoundKind, ObjectId, Result};
+use std::io;
+
+/// Failures seen while a lookup walks its alternates.
+#[derive(Debug)]
+pub(crate) struct AlternateErrors {
+    oid: ObjectId,
+    first: Option<GitError>,
+}
+
+impl AlternateErrors {
+    /// Start a lookup of `oid` that may already have a failure from an
+    /// earlier source.
+    pub(crate) fn after(oid: ObjectId, first: Option<GitError>) -> Self {
+        Self { oid, first }
+    }
+
+    /// Record one source's failure under rules 1 and 2.
+    pub(crate) fn record(&mut self, error: GitError) {
+        if !self.is_absence(&error) {
+            self.first.get_or_insert(error);
+        }
+    }
+
+    /// A source that does not hold the object rather than one that is
+    /// damaged: it reports this object missing, or a pack listed in its
+    /// directory was gone at open. A missing delta base is not absence.
+    fn is_absence(&self, error: &GitError) -> bool {
+        match error {
+            GitError::NotFound(NotFoundKind::Object { oid, .. }) => *oid == self.oid,
+            GitError::Callback(callback) => callback
+                .downcast_ref::<PackOpenError>()
+                .is_some_and(|open| open.source.kind() == io::ErrorKind::NotFound),
+            _ => false,
+        }
+    }
+
+    /// The lookup's outcome once every alternate missed and the loose store
+    /// was re-probed (rules 3 and 4).
+    pub(crate) fn conclude<T>(self, retry: Result<Option<T>>) -> Result<Option<T>> {
+        match (retry, self.first) {
+            (Ok(Some(found)), _) => Ok(Some(found)),
+            (Ok(None), None) => Ok(None),
+            (Err(error), None) | (_, Some(error)) => Err(error),
+        }
+    }
+}
+
+impl FileObjectDatabase {
+    /// Walk the alternates in order with `probe` until one supplies the
+    /// object, recording each failure in `errors`.
+    pub(crate) fn search_alternates<T>(
+        &self,
+        errors: &mut AlternateErrors,
+        mut probe: impl FnMut(&Self) -> Result<Option<T>>,
+    ) -> Option<T> {
+        for alternate in self.alternate_stores() {
+            match probe(alternate) {
+                Ok(Some(found)) => return Some(found),
+                Ok(None) => {}
+                Err(error) => errors.record(error),
+            }
+        }
+        None
+    }
+
+    /// A whole lookup's alternate stage: walk the alternates with `probe`,
+    /// then run the loose `retry` and conclude under the policy.
+    pub(crate) fn find_in_alternates<T>(
+        &self,
+        oid: &ObjectId,
+        probe: impl FnMut(&Self) -> Result<Option<T>>,
+        retry: impl FnOnce() -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let mut errors = AlternateErrors::after(*oid, None);
+        if let Some(found) = self.search_alternates(&mut errors, probe) {
+            return Ok(Some(found));
+        }
+        errors.conclude(retry())
+    }
+}

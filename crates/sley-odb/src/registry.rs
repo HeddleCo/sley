@@ -436,16 +436,18 @@ impl ObjectPresenceChecker {
                 }
             }
         }
-        for alternate in self.db.alternate_stores() {
-            if alternate.contains(oid)? {
-                return Ok(true);
-            }
-        }
-        if !refresh_on_miss {
-            return Ok(false);
-        }
-        self.db.loose.invalidate_cache();
-        self.db.loose.exists(oid)
+        let found = self.db.find_in_alternates(
+            oid,
+            |alternate| alternate.contains(oid).map(|found| found.then_some(())),
+            || {
+                if !refresh_on_miss {
+                    return Ok(None);
+                }
+                self.db.loose.invalidate_cache();
+                self.db.loose.exists(oid).map(|found| found.then_some(()))
+            },
+        )?;
+        Ok(found.is_some())
     }
 }
 

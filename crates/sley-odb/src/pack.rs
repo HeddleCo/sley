@@ -14,6 +14,7 @@ use std::sync::Mutex;
 use std::sync::{Arc, OnceLock};
 use std::{env, fs};
 
+use crate::alternates::AlternateErrors;
 use crate::{ObjectReader, ObjectWriter, ReusablePackCandidate, implied_empty_tree_object};
 
 use crate::install::{ObjectPrefixResolution, ObjectStorageInfo};
@@ -686,15 +687,17 @@ impl FileObjectDatabase {
         if self.find_pack_containing(oid)?.is_some() {
             return Ok(true);
         }
-        for alternate in self.alternate_stores() {
-            if alternate.contains(oid)? {
-                return Ok(true);
-            }
-        }
-        // Reprepare-on-miss: a cached negative loose verdict may predate a
-        // sibling write. Drop it and exact-probe once before reporting absence.
-        self.loose.invalidate_cache();
-        self.loose.exists(oid)
+        let found = self.find_in_alternates(
+            oid,
+            |alternate| alternate.contains(oid).map(|found| found.then_some(())),
+            // Reprepare-on-miss: a cached negative loose verdict may predate a
+            // sibling write. Drop it and exact-probe once before reporting absence.
+            || {
+                self.loose.invalidate_cache();
+                self.loose.exists(oid).map(|found| found.then_some(()))
+            },
+        )?;
+        Ok(found.is_some())
     }
 
     pub fn object_ids(&self) -> Result<Vec<ObjectId>> {
@@ -719,21 +722,22 @@ impl FileObjectDatabase {
         if let Some(info) = self.packed_object_storage_info(oid)? {
             return Ok(Some(info));
         }
-        for alternate in self.alternate_stores() {
-            if let Some(info) = alternate.object_storage_info(oid)? {
-                return Ok(Some(info));
-            }
-        }
-        // Reprepare-on-miss: drop any stale negative loose cache and exact-probe
-        // once before reporting absence (see `read_object`).
-        self.loose.invalidate_cache();
-        if let Some(disk_size) = self.loose.disk_size(oid)? {
-            return Ok(Some(ObjectStorageInfo {
-                disk_size,
-                deltabase: ObjectId::null(self.format),
-            }));
-        }
-        Ok(None)
+        self.find_in_alternates(
+            oid,
+            |alternate| alternate.object_storage_info(oid),
+            // Reprepare-on-miss: drop any stale negative loose cache and
+            // exact-probe once before reporting absence (see `read_object`).
+            || {
+                self.loose.invalidate_cache();
+                Ok(self
+                    .loose
+                    .disk_size(oid)?
+                    .map(|disk_size| ObjectStorageInfo {
+                        disk_size,
+                        deltabase: ObjectId::null(self.format),
+                    }))
+            },
+        )
     }
 
     pub fn resolve_prefix(&self, prefix: &str) -> Result<ObjectPrefixResolution> {
@@ -853,32 +857,21 @@ impl FileObjectDatabase {
             Err(err) if first_error.is_none() => first_error = Some(err),
             Err(_) => {}
         }
-        for alternate in self.alternate_stores() {
-            match alternate.read_object_header_raw_with_context(oid, context, None) {
-                Ok(Some(header)) => return Ok(Some(header)),
-                Ok(None) => {}
-                Err(err) if first_error.is_none() => first_error = Some(err),
-                Err(_) => {}
-            }
+        let mut errors = AlternateErrors::after(*oid, first_error);
+        if let Some(header) = self.search_alternates(&mut errors, |alternate| {
+            alternate.read_object_header_raw_with_context(oid, context, None)
+        }) {
+            return Ok(Some(header));
         }
         // Reprepare-on-miss: discard any stale negative loose cache and retry an
         // exact path probe once before reporting absence (see `read_object`).
         self.loose.invalidate_cache();
-        match self.loose.read_header(oid) {
-            Ok(Some((object_type, size))) => {
-                return Ok(Some(sley_pack::PackObjectHeader::undeltified(
-                    object_type,
-                    size,
-                )));
-            }
-            Ok(None) => {}
-            Err(err) if first_error.is_none() => first_error = Some(err),
-            Err(_) => {}
-        }
-        if let Some(err) = first_error {
-            return Err(err);
-        }
-        Ok(None)
+        let retry = self.loose.read_header(oid).map(|header| {
+            header.map(|(object_type, size)| {
+                sley_pack::PackObjectHeader::undeltified(object_type, size)
+            })
+        });
+        errors.conclude(retry)
     }
 
     fn read_packed_object_header_at_lookup(
@@ -1205,14 +1198,21 @@ impl FileObjectDatabase {
         if self.freshen_packed_object(oid)? {
             return Ok(true);
         }
-        for alternate in self.alternate_stores() {
-            if alternate.freshen_existing_object(oid)? {
-                return Ok(true);
-            }
-        }
-        // A previous negative loose-cache probe may predate a sibling write.
-        self.loose.invalidate_cache();
-        self.freshen_loose_object(oid)
+        let freshened = self.find_in_alternates(
+            oid,
+            |alternate| {
+                alternate
+                    .freshen_existing_object(oid)
+                    .map(|found| found.then_some(()))
+            },
+            // A previous negative loose-cache probe may predate a sibling write.
+            || {
+                self.loose.invalidate_cache();
+                self.freshen_loose_object(oid)
+                    .map(|found| found.then_some(()))
+            },
+        )?;
+        Ok(freshened.is_some())
     }
 
     fn freshen_loose_object(&self, oid: &ObjectId) -> Result<bool> {
