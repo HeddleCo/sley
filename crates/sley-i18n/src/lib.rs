@@ -1041,6 +1041,71 @@ mod tests {
         Ok(())
     }
 
+    /// sley#292: the kernel condition behind the launcher's ETXTBSY. A fork
+    /// taken while the launcher copy is open for writing inherits that write
+    /// fd until the forked child execs. Here a held `sh` inherits a dup of the
+    /// copy's write fd as its stdout, so exec'ing the copy must fail with
+    /// ETXTBSY until that child exits, then succeed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn launcher_copy_is_text_file_busy_while_another_process_holds_its_write_fd() -> io::Result<()>
+    {
+        use std::process::{Command, Stdio};
+
+        let temp = TestDir::new("etxtbsy-mechanism")?;
+        let launcher = temp.path().join("launcher");
+        let mut copy = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&launcher)?;
+        io::copy(&mut fs::File::open(env::current_exe()?)?, &mut copy)?;
+        set_mode(&launcher, 0o755)?;
+        let mut holder = Command::new("sh")
+            .arg("-c")
+            .arg("read line || :")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(copy.try_clone()?))
+            .stderr(Stdio::null())
+            .spawn()?;
+        drop(copy);
+
+        let busy = Command::new(&launcher)
+            .arg("--list")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        let busy = match busy {
+            Ok(mut unexpected) => unexpected.wait().map(|status| Ok(status.to_string()))?,
+            Err(error) => Err(error),
+        };
+        drop(holder.stdin.take());
+        let holder_status = holder.wait()?;
+        match busy {
+            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {}
+            other => {
+                return Err(io::Error::other(format!(
+                    "exec of a launcher copy whose write fd another process holds must fail \
+                     with ETXTBSY; got {other:?}"
+                )));
+            }
+        }
+        assert!(
+            holder_status.success(),
+            "fd holder exited with {holder_status}"
+        );
+
+        let released = Command::new(&launcher)
+            .arg("--list")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        assert!(
+            released.success(),
+            "the launcher copy must exec once no process holds its write fd: {released}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn concurrent_processes_materialize_one_invariant_helper_generation() -> io::Result<()> {
         // Keep multiple executable identities while avoiding eight concurrent
