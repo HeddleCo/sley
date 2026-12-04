@@ -680,6 +680,39 @@ fn r10_reuse_discovery_fails_for_a_requested_unusable_pack_or_a_listing_failure(
             }
         }
     }
+    // r11 BLOCK 1 (ruling c-7413912188): the whole pack-write operation, not
+    // only discovery, fails with X's original error when the requested object
+    // lives only in X (truncated `.idx`, no MIDX), in the store itself or in
+    // an alternate.
+    for alternate in [false, true] {
+        let label = format!("operation alternate={alternate}");
+        let store = reuse_store(&root.0.join(&label), UnusablePack::TruncatedIdx, false);
+        let reader_dir = if alternate {
+            let local = root.0.join(format!("{label} local"));
+            configure_alternates(&local, &[&store.dir]);
+            local
+        } else {
+            store.dir.clone()
+        };
+        let db = FileObjectDatabase::new(&reader_dir, FORMAT);
+        let mut written = Vec::new();
+        let outcome = sley_odb::write_reachable_pack_with_reuse_stats_to_writer(
+            &db,
+            FORMAT,
+            [store.unusable_oid],
+            &HashSet::new(),
+            &mut written,
+        );
+        match outcome.as_ref().map_err(pack_open_error) {
+            Err(Some(open))
+                if open.pack_path == store.unusable_pack
+                    && open.failed_path == store.unusable_pack.with_extension("idx")
+                    && open.source.kind() == io::ErrorKind::InvalidData => {}
+            _ => failures.push(format!(
+                "{label}: want X's InvalidData error, got {outcome:?}"
+            )),
+        }
+    }
     assert!(failures.is_empty(), "{failures:#?}");
 
     // A pack directory that cannot be listed fails discovery.

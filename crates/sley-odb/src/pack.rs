@@ -6,7 +6,7 @@
 
 use sley_core::{GitError, MissingObjectContext, ObjectFormat, ObjectId, Result};
 use sley_object::{Commit, EncodedObject, ObjectType, Tag, TreeEntries};
-use sley_pack::{DeltaBase, PackIndex, PackIndexByteSource};
+use sley_pack::{DeltaBase, PackIndex};
 use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -111,23 +111,6 @@ pub struct Alternate {
 pub struct PartialClonePolicy {
     pub promisor_remote: Option<String>,
     pub allow_missing_promised_objects: bool,
-}
-
-#[cfg(feature = "mmap")]
-pub(crate) fn load_pack_index_data(
-    index_path: &Path,
-) -> std::io::Result<Arc<dyn PackIndexByteSource>> {
-    match sley_mmap::MappedFile::open_pack(index_path) {
-        Ok(mapped) => Ok(Arc::new(mapped)),
-        Err(_) => Ok(Arc::new(fs::read(index_path)?)),
-    }
-}
-
-#[cfg(not(feature = "mmap"))]
-pub(crate) fn load_pack_index_data(
-    index_path: &Path,
-) -> std::io::Result<Arc<dyn PackIndexByteSource>> {
-    Ok(Arc::new(fs::read(index_path)?))
 }
 
 /// Memory-capped LRU of recently decoded objects, shared across cloned handles,

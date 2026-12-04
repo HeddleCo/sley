@@ -1878,6 +1878,7 @@ version = "0.13.2"
 dependencies = [
  "crc32fast",
  "flate2",
+ "libc",
  "parking_lot",
  "sley-core",
  "sley-formats",

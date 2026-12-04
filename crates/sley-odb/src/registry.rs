@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::{env, fmt, fs, io};
 
 use crate::loose::collect_loose_object_ids;
-use crate::pack::{FileObjectDatabase, LruOffsetCache, load_pack_index_data};
+use crate::pack::{FileObjectDatabase, LruOffsetCache};
 
 /// A pack or its sidecar could not be opened or bound while loading the pack registry.
 /// The error is preserved in the source chain of the returned [`GitError`].
@@ -20,7 +20,7 @@ use crate::pack::{FileObjectDatabase, LruOffsetCache, load_pack_index_data};
 pub struct PackOpenError {
     /// Path of the pack being loaded.
     pub pack_path: PathBuf,
-    /// Path of the `.pack` or `.idx` that failed to open or validate.
+    /// Path of the `.pack`, `.idx` or `.rev` that failed to open or validate.
     pub failed_path: PathBuf,
     /// Number of packs successfully loaded into this snapshot before the failure.
     pub loaded_packs: usize,
@@ -76,10 +76,13 @@ enum PackPayload {
 impl PinnedPack {
     /// `index` is the parsed view of `index_bytes`; callers parse it so a
     /// sidecar that exists but does not parse is refused, never dropped.
+    /// `reverse` is the `.rev` bytes, read through [`open_pack_dir_file`]; a
+    /// `.rev` that does not parse or match is ignored, as in Git.
     fn from_sources(
         path: PathBuf,
         file: fs::File,
         index: Option<(Arc<dyn PackIndexByteSource>, PackIndexViewData)>,
+        reverse: Option<Arc<dyn PackIndexByteSource>>,
         format: ObjectFormat,
         delta_base_cache_budget: usize,
     ) -> Result<Self> {
@@ -99,9 +102,8 @@ impl PinnedPack {
             )?)
         };
         let (index_bytes, index) = index.unzip();
-        let reverse_index = index.as_ref().and_then(|index| {
-            let bytes = fs::read(path.with_extension("rev")).ok()?;
-            PackReverseIndex::parse(&bytes, format, index.count())
+        let reverse_index = index.as_ref().zip(reverse).and_then(|(index, bytes)| {
+            PackReverseIndex::parse(bytes.as_bytes(), format, index.count())
                 .ok()
                 .filter(|reverse| reverse.pack_checksum == index.pack_checksum)
         });
@@ -600,9 +602,12 @@ pub(crate) fn read_incremental_midx_chain(pack_dir: &Path) -> Result<Vec<String>
     let path = pack_dir
         .join("multi-pack-index.d")
         .join("multi-pack-index-chain");
-    let Ok(contents) = fs::read_to_string(path) else {
+    let mut contents = String::new();
+    let read = open_pack_dir_file(&path)
+        .and_then(|file| file.map_or(Ok(0), |mut file| file.read_to_string(&mut contents)));
+    if read.is_err() {
         return Ok(Vec::new());
-    };
+    }
     Ok(contents
         .lines()
         .map(str::trim)
@@ -1047,13 +1052,11 @@ fn bind_listed_pack(
     if !has_sidecar && !listed.midx_stems.contains(stem.as_os_str()) {
         return Ok(None);
     }
-    #[cfg(test)]
-    scan_hook::fire(path);
     // A pack unlinked since the listing (a concurrent repack) is skipped
     // alone; the rest of the snapshot still loads.
-    let mut file = match fs::File::open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+    let mut file = match open_pack_dir_file(path) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Ok(None),
         Err(source) => return Err(open_error(path, source)),
     };
     // A sidecar that exists must parse: only an absent one lets MIDX
@@ -1076,10 +1079,18 @@ fn bind_listed_pack(
         .and_then(|_| file.read_exact(raw))
         .map_err(|source| open_error(path, source))?;
     let trailer = ObjectId::from_raw(format, raw)?;
+    let reverse = match &index {
+        Some(_) => {
+            let rev = path.with_extension("rev");
+            read_pack_dir_file(&rev, None).map_err(|source| open_error(&rev, source))?
+        }
+        None => None,
+    };
     let pack = PinnedPack::from_sources(
         path.to_path_buf(),
         file,
         index,
+        reverse,
         format,
         delta_base_cache_budget,
     )?;
@@ -1114,34 +1125,69 @@ fn bind_listed_pack(
     Ok(Some((stem, pack)))
 }
 
-/// Read a pack's present `.idx` without ever opening anything but a regular
-/// file. `None` means the slot is empty (unlinked since the listing). Anything
-/// else at the path that does not resolve to a regular file, a dangling or
-/// looping symlink, a directory or a FIFO, is invalid data.
-pub(crate) fn read_sidecar(idx: &Path) -> io::Result<Option<Arc<dyn PackIndexByteSource>>> {
-    let unresolved = |err: io::Error| match fs::symlink_metadata(idx) {
+/// Open a pack-directory file (`.pack`, `.idx`, `.rev`, a MIDX layer or its
+/// chain) only if it is a regular file. `None` means the slot is empty: `lstat`
+/// finds nothing there. Anything else that does not resolve to a regular file
+/// (a dangling or looping symlink, a directory, a FIFO) is present but invalid,
+/// `InvalidData`. The open is non-blocking and the type is checked again on
+/// the opened handle, so a FIFO swapped in after the check is never waited on.
+pub(crate) fn open_pack_dir_file(path: &Path) -> io::Result<Option<fs::File>> {
+    let not_regular = || io::Error::new(io::ErrorKind::InvalidData, "not a regular file");
+    let unresolved = |err: io::Error| match fs::symlink_metadata(path) {
         Err(slot) if slot.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(slot) => Err(slot),
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("index path does not resolve to a file: {err}"),
+            format!("path does not resolve to a file: {err}"),
         )),
     };
-    match fs::metadata(idx) {
+    match fs::metadata(path) {
         Ok(metadata) if metadata.is_file() => {}
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "index is not a regular file",
-            ));
-        }
+        Ok(_) => return Err(not_regular()),
         Err(err) => return unresolved(err),
     }
-    match load_pack_index_data(idx) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => unresolved(err),
-        Err(err) => Err(err),
+    #[cfg(test)]
+    scan_hook::fire(path);
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return unresolved(err),
+        Err(err) => return Err(err),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(not_regular());
     }
+    Ok(Some(file))
+}
+
+/// Read a pack's `.idx` through [`open_pack_dir_file`]. With the `mmap`
+/// feature it is mapped when `sley-mmap` accepts it; otherwise it is read from
+/// the checked handle.
+pub(crate) fn read_sidecar(path: &Path) -> io::Result<Option<Arc<dyn PackIndexByteSource>>> {
+    read_pack_dir_file(path, Some(sley_mmap::MappedFile::open_pack))
+}
+
+type MapPackDirFile = fn(&Path) -> io::Result<sley_mmap::MappedFile>;
+
+fn read_pack_dir_file(
+    path: &Path,
+    map: Option<MapPackDirFile>,
+) -> io::Result<Option<Arc<dyn PackIndexByteSource>>> {
+    let Some(mut file) = open_pack_dir_file(path)? else {
+        return Ok(None);
+    };
+    #[cfg(feature = "mmap")]
+    if let Some(Ok(mapped)) = map.map(|map| map(path)) {
+        return Ok(Some(Arc::new(mapped)));
+    }
+    #[cfg(not(feature = "mmap"))]
+    let _ = map;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(Arc::new(bytes)))
 }
 
 /// A test-only callback the registry scan fires with the pack directory once
@@ -1180,7 +1226,9 @@ pub(crate) mod scan_hook {
 /// writer validates the caller's index entries against this descriptor and
 /// keeps it all the way through copy.
 pub(crate) fn load_reuse_candidate(path: &Path, format: ObjectFormat) -> Result<Arc<PinnedPack>> {
-    let file = fs::File::open(path)?;
+    let Some(file) = open_pack_dir_file(path)? else {
+        return Err(io::Error::from(io::ErrorKind::NotFound).into());
+    };
     let index = match read_sidecar(&path.with_extension("idx"))? {
         Some(bytes) => {
             let index = PackIndexViewData::parse_trusted_source_without_checksum(
@@ -1191,7 +1239,11 @@ pub(crate) fn load_reuse_candidate(path: &Path, format: ObjectFormat) -> Result<
         }
         None => None,
     };
-    PinnedPack::from_sources(path.to_path_buf(), file, index, format, 0).map(Arc::new)
+    let reverse = match &index {
+        Some(_) => read_pack_dir_file(&path.with_extension("rev"), None)?,
+        None => None,
+    };
+    PinnedPack::from_sources(path.to_path_buf(), file, index, reverse, format, 0).map(Arc::new)
 }
 
 fn load_midx_layers(pack_dir: &Path, format: ObjectFormat) -> Result<Vec<MidxLayer>> {
@@ -1230,15 +1282,10 @@ fn load_midx_layers(pack_dir: &Path, format: ObjectFormat) -> Result<Vec<MidxLay
 }
 
 fn load_midx_layer(path: &Path, format: ObjectFormat, monolithic: bool) -> Result<MidxLayer> {
-    #[cfg(feature = "mmap")]
-    let mapped = sley_mmap::MappedFile::open_multi_pack_index(path).ok();
-    #[cfg(feature = "mmap")]
-    let bytes: Arc<dyn PackIndexByteSource> = match mapped {
-        Some(mapped) => Arc::new(mapped),
-        None => Arc::new(fs::read(path)?),
+    let Some(bytes) = read_pack_dir_file(path, Some(sley_mmap::MappedFile::open_multi_pack_index))?
+    else {
+        return Err(io::Error::from(io::ErrorKind::NotFound).into());
     };
-    #[cfg(not(feature = "mmap"))]
-    let bytes: Arc<dyn PackIndexByteSource> = Arc::new(fs::read(path)?);
     let lookup = MultiPackIndexOidLookup::parse(Arc::clone(&bytes), format)?;
     Ok(MidxLayer {
         monolithic,
@@ -1521,5 +1568,434 @@ mod vanished_pack_tests {
             "healthy object has storage info"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+/// r11: every pack-directory file the snapshot and reuse paths open goes
+/// through [`open_pack_dir_file`]. A FIFO, directory or dangling link there is
+/// present but invalid, never a hang. Every cell is bounded: a blocked open is
+/// released by opening the FIFO's write end, and the cell fails.
+#[cfg(all(test, unix))]
+mod pack_dir_engine_tests {
+    use super::{PackOpenError, load_reuse_candidate, scan_hook};
+    use crate::FileObjectDatabase;
+    use crate::ObjectReader;
+    use crate::install::PackInstallResult;
+    use sley_core::{GitError, ObjectFormat};
+    use sley_object::{EncodedObject, ObjectType};
+    use sley_pack::{MultiPackIndex, MultiPackIndexEntry, PackFile, PackReverseIndex, PackWrite};
+    use std::error::Error;
+    use std::fs;
+    use std::io;
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const FORMAT: ObjectFormat = ObjectFormat::Sha1;
+
+    fn blob(body: &str) -> EncodedObject {
+        EncodedObject::new(ObjectType::Blob, body.as_bytes().to_vec())
+    }
+
+    fn mkfifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo {}", path.display());
+    }
+
+    /// Run `work` on its own thread. If it does not finish in time, open the
+    /// write end of each of `fifos` so a blocked open returns, and report the
+    /// hang.
+    fn bounded<T: Send + 'static>(
+        fifos: Vec<PathBuf>,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, String> {
+        let (sent, received) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sent.send(work());
+        });
+        match received.recv_timeout(Duration::from_secs(10)) {
+            Ok(value) => Ok(value),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("worker panicked".into()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                for fifo in fifos {
+                    std::thread::spawn(move || drop(fs::OpenOptions::new().write(true).open(fifo)));
+                }
+                Err("blocked on a FIFO".into())
+            }
+        }
+    }
+
+    /// `Ok` when `error` is present-but-invalid data at `failed`.
+    fn invalid_data_at(error: &GitError, failed: &Path) -> Result<(), String> {
+        let mut source = error.source();
+        while let Some(cause) = source {
+            if let Some(open) = cause.downcast_ref::<PackOpenError>() {
+                return if open.failed_path == failed
+                    && open.source.kind() == io::ErrorKind::InvalidData
+                {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "PackOpenError at {} kind {:?}, want InvalidData at {}",
+                        open.failed_path.display(),
+                        open.source.kind(),
+                        failed.display()
+                    ))
+                };
+            }
+            source = cause.source();
+        }
+        match error.io_kind() {
+            Some(io::ErrorKind::InvalidData) => Ok(()),
+            _ => Err(format!(
+                "{error:?}, want InvalidData at {}",
+                failed.display()
+            )),
+        }
+    }
+
+    /// A store with two packs: `target` holds the object every cell looks up,
+    /// `other` is the pack whose files a cell breaks.
+    struct Store {
+        objects_dir: PathBuf,
+        target: EncodedObject,
+        target_installed: PackInstallResult,
+        target_pack: PackWrite,
+        other: PackInstallResult,
+        other_pack: PackWrite,
+    }
+
+    impl Store {
+        fn new(label: &str) -> Self {
+            let objects_dir = crate::unique_temp_path(&std::env::temp_dir());
+            let db = FileObjectDatabase::new(&objects_dir, FORMAT);
+            let target = blob(&format!("looked up {label}"));
+            let target_pack = PackFile::write_undeltified(&[&target], FORMAT).expect("pack");
+            let other_pack =
+                PackFile::write_undeltified(&[&blob(&format!("other {label}"))], FORMAT)
+                    .expect("pack");
+            let target_installed = db.install_pack(&target_pack).expect("install target");
+            let other = db.install_pack(&other_pack).expect("install other");
+            Self {
+                objects_dir,
+                target,
+                target_installed,
+                target_pack,
+                other,
+                other_pack,
+            }
+        }
+
+        /// A monolithic MIDX over both packs.
+        fn install_midx(&self) {
+            let mut packs = [
+                (&self.target_installed.pack_name, &self.target_pack),
+                (&self.other.pack_name, &self.other_pack),
+            ];
+            packs.sort_by_key(|(name, _)| name.as_str());
+            let names: Vec<_> = packs
+                .iter()
+                .map(|(name, _)| format!("{name}.idx"))
+                .collect();
+            let mut entries: Vec<_> = (0u32..)
+                .zip(&packs)
+                .flat_map(|(id, (_, pack))| {
+                    pack.entries.iter().map(move |entry| MultiPackIndexEntry {
+                        oid: entry.oid,
+                        pack_int_id: id,
+                        offset: entry.offset,
+                        force_large_offset: false,
+                    })
+                })
+                .collect();
+            entries.sort_by_key(|entry| entry.oid);
+            let midx = MultiPackIndex::write(FORMAT, 1, &names, &entries).expect("write MIDX");
+            fs::write(self.objects_dir.join("pack/multi-pack-index"), midx).expect("MIDX");
+        }
+
+        fn rev_path(&self) -> PathBuf {
+            self.other.pack_path.with_extension("rev")
+        }
+
+        fn valid_rev(&self) -> Vec<u8> {
+            PackReverseIndex::write(FORMAT, &[0], &self.other_pack.checksum).expect("rev")
+        }
+
+        fn elsewhere(&self, name: &str, bytes: &[u8]) -> PathBuf {
+            let dir = self.objects_dir.join("elsewhere");
+            fs::create_dir_all(&dir).expect("elsewhere");
+            let path = dir.join(name);
+            fs::write(&path, bytes).expect("write elsewhere");
+            path
+        }
+
+        /// A cold exact lookup of `target`, which lives in the healthy pack.
+        fn cold_lookup(&self) -> sley_core::Result<Vec<u8>> {
+            let db = FileObjectDatabase::new(&self.objects_dir, FORMAT);
+            db.read_object(&self.target.object_id(FORMAT).expect("oid"))
+                .map(|object| object.body.clone())
+        }
+    }
+
+    impl Drop for Store {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.objects_dir);
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Slot {
+        Fifo,
+        Directory,
+        DanglingLink,
+        LinkToValid,
+    }
+
+    fn fill(store: &Store, path: &Path, slot: Slot, valid: &[u8]) {
+        let _ = fs::remove_file(path);
+        match slot {
+            Slot::Fifo => mkfifo(path),
+            Slot::Directory => fs::create_dir(path).expect("directory"),
+            Slot::DanglingLink => symlink(store.objects_dir.join("missing"), path).expect("link"),
+            Slot::LinkToValid => {
+                let name = path.file_name().expect("name").to_string_lossy();
+                symlink(store.elsewhere(&name, valid), path).expect("link");
+            }
+        }
+    }
+
+    /// The `.rev` read on a cold snapshot (registry.rs `.rev` at bind) goes
+    /// through the engine: a FIFO, directory or dangling link fails the
+    /// snapshot with InvalidData at the `.rev` without hanging, even for an
+    /// object in another pack. A link to a valid `.rev` or `.idx` binds.
+    #[test]
+    fn r11_a_non_regular_rev_fails_the_snapshot_and_a_linked_sidecar_binds() {
+        let mut failures = Vec::new();
+        for slot in [Slot::Fifo, Slot::Directory, Slot::DanglingLink] {
+            let store = Store::new(&format!("rev-{slot:?}"));
+            let rev = store.rev_path();
+            fill(&store, &rev, slot, &[]);
+            let objects_dir = store.objects_dir.clone();
+            let target = store.target.object_id(FORMAT).expect("oid");
+            let outcome = bounded(vec![rev.clone()], move || {
+                FileObjectDatabase::new(&objects_dir, FORMAT)
+                    .read_object(&target)
+                    .map(|_| ())
+            });
+            match outcome {
+                Ok(Err(error)) => {
+                    if let Err(why) = invalid_data_at(&error, &rev) {
+                        failures.push(format!(".rev {slot:?}: {why}"));
+                    }
+                }
+                Ok(Ok(())) => failures.push(format!(".rev {slot:?}: bound, want InvalidData")),
+                Err(why) => failures.push(format!(".rev {slot:?}: {why}")),
+            }
+        }
+
+        let store = Store::new("rev-link");
+        let rev = store.rev_path();
+        let valid = store.valid_rev();
+        fill(&store, &rev, Slot::LinkToValid, &valid);
+        let idx = store.other.index_path.clone();
+        let idx_bytes = fs::read(&idx).expect("idx");
+        fill(&store, &idx, Slot::LinkToValid, &idx_bytes);
+        match store.cold_lookup() {
+            Ok(body) if body == store.target.body => {}
+            other => failures.push(format!("linked .rev/.idx: lookup {other:?}")),
+        }
+        let db = FileObjectDatabase::new(&store.objects_dir, FORMAT);
+        match db.pack_snapshot(false) {
+            Ok(snapshot) => {
+                let bound = snapshot
+                    .packs
+                    .iter()
+                    .find(|pack| pack.path == store.other.pack_path);
+                match bound {
+                    Some(pack) if pack.index.is_some() && pack.reverse_index.is_some() => {}
+                    Some(pack) => failures.push(format!(
+                        "linked .rev/.idx: index {} reverse {}",
+                        pack.index.is_some(),
+                        pack.reverse_index.is_some()
+                    )),
+                    None => failures.push("linked .rev/.idx: pack not bound".into()),
+                }
+            }
+            Err(error) => failures.push(format!("linked .rev/.idx: snapshot {error:?}")),
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Swapped {
+        Pack,
+        Idx,
+        Rev,
+        Midx,
+    }
+
+    /// Each snapshot open checks the type on the opened handle: a FIFO
+    /// swapped in after the path was classified (the hook runs between the
+    /// check and the open) is InvalidData, never waited on.
+    #[test]
+    fn r11_a_fifo_swapped_in_at_open_is_invalid_data_not_a_hang() {
+        let mut failures = Vec::new();
+        for swapped in [Swapped::Pack, Swapped::Idx, Swapped::Rev, Swapped::Midx] {
+            let store = Store::new(&format!("swap-{swapped:?}"));
+            let pack_dir = store.objects_dir.join("pack");
+            fs::write(store.rev_path(), store.valid_rev()).expect("rev");
+            if matches!(swapped, Swapped::Midx) {
+                store.install_midx();
+            }
+            let victim = match swapped {
+                Swapped::Pack => store.other.pack_path.clone(),
+                Swapped::Idx => store.other.index_path.clone(),
+                Swapped::Rev => store.rev_path(),
+                Swapped::Midx => pack_dir.join("multi-pack-index"),
+            };
+            let objects_dir = store.objects_dir.clone();
+            // A pack's own index serves its objects ahead of the MIDX; the
+            // MIDX is surfaced on a miss, so that cell looks up an absent
+            // object.
+            let target = match swapped {
+                Swapped::Midx => blob("absent").object_id(FORMAT).expect("oid"),
+                _ => store.target.object_id(FORMAT).expect("oid"),
+            };
+            let fifo = victim.clone();
+            let outcome = bounded(vec![victim.clone()], move || {
+                let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+                let seen = std::rc::Rc::clone(&fired);
+                scan_hook::set(move |path| {
+                    if path == fifo && !seen.get() {
+                        seen.set(true);
+                        fs::remove_file(&fifo).expect("unlink before swap");
+                        mkfifo(&fifo);
+                    }
+                });
+                let result = FileObjectDatabase::new(&objects_dir, FORMAT)
+                    .read_object(&target)
+                    .map(|_| ());
+                scan_hook::clear();
+                (fired.get(), result)
+            });
+            match outcome {
+                Ok((false, _)) => failures.push(format!("{swapped:?}: open hook never fired")),
+                Ok((true, Err(error))) => {
+                    if let Err(why) = invalid_data_at(&error, &victim) {
+                        failures.push(format!("{swapped:?}: {why}"));
+                    }
+                }
+                Ok((true, Ok(()))) => {
+                    failures.push(format!("{swapped:?}: bound, want InvalidData"))
+                }
+                Err(why) => failures.push(format!("{swapped:?}: {why}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// load_reuse_candidate opens its `.pack` and `.rev` through the engine.
+    #[test]
+    fn r11_reuse_candidate_refuses_a_non_regular_pack_or_rev_and_follows_links() {
+        let mut failures = Vec::new();
+        for (what, slot) in [
+            ("pack", Slot::Fifo),
+            ("pack", Slot::Directory),
+            ("pack", Slot::DanglingLink),
+            ("rev", Slot::Fifo),
+            ("rev", Slot::Directory),
+            ("rev", Slot::DanglingLink),
+        ] {
+            let store = Store::new(&format!("reuse-{what}-{slot:?}"));
+            let pack = store.other.pack_path.clone();
+            let victim = pack.with_extension(what);
+            fill(&store, &victim, slot, &[]);
+            let outcome = bounded(vec![victim.clone()], move || {
+                load_reuse_candidate(&pack, FORMAT).map(|_| ())
+            });
+            match outcome {
+                Ok(Err(error)) => {
+                    if let Err(why) = invalid_data_at(&error, &victim) {
+                        failures.push(format!("{what} {slot:?}: {why}"));
+                    }
+                }
+                Ok(Ok(())) => failures.push(format!("{what} {slot:?}: loaded, want InvalidData")),
+                Err(why) => failures.push(format!("{what} {slot:?}: {why}")),
+            }
+        }
+        let store = Store::new("reuse-link");
+        let pack = store.other.pack_path.clone();
+        let pack_bytes = fs::read(&pack).expect("pack");
+        fill(&store, &pack, Slot::LinkToValid, &pack_bytes);
+        let valid = store.valid_rev();
+        fill(&store, &store.rev_path(), Slot::LinkToValid, &valid);
+        match load_reuse_candidate(&pack, FORMAT) {
+            Ok(candidate) if candidate.reverse_index.is_some() => {}
+            Ok(_) => failures.push("linked pack/.rev: no reverse index".into()),
+            Err(error) => failures.push(format!("linked pack/.rev: {error:?}")),
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// The MIDX layer reads go through the engine: a FIFO at the monolithic
+    /// MIDX or an incremental layer is InvalidData, and a FIFO chain file is
+    /// read as no chain, as an unreadable chain always was. None hangs. A
+    /// pack's own index serves its objects ahead of the MIDX, so each cell
+    /// looks up an indexed object (served) and an absent one (where the MIDX
+    /// load result surfaces).
+    #[test]
+    fn r11_a_fifo_at_a_midx_file_never_hangs() {
+        let mut failures = Vec::new();
+        for (what, relative) in [
+            ("monolithic", "multi-pack-index"),
+            ("chain", "multi-pack-index.d/multi-pack-index-chain"),
+            ("layer", "multi-pack-index.d/multi-pack-index-0000.midx"),
+        ] {
+            let store = Store::new(&format!("midx-{what}"));
+            let pack_dir = store.objects_dir.join("pack");
+            let fifo = pack_dir.join(relative);
+            fs::create_dir_all(pack_dir.join("multi-pack-index.d")).expect("midx dir");
+            if what == "layer" {
+                fs::write(
+                    pack_dir.join("multi-pack-index.d/multi-pack-index-chain"),
+                    "0000\n",
+                )
+                .expect("chain");
+            }
+            mkfifo(&fifo);
+            let objects_dir = store.objects_dir.clone();
+            let target = store.target.object_id(FORMAT).expect("oid");
+            let absent = blob("absent").object_id(FORMAT).expect("oid");
+            let outcome = bounded(vec![fifo.clone()], move || {
+                let db = FileObjectDatabase::new(&objects_dir, FORMAT);
+                let served = db.read_object(&target).map(|object| object.body.clone());
+                (served, db.read_object(&absent).map(|_| ()))
+            });
+            let (served, missed) = match outcome {
+                Ok(pair) => pair,
+                Err(why) => {
+                    failures.push(format!("{what}: {why}"));
+                    continue;
+                }
+            };
+            match served {
+                Ok(body) if body == store.target.body => {}
+                other => failures.push(format!("{what}: indexed lookup {other:?}")),
+            }
+            match (what, missed) {
+                ("chain", Err(GitError::NotFound(_))) => {}
+                ("monolithic" | "layer", Err(error)) => {
+                    if let Err(why) = invalid_data_at(&error, &fifo) {
+                        failures.push(format!("{what}: absent lookup {why}"));
+                    }
+                }
+                (_, other) => failures.push(format!("{what}: absent lookup {other:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

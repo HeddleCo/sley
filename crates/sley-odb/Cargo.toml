@@ -20,6 +20,10 @@ sley-mmap.workspace = true
 sley-object.workspace = true
 sley-pack = { path = "../sley-pack", version = "0.13.2", default-features = false } # inline: default-features override cant use workspace inherit
 
+[target.'cfg(unix)'.dependencies]
+# O_NONBLOCK for pack-directory opens, so a FIFO is never waited on.
+libc = "0.2.189"
+
 [features]
 default = ["zlib-rs"]
 # Default backend: zlib-rs (pure Rust, ~zlib-ng speed, no C). Forwarded to sley-pack.
