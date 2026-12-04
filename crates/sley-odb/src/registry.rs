@@ -39,8 +39,8 @@ impl RegisteredPack {
             index_bytes,
             format,
         )?);
-        *self.index.write() = Some(Arc::clone(&index));
-        Ok(index)
+        // The offset caches on this record belong to its first index snapshot.
+        Ok(Arc::clone(self.index.write().get_or_insert(index)))
     }
 }
 
@@ -96,22 +96,29 @@ pub(crate) struct PackLookup {
     pub(crate) pack: PathBuf,
     pub(crate) registered: Option<Arc<RegisteredPack>>,
     pub(crate) offset: u64,
+    pub(crate) checksum: ObjectId,
 }
 
 impl PackLookup {
-    pub(crate) fn from_registered(pack: Arc<RegisteredPack>, offset: u64) -> Self {
+    pub(crate) fn from_registered(
+        pack: Arc<RegisteredPack>,
+        offset: u64,
+        checksum: ObjectId,
+    ) -> Self {
         Self {
             pack: pack.pack.clone(),
             registered: Some(pack),
             offset,
+            checksum,
         }
     }
 
-    pub(crate) fn from_path(pack: PathBuf, offset: u64) -> Self {
+    pub(crate) fn from_path(pack: PathBuf, offset: u64, checksum: ObjectId) -> Self {
         Self {
             pack,
             registered: None,
             offset,
+            checksum,
         }
     }
 
@@ -123,10 +130,14 @@ impl PackLookup {
         &self,
         database: &FileObjectDatabase,
     ) -> Result<Arc<PackIndexViewData>> {
-        match &self.registered {
+        let index = match &self.registered {
             Some(pack) => pack.index(database.format),
             None => database.cached_pack_index(&self.pack.with_extension("idx")),
+        }?;
+        if index.pack_checksum != self.checksum {
+            return Err(GitError::not_found("pack index generation changed"));
         }
+        Ok(index)
     }
 
     pub(crate) fn delta_cache(
@@ -135,7 +146,7 @@ impl PackLookup {
     ) -> Option<Arc<Mutex<LruOffsetCache>>> {
         match &self.registered {
             Some(pack) => Some(Arc::clone(&pack.delta_cache)),
-            None => database.pack_delta_cache(&self.pack),
+            None => database.pack_delta_cache(&self.pack, self.checksum),
         }
     }
 
@@ -145,7 +156,7 @@ impl PackLookup {
     ) -> Option<PackHeaderTypeCache> {
         match &self.registered {
             Some(pack) => Some(Arc::clone(&pack.header_type_cache)),
-            None => database.pack_header_type_cache(&self.pack),
+            None => database.pack_header_type_cache(&self.pack, self.checksum),
         }
     }
 }

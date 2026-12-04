@@ -12,7 +12,9 @@
 //! alternates and a refreshed loose probe; or, when a packed copy is corrupt,
 //! every redundant copy before the original error is reported.
 
-use crate::pack::{LruOffsetCache, PackDeltaCacheAdapter, verify_reads_enabled};
+use crate::pack::{
+    LruOffsetCache, PackDeltaCacheAdapter, PackSource, stale_pack_lookup, verify_reads_enabled,
+};
 use crate::registry::PackLookup;
 use crate::{FileObjectDatabase, ObjectReader, implied_empty_tree_object};
 use sley_core::{GitError, MissingObjectContext, ObjectId, Result};
@@ -150,6 +152,9 @@ struct Reader<'a> {
     alternates: Vec<Option<FileObjectDatabase>>,
     /// Packs touched by this read; almost always one or two.
     sources: SmallVec<[Source; 2]>,
+    /// Pin the current source for successive OFS reads. A suspended REF
+    /// frame keeps its decoded entry and can reopen only its own generation.
+    active_pack: Option<(usize, Arc<PackSource>)>,
     /// Lookups queued for OFS-base recovery.
     queued: Vec<Option<Lookup>>,
 }
@@ -160,6 +165,7 @@ impl<'a> Reader<'a> {
             db,
             alternates: Vec::new(),
             sources: SmallVec::new(),
+            active_pack: None,
             queued: Vec::new(),
         }
     }
@@ -200,10 +206,11 @@ impl<'a> Reader<'a> {
 
     fn source(&mut self, store: usize, lookup: PackLookup) -> Location {
         let offset = lookup.offset;
-        let existing = self
-            .sources
-            .iter()
-            .position(|source| source.store == store && source.lookup.pack == lookup.pack);
+        let existing = self.sources.iter().position(|source| {
+            source.store == store
+                && source.lookup.pack == lookup.pack
+                && source.lookup.checksum == lookup.checksum
+        });
         let source = match existing {
             Some(source) => source,
             None => {
@@ -261,7 +268,7 @@ impl<'a> Reader<'a> {
                 continue;
             };
             if let Some(entry) = index.find(&oid) {
-                let lookup = PackLookup::from_path(pack_path, entry.offset);
+                let lookup = PackLookup::from_path(pack_path, entry.offset, index.pack_checksum);
                 return Ok(Some(self.copy(store, oid, lookup)));
             }
         }
@@ -422,10 +429,19 @@ impl<'a> Reader<'a> {
             return Ok(DeltaChainStep::Resolved(object));
         }
         let state = &self.sources[source];
+        if self
+            .active_pack
+            .as_ref()
+            .is_none_or(|(active, _)| *active != source)
+        {
+            self.active_pack = None;
+            let pack = self.store(state.store).cached_pack_source(&state.lookup)?;
+            self.active_pack = Some((source, pack));
+        }
         let store = state.store;
-        let pack = self
-            .store(store)
-            .cached_pack_source(state.lookup.pack_path())?;
+        let Some((_, pack)) = &self.active_pack else {
+            return Err(invariant("pack source without a descriptor"));
+        };
         let entry = pack.read_entry_at(offset)?;
         let base = match entry.base() {
             None => {
@@ -467,7 +483,7 @@ impl<'a> Reader<'a> {
     fn recover_lookup(&mut self, lookup: &mut Lookup, error: GitError) -> Result<Next> {
         let (store, oid) = (lookup.store, lookup.oid);
         match &mut lookup.stage {
-            Stage::Primary { .. } if matches!(error, GitError::NotFound(_)) => {
+            Stage::Primary { .. } if stale_pack_lookup(&error) => {
                 Ok(match self.without_pack_copy(store, oid)? {
                     Start::Resolved(object) => Next::Resolved(object),
                     Start::Attempt(location, stage) => {
@@ -678,5 +694,68 @@ impl DeltaChainResolver for Reader<'_> {
 
     fn cycle_error(&self) -> GitError {
         GitError::InvalidFormat("pack delta cycle detected".into())
+    }
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use super::*;
+    use sley_core::ObjectFormat;
+    use sley_object::ObjectType;
+    use sley_pack::{PackFile, PackWriteOptions};
+    use std::{fs, thread};
+
+    #[test]
+    fn generation_full_read_keeps_its_descriptor_between_delta_entries() {
+        let format = ObjectFormat::Sha1;
+        let root = crate::unique_temp_path(&std::env::temp_dir());
+        let db = FileObjectDatabase::new(root.join("objects"), format);
+        let base = EncodedObject::new(ObjectType::Blob, vec![b'a'; 16_384]);
+        let mut target = base.clone();
+        target.body[8_192..8_256].fill(b'b');
+        let oid = target.object_id(format).expect("target id");
+        let pack = PackFile::write_packed_with_options(
+            &[base, target.clone()],
+            format,
+            &PackWriteOptions::new().with_reorder(false),
+        )
+        .expect("write OFS delta");
+        assert_eq!(pack.delta_count, 1);
+        let installed = db.install_pack(&pack).expect("install original pack");
+        let other = EncodedObject::new(ObjectType::Blob, vec![b'x'; target.body.len()]);
+        let switch = PackFile::write_undeltified_sha1(&[other]).expect("write other pack");
+        db.install_pack(&switch).expect("install other pack");
+        let staged = root.join("staged.pack");
+        fs::write(&staged, &switch.pack).expect("stage replacement");
+
+        let mut reader = Reader::new(&db);
+        let lookup = db
+            .find_pack_containing(&oid)
+            .expect("locate target")
+            .expect("target lookup");
+        let Location::Entry(source, offset) = reader.source(LOCAL, lookup) else {
+            panic!("expected a packed entry");
+        };
+        let DeltaChainStep::Pending(entry, DeltaChainBase::Location(base)) = reader
+            .enter_packed(source, offset)
+            .expect("start reading target")
+        else {
+            panic!("expected an OFS base to read");
+        };
+        thread::scope(|scope| {
+            scope
+                .spawn(|| fs::rename(&staged, &installed.pack_path).expect("replace original path"))
+                .join()
+                .expect("concurrent rename");
+        });
+        db.read_object(&switch.entries[0].oid)
+            .expect("evict the original source slot");
+        let base =
+            resolve_delta_chain(&mut reader, base).expect("read base from original descriptor");
+        let object = reader.finish(entry, Some(base)).expect("apply delta");
+        assert_eq!(*object, target);
+        drop(reader);
+        drop(db);
+        fs::remove_dir_all(root).expect("remove fixture");
     }
 }

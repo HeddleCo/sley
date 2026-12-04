@@ -22,14 +22,15 @@ thread_local! {
     });
 }
 
-/// A source that can read pack bytes positionally without changing shared
-/// cursor state or requiring the complete pack to be resident in memory.
+/// A source that can read pack bytes at explicit offsets without requiring
+/// the complete pack to be resident in memory.
 pub trait PackReadSource {
     /// Total source length, including the pack trailer.
     fn len(&self) -> io::Result<u64>;
 
     /// Read bytes beginning at `offset`, with the same short-read semantics as
-    /// [`std::io::Read::read`]. Returning `0` means end of source.
+    /// [`std::io::Read::read`]. Returning `0` means end of source. The read
+    /// may move a backing cursor, for example when using Windows `seek_read`.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize>;
 
     /// Borrow all source bytes when the backing is already contiguous (for
@@ -797,7 +798,6 @@ struct EntryPlan {
     base: Option<DeltaBase>,
 }
 
-#[derive(Debug)]
 struct PackSourceState<S> {
     source: S,
     format: ObjectFormat,
@@ -815,11 +815,21 @@ struct PackSourceState<S> {
 /// [`Self::clear_cache`] releases every decoder-held object. Cross-pack REF
 /// chains must be registered as locations before the read; the decoder follows
 /// them iteratively without a resolver callback or nested decoder call.
-#[derive(Debug)]
 pub struct BoundedPackDecoder<S> {
     sources: Vec<PackSourceState<S>>,
     limits: PackReadLimits,
     cache: ByteCache,
+}
+
+impl<S> std::fmt::Debug for BoundedPackDecoder<S> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BoundedPackDecoder")
+            .field("source_count", &self.sources.len())
+            .field("limits", &self.limits)
+            .field("cached_bytes", &self.cache.used)
+            .finish()
+    }
 }
 
 impl<S: PackReadSource> BoundedPackDecoder<S> {
@@ -857,6 +867,22 @@ impl<S: PackReadSource> BoundedPackDecoder<S> {
     }
 
     /// The primary backing source, for copying or verifying raw pack ranges.
+    ///
+    /// Bind the returned view before calling `as_bytes()` if the borrowed
+    /// slice needs to outlive the statement that obtains it.
+    ///
+    /// ```
+    /// # use sley_core::ObjectFormat;
+    /// # use sley_pack::{BoundedPackDecoder, PackReadLimits, PackReadSource, SlicePackSource};
+    /// # let pack = [0; 20];
+    /// # let decoder = BoundedPackDecoder::new(
+    /// #     SlicePackSource::new(&pack), ObjectFormat::Sha1, PackReadLimits::default()
+    /// # )?;
+    /// let source = decoder.source();
+    /// let bytes = source.as_bytes().expect("contiguous pack source");
+    /// assert_eq!(bytes.len(), source.len()? as usize);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn source(&self) -> impl PackReadSource + '_ {
         PackSourceRef(&self.sources[0].source)
     }
@@ -1768,6 +1794,29 @@ pub(crate) fn object_type_for_entry(kind: PackObjectKind) -> Result<ObjectType> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoder_debug_keeps_its_source_private() {
+        #[derive(Debug)]
+        struct PrivateHandle;
+
+        impl PackReadSource for PrivateHandle {
+            fn len(&self) -> io::Result<u64> {
+                Ok(20)
+            }
+
+            fn read_at(&self, _: u64, _: &mut [u8]) -> io::Result<usize> {
+                Ok(0)
+            }
+        }
+
+        let decoder =
+            BoundedPackDecoder::new(PrivateHandle, ObjectFormat::Sha1, PackReadLimits::default())
+                .expect("open source");
+        let debug = format!("{decoder:?}");
+        assert!(debug.contains("BoundedPackDecoder"));
+        assert!(!debug.contains("PrivateHandle"), "{debug}");
+    }
 
     fn test_oid() -> ObjectId {
         ObjectId::from_raw(ObjectFormat::Sha1, &[0; 20]).expect("object id")
