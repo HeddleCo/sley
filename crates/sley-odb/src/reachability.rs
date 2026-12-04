@@ -1500,7 +1500,7 @@ fn validate_reusable_packs(
     // A legacy path hint is loaded once with its sidecars before validation.
     let mut packs = HashMap::new();
     for candidate in reader.reusable_pack_candidates(selected)? {
-        let mut entries = candidate.entries;
+        let entries = candidate.entries;
         let all_zero = entries.iter().all(|entry| entry.crc32 == 0);
         let (data, has_crcs) = if let Some(path) = candidate.pack_path {
             let pack = packs
@@ -1521,32 +1521,9 @@ fn validate_reusable_packs(
                     });
             (ReusablePackData::Pinned(Arc::clone(pack)), !has_v1_sidecar)
         } else {
-            // The public candidate has no index version. All-zero entries may
-            // come from v1, so establish CRCs by verifying the indexed objects
-            // and their offsets against the bytes, including any external base.
-            if all_zero {
-                let Ok(index) =
-                    PackIndex::write_v2_for_pack_with_base(&candidate.pack, format, |oid| {
-                        match reader.read_object(oid) {
-                            Ok(object) => Ok(Some(Arc::unwrap_or_clone(object))),
-                            Err(GitError::NotFound(_)) => Ok(None),
-                            Err(error) => Err(error),
-                        }
-                    })
-                else {
-                    continue;
-                };
-                entries.sort_unstable_by_key(|entry| entry.offset);
-                if entries.len() != index.entries.len()
-                    || entries.iter().zip(&index.entries).any(|(claimed, actual)| {
-                        claimed.offset != actual.offset || claimed.oid != actual.oid
-                    })
-                {
-                    continue;
-                }
-                entries = index.entries;
-            }
-            (ReusablePackData::Bytes(candidate.pack), true)
+            // In-memory bytes carry no index version. All-zero entries are a v1
+            // index: the verified trailer binds their bytes, as in 0.13.1.
+            (ReusablePackData::Bytes(candidate.pack), !all_zero)
         };
         if let Some(candidate) = validate_reusable_pack_candidate(
             format,
@@ -2415,9 +2392,11 @@ mod pack_reuse_tests {
     fn r6_crc_reuses_generic_bytes_with_v1_entries() {
         let format = ObjectFormat::Sha1;
         let blob = EncodedObject::new(ObjectType::Blob, b"v1 source entry".to_vec());
-        let pack = PackFile::write_undeltified_sha1(std::slice::from_ref(&blob)).unwrap();
-        let sidecar = PackIndex::write_v1(format, &pack.entries, &pack.checksum).unwrap();
-        let index = PackIndex::parse(&sidecar, format).unwrap();
+        let pack =
+            PackFile::write_undeltified_sha1(std::slice::from_ref(&blob)).expect("r6 CRC fixture");
+        let sidecar =
+            PackIndex::write_v1(format, &pack.entries, &pack.checksum).expect("r6 CRC fixture");
+        let index = PackIndex::parse(&sidecar, format).expect("r6 CRC fixture");
         assert_ne!(pack.entries[0].crc32, 0);
         assert_eq!(index.entries[0].crc32, 0);
         let oid = index.entries[0].oid;
@@ -2430,7 +2409,7 @@ mod pack_reuse_tests {
         };
 
         let build = build_reachable_pack_with_reuse_stats(&reader, format, [oid], &HashSet::new())
-            .unwrap()
+            .expect("r6 CRC fixture")
             .expect("nonempty transfer");
         assert!(
             build.reuse.whole_pack,
@@ -2445,10 +2424,12 @@ mod pack_reuse_tests {
         fs::create_dir(&root).expect("create pack directory");
         let format = ObjectFormat::Sha1;
         let blob = EncodedObject::new(ObjectType::Blob, b"legacy source entry".to_vec());
-        let pack = PackFile::write_undeltified_sha1(std::slice::from_ref(&blob)).unwrap();
+        let pack =
+            PackFile::write_undeltified_sha1(std::slice::from_ref(&blob)).expect("r6 CRC fixture");
         let path = root.join("legacy.pack");
         let mut candidate = file_candidate(&path, &pack);
-        let sidecar = PackIndex::write_v1(format, &pack.entries, &pack.checksum).unwrap();
+        let sidecar =
+            PackIndex::write_v1(format, &pack.entries, &pack.checksum).expect("r6 CRC fixture");
         fs::write(path.with_extension("idx"), sidecar).expect("install legacy v1 index");
         candidate.entries[0].crc32 = if pack.entries[0].crc32 == 1 { 2 } else { 1 };
         let oid = candidate.entries[0].oid;
@@ -2458,7 +2439,7 @@ mod pack_reuse_tests {
         };
 
         let build = build_reachable_pack_with_reuse_stats(&reader, format, [oid], &HashSet::new())
-            .unwrap()
+            .expect("r6 CRC fixture")
             .expect("nonempty transfer");
         fs::remove_dir_all(root).expect("remove pack directory");
         assert_eq!(
@@ -2475,10 +2456,10 @@ mod pack_reuse_tests {
         let format = ObjectFormat::Sha1;
         let mut bytes = b"PACK\0\0\0\x02\0\0\0\x01".to_vec();
         bytes.extend_from_slice(entry);
-        let checksum = sley_core::digest_bytes(format, &bytes).unwrap();
+        let checksum = sley_core::digest_bytes(format, &bytes).expect("r6 CRC fixture");
         bytes.extend_from_slice(checksum.as_bytes());
-        let index = PackIndex::write_v2_for_pack(&bytes, format).unwrap();
-        let index = PackIndex::parse(&index.index, format).unwrap();
+        let index = PackIndex::write_v2_for_pack(&bytes, format).expect("r6 CRC fixture");
+        let index = PackIndex::parse(&index.index, format).expect("r6 CRC fixture");
         assert_eq!(index.version, 2);
         assert_eq!(index.entries[0].crc32, 0);
         let oid = index.entries[0].oid;
@@ -2493,12 +2474,12 @@ mod pack_reuse_tests {
             candidates: vec![candidate],
         };
         let build = build_reachable_pack_with_reuse_stats(&reader, format, [oid], &HashSet::new())
-            .unwrap()
+            .expect("r6 CRC fixture")
             .expect("nonempty transfer");
         assert!(build.reuse.whole_pack, "zero is a valid v2 CRC");
         reader.candidates[0].entries[0].crc32 = 1;
         let build = build_reachable_pack_with_reuse_stats(&reader, format, [oid], &HashSet::new())
-            .unwrap()
+            .expect("r6 CRC fixture")
             .expect("nonempty transfer");
         assert_eq!(
             build.reuse.verbatim_entries, 0,

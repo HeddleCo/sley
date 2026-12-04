@@ -127,7 +127,10 @@ fn r6_refresh_detects_same_tick_pack_replacement() {
     let replacement = undeltified(&[&target]);
     let old = store.db.install_pack(&original).expect("install A");
     let directory = fs::File::open(&store.pack_dir).expect("open pack directory");
-    let tick = directory.metadata().unwrap().modified().unwrap();
+    let tick = directory
+        .metadata()
+        .and_then(|m| m.modified())
+        .expect("pack directory mtime");
     store
         .db
         .read_object(&original.entries[0].oid)
@@ -139,7 +142,13 @@ fn r6_refresh_detects_same_tick_pack_replacement() {
     directory
         .set_modified(tick)
         .expect("restore directory mtime");
-    assert_eq!(directory.metadata().unwrap().modified().unwrap(), tick);
+    assert_eq!(
+        directory
+            .metadata()
+            .and_then(|m| m.modified())
+            .expect("pack directory mtime"),
+        tick
+    );
 
     let oid = replacement.entries[0].oid;
     assert_eq!(
