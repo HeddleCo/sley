@@ -120,6 +120,25 @@ impl PackReadSource for std::fs::File {
     }
 }
 
+// Some std targets expose File and Seek but have no positional FileExt.
+#[cfg(not(any(unix, windows)))]
+impl PackReadSource for std::fs::File {
+    fn len(&self) -> io::Result<u64> {
+        self.metadata().map(|metadata| metadata.len())
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        use io::{Read, Seek, SeekFrom};
+        static POSITIONAL_READ: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = POSITIONAL_READ
+            .lock()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let mut file = self;
+        file.seek(SeekFrom::Start(offset))?;
+        file.read(buf)
+    }
+}
+
 /// Hard limits applied while reading packs.
 ///
 /// Whole-pack readers use [`Self::max_delta_depth`]. Targeted reads through a
@@ -234,6 +253,16 @@ impl From<io::Error> for PackReadError {
 impl From<GitError> for PackReadError {
     fn from(error: GitError) -> Self {
         Self::Pack(error)
+    }
+}
+
+impl From<PackReadError> for GitError {
+    fn from(error: PackReadError) -> Self {
+        match error {
+            PackReadError::Source(error) => Self::from(error),
+            PackReadError::Pack(error) => error,
+            error => Self::InvalidObject(error.to_string()),
+        }
     }
 }
 
@@ -746,6 +775,7 @@ struct EntryPlan {
     base: Option<DeltaBase>,
 }
 
+#[derive(Debug)]
 struct PackSourceState<S> {
     source: S,
     format: ObjectFormat,
@@ -763,6 +793,7 @@ struct PackSourceState<S> {
 /// [`Self::clear_cache`] releases every decoder-held object. Cross-pack REF
 /// chains must be registered as locations before the read; the decoder follows
 /// them iteratively without a resolver callback or nested decoder call.
+#[derive(Debug)]
 pub struct BoundedPackDecoder<S> {
     sources: Vec<PackSourceState<S>>,
     limits: PackReadLimits,
@@ -801,6 +832,140 @@ impl<S: PackReadSource> BoundedPackDecoder<S> {
 
     pub const fn primary_source(&self) -> PackSourceId {
         PackSourceId(0)
+    }
+
+    /// The primary backing source, for copying or verifying raw pack ranges.
+    pub fn source(&self) -> &S {
+        &self.sources[0].source
+    }
+
+    /// Byte offset of the primary source's trailing checksum.
+    pub fn trailer_offset(&self) -> u64 {
+        self.sources[0].trailer_offset
+    }
+
+    /// Inflate an entry without following its delta base or populating the
+    /// decoder cache. Object stores can resolve bases with their own lookup,
+    /// recovery and verification policy using [`DecodedPackEntry::resolve`].
+    pub fn read_entry_at(&self, offset: u64) -> Result<DecodedPackEntry> {
+        let state = &self.sources[0];
+        with_entry_bytes(&state.source, state.trailer_offset, offset, |bytes| {
+            let mut cursor = 0;
+            let header = parse_entry_header(bytes, &mut cursor)?;
+            let base = parse_entry_base(bytes, &mut cursor, offset, state.format, header.kind)?;
+            let expected = usize::try_from(header.size)
+                .ok()
+                .filter(|&size| size <= self.limits.max_materialized_bytes)
+                .ok_or_else(|| {
+                    GitError::InvalidObject("pack entry exceeds materialization limit".into())
+                })?;
+            let mut body = Vec::new();
+            let initial_capacity = inflate::bounded_inflate_reserve(expected, bytes.len() - cursor);
+            body.try_reserve_exact(initial_capacity).map_err(|error| {
+                GitError::InvalidObject(format!("pack body allocation failed: {error}"))
+            })?;
+            inflate_source_exact_from(
+                &state.source,
+                offset + cursor as u64,
+                state.trailer_offset,
+                &bytes[cursor..],
+                &mut body,
+                expected,
+                CancelFlag::never(),
+            )?;
+            Ok(DecodedPackEntry { base, header, body })
+        })
+    }
+
+    /// Read the immediate delta base without inflating the entry.
+    pub fn entry_delta_base(&self, offset: u64) -> Result<Option<DeltaBase>> {
+        let state = &self.sources[0];
+        with_entry_bytes(&state.source, state.trailer_offset, offset, |bytes| {
+            let mut cursor = 0;
+            let header = parse_entry_header(bytes, &mut cursor)?;
+            parse_entry_base(bytes, &mut cursor, offset, state.format, header.kind)
+        })
+    }
+
+    /// Find the next entry offset by consuming the zlib member with bounded
+    /// input and output scratch space. Used when no index provides the span.
+    pub fn entry_end_at(&self, offset: u64) -> Result<u64> {
+        let state = &self.sources[0];
+        with_entry_bytes(&state.source, state.trailer_offset, offset, |bytes| {
+            let mut cursor = 0;
+            let header = parse_entry_header(bytes, &mut cursor)?;
+            parse_entry_base(bytes, &mut cursor, offset, state.format, header.kind)?;
+            let mut next = offset + bytes.len() as u64;
+            let mut initial = &bytes[cursor..];
+            let mut window = [0; 8192];
+            let mut input_start = 0;
+            let mut input_end = 0;
+            let mut output = [0; 8192];
+            INFLATE.with(|cell| {
+                let mut decompressor = cell.borrow_mut();
+                decompressor.reset(true);
+                loop {
+                    if initial.is_empty() && input_start == input_end && next < state.trailer_offset
+                    {
+                        let wanted =
+                            (state.trailer_offset - next).min(window.len() as u64) as usize;
+                        input_end = state.source.read_at(next, &mut window[..wanted])?;
+                        if input_end > wanted {
+                            return Err(GitError::InvalidFormat(
+                                "pack source returned more bytes than requested".into(),
+                            ));
+                        }
+                        input_start = 0;
+                        next += input_end as u64;
+                    }
+                    let input = if initial.is_empty() {
+                        &window[input_start..input_end]
+                    } else {
+                        initial
+                    };
+                    let before_in = decompressor.total_in();
+                    let before_out = decompressor.total_out();
+                    let status = decompressor
+                        .decompress(input, &mut output, FlushDecompress::None)
+                        .map_err(|error| {
+                            GitError::InvalidObject(format!("zlib inflate failed: {error}"))
+                        })?;
+                    let consumed = (decompressor.total_in() - before_in) as usize;
+                    if initial.is_empty() {
+                        input_start += consumed;
+                    } else {
+                        initial = &initial[consumed..];
+                    }
+                    if status == Status::StreamEnd {
+                        return Ok(offset + cursor as u64 + decompressor.total_in());
+                    }
+                    if consumed == 0 && decompressor.total_out() == before_out {
+                        return Err(GitError::InvalidObject("truncated zlib stream".into()));
+                    }
+                }
+            })
+        })
+    }
+
+    /// Resolve type and size through the same header-only walk as
+    /// [`read_object_header_at_with_cache`], from the primary source.
+    pub fn read_header_at(
+        &self,
+        offset: u64,
+        initial_delta_depth: usize,
+        mut resolve_ref_base_type: impl FnMut(&ObjectId, usize) -> Result<Option<PackObjectHeader>>,
+        type_cache: &mut impl HeaderTypeCache,
+    ) -> Result<PackObjectHeader> {
+        let state = &self.sources[0];
+        read_object_header_at_source(
+            &state.source,
+            state.trailer_offset,
+            offset,
+            state.format,
+            initial_delta_depth,
+            &mut resolve_ref_base_type,
+            type_cache,
+        )
     }
 
     pub fn add_source(
@@ -1146,12 +1311,77 @@ impl<S: PackReadSource> BoundedPackDecoder<S> {
     }
 }
 
+/// Valid entry headers fit within 64 bytes, including SHA-256 REF base IDs.
+pub(crate) fn with_entry_bytes<S: PackReadSource, T>(
+    source: &S,
+    trailer_offset: u64,
+    offset: u64,
+    read: impl FnOnce(&[u8]) -> Result<T>,
+) -> Result<T> {
+    if offset >= trailer_offset {
+        return Err(GitError::InvalidFormat(
+            "pack object offset out of range".into(),
+        ));
+    }
+    if let Some(bytes) = source.as_bytes() {
+        let bytes = bytes
+            .get(offset as usize..trailer_offset as usize)
+            .ok_or_else(|| {
+                GitError::InvalidFormat("pack object data range is out of bounds".into())
+            })?;
+        return read(bytes);
+    }
+    // Read enough of the compressed stream alongside the entry header to
+    // finish small entries in one positional read.
+    let mut prefix = [0; 256];
+    let len = (trailer_offset - offset).min(prefix.len() as u64) as usize;
+    let mut filled = 0;
+    while filled < len {
+        let count = match source.read_at(offset + filled as u64, &mut prefix[filled..len]) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if count > len - filled {
+            return Err(GitError::InvalidFormat(
+                "pack source returned more bytes than requested".into(),
+            ));
+        }
+        if count == 0 {
+            return Err(GitError::InvalidFormat(
+                "truncated pack entry header".into(),
+            ));
+        }
+        filled += count;
+    }
+    read(&prefix[..len])
+}
+
 /// Shared exact-size inflater for slice and positional readers. The end offset
 /// bounds compressed input; callers reserve and budget the output beforehand.
 pub(crate) fn inflate_source_exact_into<S: PackReadSource>(
     source: &S,
     data_offset: u64,
     trailer_offset: u64,
+    body: &mut Vec<u8>,
+    expected: usize,
+    cancel: CancelFlag<'_>,
+) -> std::result::Result<(u64, u64), PackReadError> {
+    inflate_source_exact_from(
+        source,
+        data_offset,
+        trailer_offset,
+        &[],
+        body,
+        expected,
+        cancel,
+    )
+}
+
+fn inflate_source_exact_from<S: PackReadSource>(
+    source: &S,
+    data_offset: u64,
+    trailer_offset: u64,
+    mut initial: &[u8],
     body: &mut Vec<u8>,
     expected: usize,
     cancel: CancelFlag<'_>,
@@ -1175,17 +1405,15 @@ pub(crate) fn inflate_source_exact_into<S: PackReadSource>(
             decompressor.reset(true);
             let mut input_start = 0usize;
             let mut input_end = 0usize;
-            let mut source_offset = data_offset;
+            let mut source_offset = data_offset + initial.len() as u64;
             let input_chunk_bytes = expected
                 .saturating_add(64)
                 .clamp(32 * 1024, INFLATE_CHUNK_BYTES);
             let mut overflow = [0u8; 1];
             loop {
                 cancel.check()?;
-                if input_start == input_end {
-                    if source_offset >= trailer_offset {
-                        return Err(GitError::InvalidObject("truncated zlib stream".into()).into());
-                    }
+                if initial.is_empty() && input_start == input_end && source_offset < trailer_offset
+                {
                     let wanted = usize::try_from(
                         (trailer_offset - source_offset).min(input_chunk_bytes as u64),
                     )
@@ -1211,21 +1439,19 @@ pub(crate) fn inflate_source_exact_into<S: PackReadSource>(
                     input_end = read;
                 }
 
+                let input = if initial.is_empty() {
+                    &scratch.input[input_start..input_end]
+                } else {
+                    initial
+                };
                 let before_in = decompressor.total_in();
                 let before_out = decompressor.total_out();
+                grow_inflate_output(body, expected)?;
                 let checking_overflow = body.len() == expected;
                 let status = if checking_overflow {
-                    decompressor.decompress(
-                        &scratch.input[input_start..input_end],
-                        &mut overflow,
-                        FlushDecompress::None,
-                    )
+                    decompressor.decompress(input, &mut overflow, FlushDecompress::None)
                 } else {
-                    decompressor.decompress_vec(
-                        &scratch.input[input_start..input_end],
-                        body,
-                        FlushDecompress::None,
-                    )
+                    decompressor.decompress_vec(input, body, FlushDecompress::None)
                 }
                 .map_err(|error| {
                     GitError::InvalidObject(format!("zlib inflate failed: {error}"))
@@ -1234,7 +1460,11 @@ pub(crate) fn inflate_source_exact_into<S: PackReadSource>(
                     usize::try_from(decompressor.total_in() - before_in).unwrap_or(usize::MAX);
                 let produced =
                     usize::try_from(decompressor.total_out() - before_out).unwrap_or(usize::MAX);
-                input_start = input_start.saturating_add(consumed);
+                if initial.is_empty() {
+                    input_start += consumed;
+                } else {
+                    initial = &initial[consumed..];
+                }
 
                 if body.len() > expected || (checking_overflow && produced != 0) {
                     return Err(GitError::InvalidObject(format!(
@@ -1255,10 +1485,8 @@ pub(crate) fn inflate_source_exact_into<S: PackReadSource>(
                     }
                     return Ok((decompressor.total_in(), source_bytes));
                 }
-                if consumed == 0 && produced == 0 && input_start < input_end {
-                    return Err(
-                        GitError::InvalidObject("zlib inflate made no progress".into()).into(),
-                    );
+                if consumed == 0 && produced == 0 {
+                    return Err(GitError::InvalidObject("truncated zlib stream".into()).into());
                 }
             }
         })
@@ -1421,6 +1649,16 @@ impl<S: PackReadSource> DeltaChainResolver for BoundedChain<'_, '_, S> {
     }
 }
 
+fn grow_inflate_output(body: &mut Vec<u8>, expected: usize) -> Result<()> {
+    if body.len() == body.capacity() && body.len() < expected {
+        let grow_by = body.len().max(64).min(expected - body.len());
+        body.try_reserve_exact(grow_by).map_err(|error| {
+            GitError::InvalidObject(format!("pack body allocation failed: {error}"))
+        })?;
+    }
+    Ok(())
+}
+
 fn inflate_exact_into(
     compressed: &[u8],
     body: &mut Vec<u8>,
@@ -1436,6 +1674,7 @@ fn inflate_exact_into(
             cancel.check()?;
             let before_in = decompressor.total_in();
             let before_out = decompressor.total_out();
+            grow_inflate_output(body, expected)?;
             let checking_overflow = body.len() == expected;
             let status = if checking_overflow {
                 decompressor.decompress(input, &mut overflow, FlushDecompress::None)

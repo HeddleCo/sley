@@ -8,17 +8,13 @@ use std::sync::Mutex;
 use std::{env, fs};
 
 use crate::loose::collect_loose_object_ids;
-use crate::pack::{
-    FileObjectDatabase, LruOffsetCache, PackBytesCache, PackData, PackHeaderTypeCache,
-    load_pack_data, load_pack_index_data,
-};
+use crate::pack::{FileObjectDatabase, LruOffsetCache, PackHeaderTypeCache, load_pack_index_data};
 
 #[derive(Debug)]
 pub(crate) struct RegisteredPack {
     pub(crate) idx: PathBuf,
     pub(crate) pack: PathBuf,
     pub(crate) index: RwLock<Option<Arc<PackIndexViewData>>>,
-    pub(crate) data: Mutex<Option<Arc<PackData>>>,
     pub(crate) delta_cache: Arc<Mutex<LruOffsetCache>>,
     pub(crate) header_type_cache: PackHeaderTypeCache,
 }
@@ -29,7 +25,6 @@ impl RegisteredPack {
             idx,
             pack,
             index: RwLock::new(None),
-            data: Mutex::new(None),
             delta_cache: Arc::new(Mutex::new(LruOffsetCache::new(delta_base_cache_budget))),
             header_type_cache: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -46,29 +41,6 @@ impl RegisteredPack {
         )?);
         *self.index.write() = Some(Arc::clone(&index));
         Ok(index)
-    }
-
-    pub(crate) fn bytes(&self, pack_bytes: &PackBytesCache) -> Result<Arc<PackData>> {
-        if let Ok(cache) = self.data.lock()
-            && let Some(bytes) = cache.as_ref()
-        {
-            return Ok(Arc::clone(bytes));
-        }
-        if let Some(bytes) = pack_bytes.read().get(&self.pack) {
-            let bytes = Arc::clone(bytes);
-            if let Ok(mut local_cache) = self.data.lock() {
-                *local_cache = Some(Arc::clone(&bytes));
-            }
-            return Ok(bytes);
-        }
-        let bytes = Arc::new(load_pack_data(&self.pack)?);
-        if let Ok(mut local_cache) = self.data.lock() {
-            *local_cache = Some(Arc::clone(&bytes));
-        }
-        pack_bytes
-            .write()
-            .insert(self.pack.clone(), Arc::clone(&bytes));
-        Ok(bytes)
     }
 }
 
@@ -145,13 +117,6 @@ impl PackLookup {
 
     pub(crate) fn pack_path(&self) -> &Path {
         &self.pack
-    }
-
-    pub(crate) fn pack_bytes(&self, database: &FileObjectDatabase) -> Result<Arc<PackData>> {
-        match &self.registered {
-            Some(pack) => pack.bytes(&database.pack_bytes),
-            None => database.cached_pack_bytes(&self.pack),
-        }
     }
 
     pub(crate) fn pack_index(

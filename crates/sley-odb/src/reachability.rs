@@ -1,6 +1,5 @@
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
-use flate2::{Decompress, FlushDecompress};
 use sley_core::{
     CancelFlag, GitError, MissingObjectContext, ObjectFormat, ObjectId, Result, StreamingDigest,
     primitives::u32_be,
@@ -12,7 +11,7 @@ use sley_pack::{
     PackWriteSummary,
 };
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{env, fs};
@@ -27,8 +26,9 @@ use crate::install::{
     RawPackInstallResult, RawPackInstaller, ReachablePackFile, ReachablePackWriteSummary,
 };
 use crate::loose::{LooseObjectStore, collect_loose_object_ids};
-use crate::pack::{FileObjectDatabase, PackData, load_pack_data};
+use crate::pack::{FileObjectDatabase, PackSource, open_pack_source};
 use crate::registry::{read_incremental_midx_chain, repository_objects_dir};
+use sley_pack::{PackReadSource, SlicePackSource};
 
 pub fn collect_reachable_object_ids<R, I>(
     reader: &R,
@@ -992,14 +992,15 @@ struct ValidatedReusablePack {
     entries: Vec<ValidatedReusableEntry>,
     oids: HashSet<ObjectId>,
     checksum: ObjectId,
+    pack_len: u64,
     self_contained: bool,
 }
 
 #[derive(Debug, Clone)]
 struct ValidatedReusableEntry {
     oid: ObjectId,
-    start: usize,
-    end: usize,
+    start: u64,
+    end: u64,
     payload_start: usize,
     kind: u8,
     base_oid: Option<ObjectId>,
@@ -1015,18 +1016,104 @@ struct SelectedReusableEntry {
 #[derive(Debug)]
 enum ReusablePackData {
     Bytes(Arc<[u8]>),
-    File(Arc<PackData>),
+    File(PackSource),
 }
 
-impl std::ops::Deref for ReusablePackData {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
+impl PackReadSource for ReusablePackData {
+    fn len(&self) -> io::Result<u64> {
         match self {
-            Self::Bytes(bytes) => bytes,
-            Self::File(data) => data,
+            Self::Bytes(bytes) => Ok(bytes.len() as u64),
+            Self::File(pack) => pack.source().len(),
         }
     }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Bytes(bytes) => SlicePackSource::new(bytes).read_at(offset, buf),
+            Self::File(pack) => pack.source().read_at(offset, buf),
+        }
+    }
+}
+
+const PACK_COPY_WINDOW_BYTES: usize = 16 * 1024;
+
+struct PackRange<'a, S> {
+    source: &'a S,
+    offset: u64,
+    end: u64,
+}
+
+impl<S: PackReadSource> Read for PackRange<'_, S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let wanted = (self.end - self.offset).min(buf.len() as u64) as usize;
+        if wanted == 0 {
+            return Ok(0);
+        }
+        let count = self.source.read_at(self.offset, &mut buf[..wanted])?;
+        self.offset += count as u64;
+        Ok(count)
+    }
+}
+
+fn visit_pack_range(
+    source: &impl PackReadSource,
+    start: u64,
+    end: u64,
+    window: &mut [u8],
+    mut visit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut range = PackRange {
+        source,
+        offset: start,
+        end,
+    };
+    while range.offset < end {
+        let wanted = (end - range.offset).min(window.len() as u64) as usize;
+        range.read_exact(&mut window[..wanted])?;
+        visit(&window[..wanted])?;
+    }
+    Ok(())
+}
+
+fn read_pack_header(source: &impl PackReadSource) -> Result<Option<u32>> {
+    let mut header = [0; 12];
+    PackRange {
+        source,
+        offset: 0,
+        end: 12,
+    }
+    .read_exact(&mut header)?;
+    if &header[..4] != b"PACK" {
+        return Ok(None);
+    }
+    let version = u32_be(&header[4..8]);
+    if !matches!(version, 2 | 3) {
+        return Err(GitError::Unsupported(format!("pack version {version}")));
+    }
+    Ok(Some(u32_be(&header[8..])))
+}
+
+fn read_pack_checksum(
+    format: ObjectFormat,
+    source: &impl PackReadSource,
+    trailer_offset: u64,
+    window: &mut [u8],
+) -> Result<(ObjectId, ObjectId)> {
+    let mut trailer = [0; 32];
+    let trailer = &mut trailer[..format.raw_len()];
+    PackRange {
+        source,
+        offset: trailer_offset,
+        end: trailer_offset + format.raw_len() as u64,
+    }
+    .read_exact(trailer)?;
+    let expected = ObjectId::from_raw(format, trailer)?;
+    let mut digest = StreamingDigest::new(format);
+    visit_pack_range(source, 0, trailer_offset, window, |chunk| {
+        digest.update(chunk);
+        Ok(())
+    })?;
+    Ok((digest.finalize()?, expected))
 }
 
 fn build_reachable_pack_objects_with_reuse<R: ObjectReader>(
@@ -1061,7 +1148,7 @@ fn build_reachable_pack_objects_with_reuse<R: ObjectReader>(
                 .map(|entry| PackIndexEntry {
                     oid: entry.oid,
                     crc32: entry.crc32,
-                    offset: entry.start as u64,
+                    offset: entry.start,
                 })
                 .collect::<Vec<_>>();
             let index = PackIndex::write_v2(format, &entries, &candidate.checksum)?;
@@ -1078,7 +1165,11 @@ fn build_reachable_pack_objects_with_reuse<R: ObjectReader>(
             trace_reachable_pack_reuse(reuse);
             return Ok(ReachablePackBuild {
                 pack: PackWrite {
-                    pack: candidate.pack.to_vec(),
+                    pack: {
+                        let mut pack = Vec::new();
+                        copy_pack_source(&*candidate.pack, candidate.pack_len, &mut pack)?;
+                        pack
+                    },
                     index,
                     checksum: candidate.checksum,
                     entries,
@@ -1219,14 +1310,14 @@ where
 
     for candidate in &validated {
         if candidate.self_contained && candidate.oids == selected {
-            writer.write_all(&candidate.pack)?;
+            copy_pack_source(&*candidate.pack, candidate.pack_len, writer)?;
             let entries = candidate
                 .entries
                 .iter()
                 .map(|entry| PackIndexEntry {
                     oid: entry.oid,
                     crc32: entry.crc32,
-                    offset: entry.start as u64,
+                    offset: entry.start,
                 })
                 .collect::<Vec<_>>();
             let index = PackIndex::write_v2(format, &entries, &candidate.checksum)?;
@@ -1247,7 +1338,7 @@ where
                     checksum: candidate.checksum,
                     object_count: entries.len(),
                     delta_count,
-                    pack_size: candidate.pack.len() as u64,
+                    pack_size: candidate.pack_len,
                 },
                 reuse,
             }));
@@ -1315,11 +1406,12 @@ where
         entries.extend(fresh.entries);
     }
 
+    let mut window = [0; PACK_COPY_WINDOW_BYTES];
     for reused in &reused_entries {
         let offset = output.position();
-        let encoded = encode_selected_reusable_entry(reused)?;
-        let crc32 = crc32fast::hash(&encoded);
-        output.write_pack_bytes(&encoded)?;
+        let crc32 = write_selected_reusable_entry(reused, &mut window, |chunk| {
+            output.write_pack_bytes(chunk)
+        })?;
         entries.push(PackIndexEntry {
             oid: reused.entry.oid,
             crc32,
@@ -1359,31 +1451,27 @@ fn validate_reusable_pack_candidate(
     candidate: ReusablePackCandidate,
 ) -> Result<Option<ValidatedReusablePack>> {
     let pack = if let Some(path) = candidate.pack_path {
-        let Ok(data) = load_pack_data(&path) else {
+        let Ok(source) = open_pack_source(&path, format) else {
             return Ok(None);
         };
-        Arc::new(ReusablePackData::File(Arc::new(data)))
+        ReusablePackData::File(source)
     } else {
-        Arc::new(ReusablePackData::Bytes(candidate.pack))
+        ReusablePackData::Bytes(candidate.pack)
     };
-    let hash_len = format.raw_len();
-    if pack.len() < 12 + hash_len
-        || &pack[..4] != b"PACK"
-        || candidate.pack_checksum.format() != format
-    {
+    let pack_len = pack.len()?;
+    let hash_len = format.raw_len() as u64;
+    if pack_len < 12 + hash_len || candidate.pack_checksum.format() != format {
         return Ok(None);
     }
-    let version = u32::from_be_bytes([pack[4], pack[5], pack[6], pack[7]]);
-    if !matches!(version, 2 | 3) {
+    let Ok(Some(declared_count)) = read_pack_header(&pack) else {
+        return Ok(None);
+    };
+    if declared_count as usize != candidate.entries.len() {
         return Ok(None);
     }
-    let declared_count = u32::from_be_bytes([pack[8], pack[9], pack[10], pack[11]]) as usize;
-    if declared_count != candidate.entries.len() {
-        return Ok(None);
-    }
-    let trailer_offset = pack.len() - hash_len;
-    let trailer = ObjectId::from_raw(format, &pack[trailer_offset..])?;
-    let actual = sley_core::digest_bytes(format, &pack[..trailer_offset])?;
+    let trailer_offset = pack_len - hash_len;
+    let mut window = [0; PACK_COPY_WINDOW_BYTES];
+    let (actual, trailer) = read_pack_checksum(format, &pack, trailer_offset, &mut window)?;
     if actual != trailer || trailer != candidate.pack_checksum {
         return Ok(None);
     }
@@ -1403,23 +1491,25 @@ fn validate_reusable_pack_candidate(
 
     let mut entries = Vec::with_capacity(by_offset.len());
     for (idx, index_entry) in by_offset.iter().enumerate() {
-        let Ok(start) = usize::try_from(index_entry.offset) else {
-            return Ok(None);
-        };
-        let end = match by_offset.get(idx + 1) {
-            Some(next) => match usize::try_from(next.offset) {
-                Ok(offset) => offset,
-                Err(_) => return Ok(None),
-            },
-            None => trailer_offset,
-        };
+        let start = index_entry.offset;
+        let end = by_offset
+            .get(idx + 1)
+            .map_or(trailer_offset, |next| next.offset);
         if start < 12 || start >= end || end > trailer_offset {
             return Ok(None);
         }
-        let raw = &pack[start..end];
-        let Some((kind, payload_start, base_oid)) =
-            reusable_entry_header(format, raw, index_entry.offset, &offset_oids)?
-        else {
+        let mut crc = crc32fast::Hasher::new();
+        let mut parsed = None;
+        let mut first = true;
+        visit_pack_range(&pack, start, end, &mut window, |chunk| {
+            if first {
+                parsed = reusable_entry_header(format, chunk, start, &offset_oids)?;
+                first = false;
+            }
+            crc.update(chunk);
+            Ok(())
+        })?;
+        let Some((kind, payload_start, base_oid)) = parsed else {
             return Ok(None);
         };
         entries.push(ValidatedReusableEntry {
@@ -1429,7 +1519,7 @@ fn validate_reusable_pack_candidate(
             payload_start,
             kind,
             base_oid,
-            crc32: crc32fast::hash(raw),
+            crc32: crc.finalize(),
         });
     }
     let self_contained = entries.iter().all(|entry| {
@@ -1438,10 +1528,11 @@ fn validate_reusable_pack_candidate(
             .is_none_or(|base_oid| oids.contains(&base_oid))
     });
     Ok(Some(ValidatedReusablePack {
-        pack,
+        pack: Arc::new(pack),
         entries,
         oids,
         checksum: trailer,
+        pack_len,
         self_contained,
     }))
 }
@@ -1545,11 +1636,13 @@ fn assemble_generated_and_reused_entries(
         entries.extend(fresh.entries);
     }
 
+    let mut window = [0; PACK_COPY_WINDOW_BYTES];
     for reused in reused {
         let offset = out.len() as u64;
-        let encoded = encode_selected_reusable_entry(reused)?;
-        let crc32 = crc32fast::hash(&encoded);
-        out.extend_from_slice(&encoded);
+        let crc32 = write_selected_reusable_entry(reused, &mut window, |chunk| {
+            out.extend_from_slice(chunk);
+            Ok(())
+        })?;
         entries.push(PackIndexEntry {
             oid: reused.entry.oid,
             crc32,
@@ -1574,25 +1667,56 @@ fn assemble_generated_and_reused_entries(
     })
 }
 
-fn encode_selected_reusable_entry(reused: &SelectedReusableEntry) -> Result<Vec<u8>> {
-    let raw = &reused.pack[reused.entry.start..reused.entry.end];
-    if reused.entry.kind != 6 {
-        return Ok(raw.to_vec());
+pub(crate) fn copy_pack_source(
+    pack: &impl PackReadSource,
+    len: u64,
+    writer: &mut impl Write,
+) -> Result<()> {
+    let mut window = [0; PACK_COPY_WINDOW_BYTES];
+    visit_pack_range(pack, 0, len, &mut window, |chunk| {
+        writer.write_all(chunk)?;
+        Ok(())
+    })
+}
+
+fn write_selected_reusable_entry(
+    reused: &SelectedReusableEntry,
+    window: &mut [u8],
+    mut write: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<u32> {
+    let mut start = reused.entry.start;
+    let mut crc = crc32fast::Hasher::new();
+    let mut emit = |bytes: &[u8]| {
+        crc.update(bytes);
+        write(bytes)
+    };
+    if reused.entry.kind == 6 {
+        let base_oid = reused
+            .entry
+            .base_oid
+            .ok_or_else(|| GitError::InvalidFormat("reused ofs-delta has no base oid".into()))?;
+        let end = start + reused.entry.payload_start as u64;
+        let header = &mut window[..reused.entry.payload_start];
+        PackRange {
+            source: &*reused.pack,
+            offset: start,
+            end,
+        }
+        .read_exact(header)?;
+        let header_end = header
+            .iter()
+            .position(|byte| byte & 0x80 == 0)
+            .ok_or_else(|| {
+                GitError::InvalidFormat("truncated reused ofs-delta entry header".into())
+            })?
+            + 1;
+        header[0] = (header[0] & 0x8f) | (7 << 4);
+        emit(&header[..header_end])?;
+        emit(base_oid.as_bytes())?;
+        start = end;
     }
-    let base_oid = reused
-        .entry
-        .base_oid
-        .ok_or_else(|| GitError::InvalidFormat("reused ofs-delta has no base oid".into()))?;
-    let mut entry = raw[..reused.entry.payload_start].to_vec();
-    let mut header_end = 1usize;
-    while entry[header_end - 1] & 0x80 != 0 {
-        header_end += 1;
-    }
-    entry.truncate(header_end);
-    entry[0] = (entry[0] & 0x8f) | (7 << 4);
-    entry.extend_from_slice(base_oid.as_bytes());
-    entry.extend_from_slice(&raw[reused.entry.payload_start..]);
-    Ok(entry)
+    visit_pack_range(&*reused.pack, start, reused.entry.end, window, emit)?;
+    Ok(crc.finalize())
 }
 
 struct ReachablePackDigestWriter<'a, W> {
@@ -2926,11 +3050,6 @@ where
     Ok(())
 }
 
-pub(crate) enum PackDeltaBase {
-    Offset(u64),
-    Ref(ObjectId),
-}
-
 pub(crate) struct PackIndexOffsetInfo {
     pub(crate) end_offset: u64,
     pub(crate) delta_base_oid: Option<ObjectId>,
@@ -2994,75 +3113,33 @@ pub(crate) fn scan_pack_index_offsets(
 
 pub(crate) fn scan_pack_offsets_without_index(
     format: ObjectFormat,
-    pack: &[u8],
+    pack: &PackSource,
     target_offset: u64,
 ) -> Result<Option<u64>> {
-    let trailer_len = format.raw_len();
-    if pack.len() < 12 + trailer_len {
+    let trailer_offset = pack.trailer_offset();
+    if trailer_offset < 12 {
         return Err(GitError::InvalidFormat("pack file too short".into()));
     }
-    let trailer_offset = pack.len() - trailer_len;
-    let checksum = sley_core::digest_bytes(format, &pack[..trailer_offset])?;
-    let expected = ObjectId::from_raw(format, &pack[trailer_offset..])?;
-    if checksum != expected {
+    let (actual, expected) = read_pack_checksum(
+        format,
+        pack.source(),
+        trailer_offset,
+        &mut [0; PACK_COPY_WINDOW_BYTES],
+    )?;
+    if actual != expected {
         return Err(GitError::InvalidFormat(format!(
-            "pack checksum mismatch: expected {expected}, got {checksum}"
+            "pack checksum mismatch: expected {expected}, got {actual}"
         )));
     }
-    if &pack[..4] != b"PACK" {
-        return Err(GitError::InvalidFormat("missing PACK signature".into()));
-    }
-    let version = u32_be(&pack[4..8]);
-    if version != 2 && version != 3 {
-        return Err(GitError::Unsupported(format!("pack version {version}")));
-    }
-
-    let count = u32_be(&pack[8..12]);
-    let mut cursor = 12usize;
+    let count = read_pack_header(pack.source())?
+        .ok_or_else(|| GitError::InvalidFormat("missing PACK signature".into()))?;
+    let mut cursor = 12;
     for _ in 0..count {
-        let entry_offset = cursor as u64;
-        let first = pack_next_byte(pack, &mut cursor)?;
-        let kind = (first >> 4) & 0x07;
-        let mut byte = first;
-        while byte & 0x80 != 0 {
-            byte = pack_next_byte(pack, &mut cursor)?;
+        let end = pack.entry_end_at(cursor)?;
+        if cursor == target_offset {
+            return Ok(Some(end));
         }
-        match kind {
-            1..=4 => {}
-            6 => {
-                parse_ofs_delta_base_offset(pack, &mut cursor, entry_offset)?;
-            }
-            7 => {
-                parse_ref_delta_base_oid(format, pack, &mut cursor)?;
-            }
-            _ => {
-                return Err(GitError::InvalidFormat(format!(
-                    "invalid pack object kind {kind}"
-                )));
-            }
-        }
-        if cursor > trailer_offset {
-            return Err(GitError::InvalidFormat(
-                "pack entry extends past checksum".into(),
-            ));
-        }
-        let consumed = inflate_pack_member_len(&pack[cursor..trailer_offset])?;
-        if consumed == 0 {
-            return Err(GitError::InvalidFormat(
-                "empty compressed pack entry".into(),
-            ));
-        }
-        cursor = cursor
-            .checked_add(consumed)
-            .ok_or_else(|| GitError::InvalidFormat("pack offset overflow".into()))?;
-        if cursor > trailer_offset {
-            return Err(GitError::InvalidFormat(
-                "pack entry extends past checksum".into(),
-            ));
-        }
-        if entry_offset == target_offset {
-            return Ok(Some(cursor as u64));
-        }
+        cursor = end;
     }
     if cursor != trailer_offset {
         return Err(GitError::InvalidFormat(format!(
@@ -3071,98 +3148,6 @@ pub(crate) fn scan_pack_offsets_without_index(
         )));
     }
     Ok(None)
-}
-
-pub(crate) fn inflate_pack_member_len(compressed: &[u8]) -> Result<usize> {
-    let mut decompress = Decompress::new(true);
-    let mut input = compressed;
-    let mut consumed_total = 0usize;
-    let mut out = [0u8; 8192];
-    loop {
-        let before_in = decompress.total_in();
-        let before_out = decompress.total_out();
-        let status = decompress
-            .decompress(input, &mut out, FlushDecompress::None)
-            .map_err(|err| GitError::InvalidObject(format!("zlib inflate failed: {err}")))?;
-        let consumed = (decompress.total_in() - before_in) as usize;
-        let produced = decompress.total_out() - before_out;
-        input = &input[consumed..];
-        consumed_total += consumed;
-        match status {
-            flate2::Status::StreamEnd => return Ok(consumed_total),
-            _ if consumed == 0 && produced == 0 => {
-                return Err(GitError::InvalidObject("truncated zlib stream".into()));
-            }
-            _ => {}
-        }
-    }
-}
-
-pub(crate) fn pack_entry_delta_base(
-    format: ObjectFormat,
-    pack: &[u8],
-    entry_offset: u64,
-) -> Result<Option<PackDeltaBase>> {
-    let mut cursor = usize::try_from(entry_offset)
-        .map_err(|_| GitError::InvalidFormat("pack entry offset overflows usize".into()))?;
-    let first = pack_next_byte(pack, &mut cursor)?;
-    let kind = (first >> 4) & 0x07;
-    let mut byte = first;
-    while byte & 0x80 != 0 {
-        byte = pack_next_byte(pack, &mut cursor)?;
-    }
-    match kind {
-        6 => Ok(Some(PackDeltaBase::Offset(parse_ofs_delta_base_offset(
-            pack,
-            &mut cursor,
-            entry_offset,
-        )?))),
-        7 => Ok(Some(PackDeltaBase::Ref(parse_ref_delta_base_oid(
-            format,
-            pack,
-            &mut cursor,
-        )?))),
-        _ => Ok(None),
-    }
-}
-
-fn parse_ref_delta_base_oid(
-    format: ObjectFormat,
-    pack: &[u8],
-    cursor: &mut usize,
-) -> Result<ObjectId> {
-    let raw_len = format.raw_len();
-    if *cursor + raw_len > pack.len() {
-        return Err(GitError::InvalidFormat(
-            "truncated ref-delta base object id".into(),
-        ));
-    }
-    let oid = ObjectId::from_raw(format, &pack[*cursor..*cursor + raw_len])?;
-    *cursor += raw_len;
-    Ok(oid)
-}
-
-fn parse_ofs_delta_base_offset(pack: &[u8], cursor: &mut usize, entry_offset: u64) -> Result<u64> {
-    let relative = sley_core::primitives::read_biased_varint(pack, cursor).map_err(|err| {
-        GitError::InvalidFormat(
-            match err {
-                sley_core::primitives::BiasedVarintError::Truncated => "truncated pack entry",
-                sley_core::primitives::BiasedVarintError::Overflow => "ofs-delta offset overflow",
-            }
-            .into(),
-        )
-    })?;
-    entry_offset
-        .checked_sub(relative)
-        .ok_or_else(|| GitError::InvalidFormat("ofs-delta points before pack start".into()))
-}
-
-fn pack_next_byte(pack: &[u8], cursor: &mut usize) -> Result<u8> {
-    let Some(byte) = pack.get(*cursor).copied() else {
-        return Err(GitError::InvalidFormat("truncated pack entry".into()));
-    };
-    *cursor += 1;
-    Ok(byte)
 }
 
 /// Remove `path` if it exists, treating a missing file as success.

@@ -3,6 +3,7 @@
 //! Split out of `lib.rs` in the W21 mechanical refactor: a pure code move
 //! (no function body changed); all items are re-exported from `lib.rs`.
 use super::*;
+use crate::bounded_read::with_entry_bytes;
 use sley_core::primitives::BiasedVarintError;
 
 impl PackFile {
@@ -377,13 +378,24 @@ pub(crate) fn inflate_into(
 /// into `out`, reusing the thread-local state. Used to read a delta's leading
 /// base-size / result-size varints without inflating the whole instruction stream
 /// or allocating a heap prefix buffer (sley#26).
-pub(crate) fn inflate_prefix(compressed: &[u8], out: &mut [u8]) -> Result<usize> {
+fn inflate_prefix(
+    compressed: &[u8],
+    out: &mut [u8],
+    mut refill: impl FnMut(&mut [u8]) -> Result<usize>,
+) -> Result<usize> {
     INFLATE.with(|cell| {
         let mut decompress = cell.borrow_mut();
         decompress.reset(true);
         let mut input = compressed;
+        let mut window = [0; 256];
         let mut written = 0usize;
         while written < out.len() {
+            if input.is_empty() {
+                let read = refill(&mut window)?;
+                input = window.get(..read).ok_or_else(|| {
+                    GitError::InvalidFormat("pack source returned more bytes than requested".into())
+                })?;
+            }
             let before_in = decompress.total_in();
             let before_out = decompress.total_out();
             let status = decompress
@@ -615,9 +627,9 @@ where
 /// [`crate::chain::resolve_delta_chain`] itself, supplying base locations from any pack.
 #[derive(Debug)]
 pub struct DecodedPackEntry {
-    base: Option<DeltaBase>,
-    header: EntryHeader,
-    body: Vec<u8>,
+    pub(crate) base: Option<DeltaBase>,
+    pub(crate) header: EntryHeader,
+    pub(crate) body: Vec<u8>,
 }
 
 impl DecodedPackEntry {
@@ -741,7 +753,7 @@ pub fn read_object_header_at<F>(
 where
     F: FnMut(&ObjectId, usize) -> Result<Option<PackObjectHeader>>,
 {
-    read_object_header_at_inner(
+    read_object_header_at_with_cache(
         pack_bytes,
         offset,
         format,
@@ -829,8 +841,13 @@ where
         checked_cached_header_depth(offset, initial_delta_depth, header.delta_depth)?;
         return Ok(header);
     }
-    read_object_header_at_inner(
-        pack_bytes,
+    let trailer_offset = pack_bytes
+        .len()
+        .checked_sub(format.raw_len())
+        .ok_or_else(|| GitError::InvalidFormat("pack smaller than its trailer".into()))?;
+    read_object_header_at_source(
+        &SlicePackSource::new(pack_bytes),
+        trailer_offset as u64,
         offset,
         format,
         initial_delta_depth,
@@ -839,8 +856,9 @@ where
     )
 }
 
-pub(crate) fn read_object_header_at_inner<F, C>(
-    pack_bytes: &[u8],
+pub(crate) fn read_object_header_at_source<S, F, C>(
+    source: &S,
+    trailer_offset: u64,
     offset: u64,
     format: ObjectFormat,
     delta_depth: usize,
@@ -848,45 +866,52 @@ pub(crate) fn read_object_header_at_inner<F, C>(
     type_cache: &mut C,
 ) -> Result<PackObjectHeader>
 where
+    S: PackReadSource,
     F: FnMut(&ObjectId, usize) -> Result<Option<PackObjectHeader>>,
     C: HeaderTypeCache + ?Sized,
 {
-    let trailer_offset = pack_bytes
-        .len()
-        .checked_sub(format.raw_len())
-        .ok_or_else(|| GitError::InvalidFormat("pack smaller than its trailer".into()))?;
-    let entry_region = pack_entry_region(pack_bytes, trailer_offset)?;
-    let mut cursor = usize::try_from(offset)
-        .ok()
-        .filter(|&value| value < trailer_offset)
-        .ok_or_else(|| GitError::InvalidFormat("pack object offset out of range".into()))?;
-    let header = parse_entry_header(entry_region, &mut cursor)?;
-    let base = parse_entry_base(entry_region, &mut cursor, offset, format, header.kind)?;
+    if let Some(header) = type_cache.get(offset) {
+        checked_cached_header_depth(offset, delta_depth, header.delta_depth)?;
+        return Ok(header);
+    }
+    let (header, base, size) = with_entry_bytes(source, trailer_offset, offset, |bytes| {
+        let mut cursor = 0;
+        let header = parse_entry_header(bytes, &mut cursor)?;
+        let base = parse_entry_base(bytes, &mut cursor, offset, format, header.kind)?;
+        let Some(base) = base else {
+            return Ok((header, None, header.size));
+        };
+        let next_depth = checked_header_delta_depth(offset, delta_depth)?;
+        let mut next = offset + bytes.len() as u64;
+        let mut prefix = [0; DELTA_HEADER_PREFIX_LEN];
+        let written = inflate_prefix(&bytes[cursor..], &mut prefix, |window| {
+            let wanted = (trailer_offset - next).min(window.len() as u64) as usize;
+            let count = source.read_at(next, &mut window[..wanted])?;
+            if count > wanted {
+                return Err(GitError::InvalidFormat(
+                    "pack source returned more bytes than requested".into(),
+                ));
+            }
+            next += count as u64;
+            Ok(count)
+        })?;
+        let size = decoded_delta_result_size(&prefix[..written])?;
+        Ok((header, Some((base, next_depth)), size))
+    })?;
     let resolved = match base {
         None => PackObjectHeader::undeltified(object_type_for_entry(header.kind)?, header.size),
-        Some(DeltaBase::Offset(base_offset)) => {
-            let next_delta_depth = checked_header_delta_depth(offset, delta_depth)?;
-            let size = delta_result_size_from_stream(&entry_region[cursor..])?;
+        Some((DeltaBase::Offset(base_offset), next_delta_depth)) => {
             // The end-of-chain type only depends on the base, so reuse it across
             // reads instead of re-walking the chain per object (sley#26).
-            let base_header = match type_cache.get(base_offset) {
-                Some(base_header) => {
-                    checked_cached_header_depth(
-                        base_offset,
-                        next_delta_depth,
-                        base_header.delta_depth,
-                    )?;
-                    base_header
-                }
-                None => read_object_header_at_inner(
-                    pack_bytes,
-                    base_offset,
-                    format,
-                    next_delta_depth,
-                    resolve_ref_base_type,
-                    type_cache,
-                )?,
-            };
+            let base_header = read_object_header_at_source(
+                source,
+                trailer_offset,
+                base_offset,
+                format,
+                next_delta_depth,
+                resolve_ref_base_type,
+                type_cache,
+            )?;
             let resolved_delta_depth = checked_header_delta_depth(offset, base_header.delta_depth)?;
             PackObjectHeader {
                 object_type: base_header.object_type,
@@ -894,9 +919,7 @@ where
                 delta_depth: resolved_delta_depth,
             }
         }
-        Some(DeltaBase::Ref(oid)) => {
-            let next_delta_depth = checked_header_delta_depth(offset, delta_depth)?;
-            let size = delta_result_size_from_stream(&entry_region[cursor..])?;
+        Some((DeltaBase::Ref(oid), next_delta_depth)) => {
             let base_header = resolve_ref_base_type(&oid, next_delta_depth)?
                 .ok_or_else(|| GitError::not_found(format!("ref-delta base object {oid}")))?;
             let resolved_delta_depth = checked_header_delta_depth(offset, base_header.delta_depth)?;
@@ -954,14 +977,6 @@ fn checked_cached_header_depth(
 /// and result-size varints are needed. Each varint is at most 10 bytes, so a short
 /// prefix always covers both without inflating the delta instructions.
 pub(crate) const DELTA_HEADER_PREFIX_LEN: usize = 32;
-
-/// Result size of a delta whose zlib-compressed stream starts at `compressed`,
-/// inflating only the short prefix that holds its two leading varints.
-pub(crate) fn delta_result_size_from_stream(compressed: &[u8]) -> Result<u64> {
-    let mut prefix = [0u8; DELTA_HEADER_PREFIX_LEN];
-    let written = inflate_prefix(compressed, &mut prefix)?;
-    decoded_delta_result_size(&prefix[..written])
-}
 
 /// The pack's entry region: everything between the 12-byte header and the
 /// trailing checksum.

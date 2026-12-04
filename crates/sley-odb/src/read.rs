@@ -12,13 +12,13 @@
 //! alternates and a refreshed loose probe; or, when a packed copy is corrupt,
 //! every redundant copy before the original error is reported.
 
-use crate::pack::{LruOffsetCache, PackData, PackDeltaCacheAdapter, verify_reads_enabled};
+use crate::pack::{LruOffsetCache, PackDeltaCacheAdapter, verify_reads_enabled};
 use crate::registry::PackLookup;
 use crate::{FileObjectDatabase, ObjectReader, implied_empty_tree_object};
 use sley_core::{GitError, MissingObjectContext, ObjectId, Result};
 use sley_object::EncodedObject;
 use sley_pack::chain::{DeltaChainBase, DeltaChainResolver, DeltaChainStep, resolve_delta_chain};
-use sley_pack::{DecodedPackEntry, DeltaBase, PackDeltaCache, PackIndex, read_pack_entry_at};
+use sley_pack::{DecodedPackEntry, DeltaBase, PackDeltaCache, PackIndex};
 use smallvec::SmallVec;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -129,7 +129,6 @@ struct PackScan {
 struct Source {
     store: usize,
     lookup: PackLookup,
-    bytes: Option<Arc<PackData>>,
     cache: Option<Arc<Mutex<LruOffsetCache>>>,
 }
 
@@ -212,7 +211,6 @@ impl<'a> Reader<'a> {
                 self.sources.push(Source {
                     store,
                     lookup,
-                    bytes: None,
                     cache,
                 });
                 self.sources.len() - 1
@@ -423,17 +421,12 @@ impl<'a> Reader<'a> {
         {
             return Ok(DeltaChainStep::Resolved(object));
         }
-        if self.sources[source].bytes.is_none() {
-            let state = &self.sources[source];
-            let bytes = state.lookup.pack_bytes(self.store(state.store))?;
-            self.sources[source].bytes = Some(bytes);
-        }
         let state = &self.sources[source];
         let store = state.store;
-        let Some(bytes) = &state.bytes else {
-            return Err(invariant("pack source without bytes"));
-        };
-        let entry = read_pack_entry_at(bytes, offset, self.store(store).format)?;
+        let pack = self
+            .store(store)
+            .cached_pack_source(state.lookup.pack_path())?;
+        let entry = pack.read_entry_at(offset)?;
         let base = match entry.base() {
             None => {
                 return Ok(DeltaChainStep::Base(Entry::Packed {

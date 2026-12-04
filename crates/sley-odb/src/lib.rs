@@ -47,8 +47,7 @@ pub struct ReusablePackCandidate {
     /// In-memory pack bytes supplied by generic readers.
     pub pack: Arc<[u8]>,
     /// File-backed pack source supplied by filesystem readers. When present,
-    /// reachable-pack reuse validates and streams this path through the ODB's
-    /// mmap-capable loader instead of copying the complete pack into the heap.
+    /// reachable-pack reuse validates and streams this path in bounded chunks.
     pub pack_path: Option<PathBuf>,
     pub entries: Vec<PackIndexEntry>,
     pub pack_checksum: ObjectId,
@@ -3056,36 +3055,18 @@ mod tests {
         assert_eq!(first_registry.fingerprint.pack_count, 1);
         assert_eq!(first_registry.packs.len(), 1);
         assert!(first_registry.packs[0].index.read().is_none());
-        assert!(
-            first_registry.packs[0]
-                .data
-                .lock()
-                .expect("test operation should succeed")
-                .is_none()
-        );
+        assert!(db.pack_source.read().is_none());
 
-        // Existence checks use the parsed index directly and do not load pack
-        // bytes; a full read fills the registry-owned pack data handle.
+        // Existence checks use the parsed index directly. A full read opens
+        // the pack source.
         assert!(
             db.contains(&first_oid)
                 .expect("test operation should succeed")
         );
         assert!(first_registry.packs[0].index.read().is_some());
-        assert!(
-            first_registry.packs[0]
-                .data
-                .lock()
-                .expect("test operation should succeed")
-                .is_none()
-        );
+        assert!(db.pack_source.read().is_none());
         assert_eq!(read_object_for_assert(&db, &first_oid), first);
-        assert!(
-            first_registry.packs[0]
-                .data
-                .lock()
-                .expect("test operation should succeed")
-                .is_some()
-        );
+        assert!(db.pack_source.read().is_some());
 
         let second = EncodedObject::new(ObjectType::Blob, b"registry second\n".to_vec());
         let second_oid = second
