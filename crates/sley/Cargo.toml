@@ -25,7 +25,7 @@ sley-refs.workspace = true
 sley-rev.workspace = true
 sley-sequencer = { workspace = true, optional = true }
 sley-worktree = { workspace = true, optional = true }
-sley-remote = { path = "../sley-remote", version = "0.13.1", optional = true, default-features = false }
+sley-remote = { path = "../sley-remote", version = "0.13.2", optional = true, default-features = false }
 
 [features]
 default = ["mmap", "fast-sha1"]
@@ -47,8 +47,7 @@ default-http-client = ["remote", "sley-remote/default-http-client"]
 # Hardware-accelerated SHA-1 backend (forwarded to sley-core via sley-odb).
 # Default-on for facade builds. OIDs are byte-identical either way.
 fast-sha1 = ["sley-core/fast-sha1", "sley-odb/fast-sha1"]
-# Memory-map pack files (forwarded to sley-odb). Pulls in sley-mmap, the only crate
-# with unsafe; default-on for the facade while remaining opt-in on sley-odb.
+# Memory-map pack indexes (forwarded to sley-odb). Default-on for the facade.
 mmap = ["sley-odb/mmap"]
 # TLS backend for HTTPS remotes (forwarded to sley-remote / sley-transport).
 # `full` selects rustls; minimal remote builds have no built-in HTTP client.
