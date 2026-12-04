@@ -93,10 +93,15 @@ pub(crate) type PackRegistryCache = Arc<Mutex<Option<Arc<PackRegistrySnapshot>>>
 
 #[derive(Debug, Clone)]
 pub(crate) struct PackLookup {
-    pub(crate) pack: PathBuf,
-    pub(crate) registered: Option<Arc<RegisteredPack>>,
+    source: PackLookupSource,
     pub(crate) offset: u64,
     pub(crate) checksum: ObjectId,
+}
+
+#[derive(Debug, Clone)]
+enum PackLookupSource {
+    Registered(Arc<RegisteredPack>),
+    Path(PathBuf),
 }
 
 impl PackLookup {
@@ -106,8 +111,7 @@ impl PackLookup {
         checksum: ObjectId,
     ) -> Self {
         Self {
-            pack: pack.pack.clone(),
-            registered: Some(pack),
+            source: PackLookupSource::Registered(pack),
             offset,
             checksum,
         }
@@ -115,24 +119,26 @@ impl PackLookup {
 
     pub(crate) fn from_path(pack: PathBuf, offset: u64, checksum: ObjectId) -> Self {
         Self {
-            pack,
-            registered: None,
+            source: PackLookupSource::Path(pack),
             offset,
             checksum,
         }
     }
 
     pub(crate) fn pack_path(&self) -> &Path {
-        &self.pack
+        match &self.source {
+            PackLookupSource::Registered(pack) => &pack.pack,
+            PackLookupSource::Path(path) => path,
+        }
     }
 
     pub(crate) fn pack_index(
         &self,
         database: &FileObjectDatabase,
     ) -> Result<Arc<PackIndexViewData>> {
-        let index = match &self.registered {
-            Some(pack) => pack.index(database.format),
-            None => database.cached_pack_index(&self.pack.with_extension("idx")),
+        let index = match &self.source {
+            PackLookupSource::Registered(pack) => pack.index(database.format),
+            PackLookupSource::Path(path) => database.cached_pack_index(&path.with_extension("idx")),
         }?;
         if index.pack_checksum != self.checksum {
             return Err(GitError::not_found("pack index generation changed"));
@@ -144,9 +150,9 @@ impl PackLookup {
         &self,
         database: &FileObjectDatabase,
     ) -> Option<Arc<Mutex<LruOffsetCache>>> {
-        match &self.registered {
-            Some(pack) => Some(Arc::clone(&pack.delta_cache)),
-            None => database.pack_delta_cache(&self.pack, self.checksum),
+        match &self.source {
+            PackLookupSource::Registered(pack) => Some(Arc::clone(&pack.delta_cache)),
+            PackLookupSource::Path(path) => database.pack_delta_cache(path, self.checksum),
         }
     }
 
@@ -154,9 +160,9 @@ impl PackLookup {
         &self,
         database: &FileObjectDatabase,
     ) -> Option<PackHeaderTypeCache> {
-        match &self.registered {
-            Some(pack) => Some(Arc::clone(&pack.header_type_cache)),
-            None => database.pack_header_type_cache(&self.pack, self.checksum),
+        match &self.source {
+            PackLookupSource::Registered(pack) => Some(Arc::clone(&pack.header_type_cache)),
+            PackLookupSource::Path(path) => database.pack_header_type_cache(path, self.checksum),
         }
     }
 }

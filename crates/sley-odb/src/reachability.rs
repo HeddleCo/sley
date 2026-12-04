@@ -2581,7 +2581,7 @@ mod pack_reuse_tests {
     #[test]
     fn generation_reuse_keeps_one_candidate_descriptor() {
         let root = unique_temp_path(&env::temp_dir());
-        fs::create_dir(&root).expect("create fixture directory");
+        let db = FileObjectDatabase::new(root.join("objects"), ObjectFormat::Sha1);
         let open_candidates = || {
             fs::read_dir("/proc/self/fd")
                 .expect("list this process's descriptors")
@@ -2589,12 +2589,25 @@ mod pack_reuse_tests {
                 .filter(|path| path.starts_with(&root))
                 .count()
         };
-        let candidates = (0..12)
-            .map(|id| {
-                let object = EncodedObject::new(ObjectType::Blob, vec![id]);
-                let pack = PackFile::write_undeltified_sha1(&[object]).expect("write pack");
-                let path = root.join(format!("{id}.pack"));
-                let candidate = file_candidate(&path, &pack);
+        let mut oids = HashSet::new();
+        for id in 0..12 {
+            let object = EncodedObject::new(ObjectType::Blob, vec![id]);
+            let pack = PackFile::write_undeltified_sha1(&[object]).expect("write pack");
+            db.install_pack(&pack)
+                .expect("install candidate in repository");
+            oids.insert(pack.entries[0].oid);
+        }
+        let candidates = db
+            .reusable_pack_candidates(&oids)
+            .expect("discover candidates");
+        assert_eq!(candidates.len(), 12);
+        let paths = candidates
+            .iter()
+            .map(|candidate| candidate.pack_path.clone().expect("file-backed candidate"))
+            .collect::<Vec<_>>();
+        let candidates = candidates
+            .into_iter()
+            .map(|candidate| {
                 validate_reusable_pack_candidate(ObjectFormat::Sha1, candidate)
                     .expect("validate candidate")
                     .expect("accept candidate")
@@ -2611,8 +2624,9 @@ mod pack_reuse_tests {
             assert_eq!(open_candidates(), 1);
         }
         let last = candidates.last().expect("last candidate");
-        fs::copy(root.join("0.pack"), root.join("staged.pack")).expect("stage other pack");
-        fs::rename(root.join("staged.pack"), root.join("11.pack")).expect("replace last pack");
+        let staged = root.join("staged.pack");
+        fs::copy(&paths[0], &staged).expect("stage other pack");
+        fs::rename(staged, paths.last().expect("last path")).expect("replace last pack");
         drop(copy);
         let result = last.pack.reopen();
         assert!(

@@ -208,7 +208,7 @@ impl<'a> Reader<'a> {
         let offset = lookup.offset;
         let existing = self.sources.iter().position(|source| {
             source.store == store
-                && source.lookup.pack == lookup.pack
+                && source.lookup.pack_path() == lookup.pack_path()
                 && source.lookup.checksum == lookup.checksum
         });
         let source = match existing {

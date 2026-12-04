@@ -1409,10 +1409,7 @@ impl FileObjectDatabase {
         pack_lookup: &PackLookup,
         offset: u64,
     ) -> Result<Option<ObjectId>> {
-        let index_path = match &pack_lookup.registered {
-            Some(pack) => pack.idx.clone(),
-            None => pack_lookup.pack.with_extension("idx"),
-        };
+        let index_path = pack_lookup.pack_path().with_extension("idx");
         match pack_lookup.pack_index(self) {
             Ok(index) => {
                 if let Some(reverse) = self.cached_pack_reverse_index(&index_path, &index)? {
@@ -1634,12 +1631,16 @@ impl FileObjectDatabase {
                 "multi-pack-index object points past pack table".into(),
             ));
         };
-        let stem = pack_name
+        let pack = if let Some(stem) = pack_name.strip_suffix(".idx") {
+            pack_dir.join(format!("{stem}.pack"))
+        } else {
+            pack_dir.join(pack_name)
+        };
+        if let Some(checksum) = pack_name
             .strip_suffix(".idx")
             .or_else(|| pack_name.strip_suffix(".pack"))
-            .unwrap_or(pack_name);
-        let pack = pack_dir.join(format!("{stem}.pack"));
-        if let Some(checksum) = pack_name_checksum(stem, self.format) {
+            .and_then(|stem| pack_name_checksum(stem, self.format))
+        {
             return Ok(Some(PackLookup::from_path(pack, entry.offset, checksum)));
         }
         // Noncanonical names can be recycled. Use the actual sidecar's
