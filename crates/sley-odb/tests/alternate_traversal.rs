@@ -6,7 +6,10 @@
 //! vanished at open (a concurrent repack) is skipped like git does.
 #![cfg(unix)]
 
-use sley_core::diagnostics::{DiagnosticSink, DiagnosticStream, Diagnostics};
+#[path = "support/stderr.rs"]
+mod stderr;
+
+use sley_core::diagnostics::Diagnostics;
 use sley_core::{GitError, ObjectFormat, ObjectId};
 use sley_object::{EncodedObject, ObjectType};
 use sley_odb::{FileObjectDatabase, ObjectReader, ObjectWriter, PackOpenError};
@@ -15,9 +18,9 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use std::{fs, io};
+use stderr::Stderr;
 
 const FORMAT: ObjectFormat = ObjectFormat::Sha1;
 
@@ -307,20 +310,6 @@ fn a_vanished_pack_alone_reads_as_absent() {
     let db = open();
     assert_eq!(db.write_object(target).expect("write new object"), oid);
     assert!(db.loose().object_path(&oid).expect("path").exists());
-}
-
-/// Collects stderr diagnostics, one entry per emitted line.
-#[derive(Clone, Default)]
-struct Stderr(Arc<Mutex<Vec<String>>>);
-
-impl DiagnosticSink for Stderr {
-    fn write(&self, stream: DiagnosticStream, bytes: &[u8]) -> io::Result<()> {
-        if stream == DiagnosticStream::Stderr {
-            let mut lines = self.0.lock().expect("diagnostic lines");
-            lines.extend(String::from_utf8_lossy(bytes).lines().map(str::to_owned));
-        }
-        Ok(())
-    }
 }
 
 /// Ruling c-7412212404 (i) and r9 item 3: with a damaged alternate A and the

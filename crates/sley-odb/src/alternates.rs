@@ -2,9 +2,10 @@
 //!
 //! Every lookup that walks a store's alternates records their failures here:
 //!
-//! 1. A pack enumerated but gone at open (a concurrent repack, a dangling
-//!    pack) is skipped, as git does: it is not remembered. So is a store
-//!    that reports the looked-up object itself missing.
+//! 1. A pack enumerated but gone at open (a concurrent repack) is skipped, as
+//!    git does: it is not remembered. So is a store that reports the
+//!    looked-up object itself missing. A dangling `.pack` link is present, so
+//!    it is a failure under rule 2, not absence.
 //! 2. Any other failure, such as a pack that cannot be bound to its index, is
 //!    remembered (first error wins) and the walk continues.
 //! 3. A later source that supplies the object wins. Otherwise the remembered

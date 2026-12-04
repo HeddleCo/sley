@@ -925,19 +925,12 @@ pub(crate) fn scan_pack_registry(
     let mut paths: Vec<_> = fingerprint
         .packs
         .iter()
-        .filter_map(|path| match fs::metadata(path) {
-            Ok(metadata) if metadata.is_file() => {
-                Some((metadata.modified().ok(), metadata.len(), path))
-            }
+        .filter_map(|path| match probe_pack_dir_file(path) {
+            Ok(Some(metadata)) => Some((metadata.modified().ok(), metadata.len(), path)),
             // Unlinked since the listing (a concurrent repack): skip it.
-            _ if fs::symlink_metadata(path)
-                .is_err_and(|err| err.kind() == io::ErrorKind::NotFound) =>
-            {
-                None
-            }
-            // Anything else in the slot (a FIFO, a directory, a dangling
-            // link) is present: binding it below refuses it as InvalidData.
-            _ => Some((None, 0, path)),
+            Ok(None) => None,
+            // Present but invalid: binding it below refuses it.
+            Err(_) => Some((None, 0, path)),
         })
         .collect();
     // Seed Git's most-recently-used search order with newer/larger packs.
@@ -1131,26 +1124,28 @@ fn bind_listed_pack(
     Ok(Some((stem, pack)))
 }
 
-/// Open a pack-directory file (`.pack`, `.idx`, `.rev`, a MIDX layer or its
-/// chain) only if it is a regular file. `None` means the slot is empty: `lstat`
-/// finds nothing there. Anything else that does not resolve to a regular file
-/// (a dangling or looping symlink, a directory, a FIFO) is present but invalid,
-/// `InvalidData`. The open is non-blocking and the type is checked again on
-/// the opened handle, so a FIFO swapped in after the check is never waited on.
-pub(crate) fn open_pack_dir_file(path: &Path) -> io::Result<Option<fs::File>> {
-    let not_regular = || io::Error::new(io::ErrorKind::InvalidData, "not a regular file");
-    let unresolved = |err: io::Error| match fs::symlink_metadata(path) {
+/// Classify a pack-directory slot with one probe: `None` when `lstat` finds it
+/// empty, the metadata of a regular file, and `InvalidData` for anything else
+/// present (a dangling or looping link, a directory, a FIFO).
+fn probe_pack_dir_file(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    let err = match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => return Ok(Some(metadata)),
+        Ok(_) => io::Error::other("not a regular file"),
+        Err(err) => err,
+    };
+    match fs::symlink_metadata(path) {
         Err(slot) if slot.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(slot) => Err(slot),
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("path does not resolve to a file: {err}"),
-        )),
-    };
-    match fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() => {}
-        Ok(_) => return Err(not_regular()),
-        Err(err) => return unresolved(err),
+        Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, err)),
+    }
+}
+
+/// Open a pack-directory file only if [`probe_pack_dir_file`] finds a regular
+/// file there. The open is non-blocking and the type is checked again on the
+/// opened handle, so a FIFO swapped in after the probe is never waited on.
+pub(crate) fn open_pack_dir_file(path: &Path) -> io::Result<Option<fs::File>> {
+    if probe_pack_dir_file(path)?.is_none() {
+        return Ok(None);
     }
     #[cfg(test)]
     scan_hook::fire(path);
@@ -1160,11 +1155,17 @@ pub(crate) fn open_pack_dir_file(path: &Path) -> io::Result<Option<fs::File>> {
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
     let file = match options.open(path) {
         Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return unresolved(err),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let present = |_| Err(io::Error::new(io::ErrorKind::InvalidData, err));
+            return probe_pack_dir_file(path)?.map_or(Ok(None), present);
+        }
         Err(err) => return Err(err),
     };
     if !file.metadata()?.is_file() {
-        return Err(not_regular());
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
     }
     Ok(Some(file))
 }
@@ -1577,12 +1578,17 @@ mod vanished_pack_tests {
     }
 }
 
+#[cfg(all(test, unix))]
+#[path = "../tests/support/stderr.rs"]
+mod test_stderr;
+
 /// r11: every pack-directory file the snapshot and reuse paths open goes
 /// through [`open_pack_dir_file`]. A FIFO, directory or dangling link there is
 /// present but invalid, never a hang. Every cell is bounded: a blocked open is
 /// released by opening the FIFO's write end, and the cell fails.
 #[cfg(all(test, unix))]
 mod pack_dir_engine_tests {
+    use super::test_stderr::Stderr;
     use super::{PackOpenError, load_reuse_candidate, scan_hook};
     use crate::FileObjectDatabase;
     use crate::ObjectReader;
@@ -1904,24 +1910,6 @@ mod pack_dir_engine_tests {
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
-    /// Stderr diagnostics, one entry per line.
-    #[derive(Clone, Default)]
-    struct Stderr(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
-
-    impl sley_core::diagnostics::DiagnosticSink for Stderr {
-        fn write(
-            &self,
-            stream: sley_core::diagnostics::DiagnosticStream,
-            bytes: &[u8],
-        ) -> io::Result<()> {
-            if stream == sley_core::diagnostics::DiagnosticStream::Stderr {
-                let mut lines = self.0.lock().expect("lines");
-                lines.extend(String::from_utf8_lossy(bytes).lines().map(str::to_owned));
-            }
-            Ok(())
-        }
-    }
-
     /// The registry's sorting pass classifies a listed `.pack` by lstat: a
     /// FIFO, directory or dangling link next to a valid `.idx` is present,
     /// so the strict snapshot refuses it with InvalidData at the `.pack` and
@@ -1986,11 +1974,13 @@ mod pack_dir_engine_tests {
             let healthy = store.target_installed.pack_path.clone();
             match (refused, strict) {
                 (false, Ok(bound)) if bound.contains(&pack) == slot.is_some() => {}
-                (true, Err(error)) => {
-                    if let Err(why) = invalid_data_at(&error, &pack) {
-                        failures.push(format!("{slot:?}: strict {why}"));
-                    }
-                }
+                // The typed error, never a bare InvalidData.
+                (true, Err(error)) => match crate::alternates::pack_open_error(&error) {
+                    Some(open)
+                        if open.failed_path == pack
+                            && open.source.kind() == io::ErrorKind::InvalidData => {}
+                    _ => failures.push(format!("{slot:?}: strict {error:?}, want PackOpenError")),
+                },
                 (_, other) => failures.push(format!("{slot:?}: strict snapshot {other:?}")),
             }
             match reuse {
@@ -2091,6 +2081,7 @@ mod pack_dir_engine_tests {
                 .chain(&store.other_pack.entries)
                 .map(|entry| entry.oid)
                 .collect();
+            let target = store.target.object_id(FORMAT).expect("oid");
             let absent = blob("absent").object_id(FORMAT).expect("oid");
             let swap = (what == "chain-swap").then(|| fifo.clone());
             let outcome = bounded(vec![fifo.clone()], move || {
@@ -2109,12 +2100,13 @@ mod pack_dir_engine_tests {
                     .iter()
                     .map(|oid| db.read_object(oid).map(|_| ()))
                     .collect();
+                let body = db.read_object(&target).map(|object| object.body.clone());
                 let missed = db.read_object(&absent).map(|_| ());
                 scan_hook::clear();
-                (served, missed)
+                (served, body, missed)
             });
-            let (served, missed) = match outcome {
-                Ok(pair) => pair,
+            let (served, body, missed) = match outcome {
+                Ok(outcome) => outcome,
                 Err(why) => {
                     failures.push(format!("{what}: {why}"));
                     continue;
@@ -2124,6 +2116,13 @@ mod pack_dir_engine_tests {
                 if let Err(error) = result {
                     failures.push(format!("{what}: indexed lookup {error:?}"));
                 }
+            }
+            match (what, body) {
+                ("monolithic" | "layer", Ok(body)) if body == store.target.body => {}
+                ("monolithic" | "layer", other) => {
+                    failures.push(format!("{what}: target body {other:?}"));
+                }
+                _ => {}
             }
             match (what, missed) {
                 ("chain" | "chain-swap", _) => {}
