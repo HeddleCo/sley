@@ -78,10 +78,11 @@ enum Stage {
     /// The registry-selected pack copy is being read.
     Primary { source: usize },
     /// No pack copy: alternates are being read, then loose storage is
-    /// re-probed. `loose_error` is the earlier loose failure, if any.
+    /// re-probed. `first_error` is the earliest loose or alternate failure,
+    /// reported only if no remaining source supplies the object.
     Alternates {
         remaining: VecDeque<Location>,
-        loose_error: Option<GitError>,
+        first_error: Option<GitError>,
     },
     /// A copy was corrupt: try every redundant copy, ignoring their errors,
     /// then report `error`. Search other packs in the same snapshot first.
@@ -288,7 +289,7 @@ impl<'a> Reader<'a> {
     /// No packed copy: try loose storage, then the alternates.
     fn without_pack_copy(&mut self, store: usize, oid: ObjectId) -> Result<Start> {
         let db = self.store(store);
-        let loose_error = match db.loose.read_object(&oid) {
+        let first_error = match db.loose.read_object(&oid) {
             Ok(object) => return Ok(Start::Resolved(object)),
             Err(GitError::NotFound(_)) => None,
             Err(error) => Some(error),
@@ -298,7 +299,7 @@ impl<'a> Reader<'a> {
         }
         let mut stage = Stage::Alternates {
             remaining: self.alternate_locations(store, oid),
-            loose_error,
+            first_error,
         };
         Ok(match self.advance(store, oid, &mut stage)? {
             Next::Resolved(object) => Start::Resolved(object),
@@ -312,7 +313,7 @@ impl<'a> Reader<'a> {
             Stage::Primary { .. } => Err(invariant("single-copy stage advanced")),
             Stage::Alternates {
                 remaining,
-                loose_error,
+                first_error,
             } => {
                 if let Some(location) = remaining.pop_front() {
                     return Ok(Next::Attempt(location));
@@ -326,7 +327,7 @@ impl<'a> Reader<'a> {
                     Err(GitError::NotFound(_)) => {}
                     Err(error) => return Err(error),
                 }
-                Err(loose_error.take().unwrap_or_else(|| {
+                Err(first_error.take().unwrap_or_else(|| {
                     GitError::object_not_found_in(oid, MissingObjectContext::Read)
                 }))
             }
@@ -411,7 +412,14 @@ impl<'a> Reader<'a> {
                 lookup.stage = Self::redundant_stage(source, error);
                 self.advance(store, oid, &mut lookup.stage)
             }
-            Stage::Alternates { .. } if !matches!(error, GitError::NotFound(_)) => Err(error),
+            // A broken alternate must not hide a healthy later one; its error
+            // is still returned when no remaining source has the object.
+            Stage::Alternates { first_error, .. } => {
+                if !matches!(error, GitError::NotFound(_)) {
+                    first_error.get_or_insert(error);
+                }
+                self.advance(store, oid, &mut lookup.stage)
+            }
             stage => self.advance(store, oid, stage),
         }
     }
