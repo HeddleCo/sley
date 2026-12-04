@@ -11,6 +11,7 @@ use sley_core::{GitError, ObjectFormat, ObjectId};
 use sley_object::{EncodedObject, ObjectType};
 use sley_odb::{FileObjectDatabase, ObjectReader, ObjectWriter, PackOpenError};
 use sley_pack::{MultiPackIndex, MultiPackIndexEntry, PackFile, PackWrite};
+use std::collections::HashSet;
 use std::error::Error;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -473,4 +474,263 @@ fn r9_a_failing_final_loose_retry_keeps_the_first_error() {
             fs::remove_file(&path).expect("reset");
         }
     }
+}
+
+/// What sits at the unrelated pack X's `.idx` slot in a reuse-discovery store.
+/// Each is present but cannot be bound (r9 item 1).
+#[derive(Clone, Copy, Debug)]
+enum UnusablePack {
+    TruncatedIdx,
+    IdxTrailerMismatch,
+    DanglingSymlinkIdx,
+    NotADirectoryIdx,
+    DirectoryIdx,
+    FifoIdx,
+    /// No `.idx`; the MIDX lists X but X's payload bytes are another pack's.
+    MidxOnlyNameMismatch,
+}
+
+const UNUSABLE_PACKS: [UnusablePack; 7] = [
+    UnusablePack::TruncatedIdx,
+    UnusablePack::IdxTrailerMismatch,
+    UnusablePack::DanglingSymlinkIdx,
+    UnusablePack::NotADirectoryIdx,
+    UnusablePack::DirectoryIdx,
+    UnusablePack::FifoIdx,
+    UnusablePack::MidxOnlyNameMismatch,
+];
+
+/// A store holding healthy pack H and unrelated pack X, X made unusable as
+/// `unusable` says, optionally under a MIDX over both.
+struct ReuseStore {
+    dir: PathBuf,
+    healthy_oid: ObjectId,
+    healthy_pack: PathBuf,
+    unusable_oid: ObjectId,
+    unusable_pack: PathBuf,
+}
+
+fn write_midx(dir: &Path, packs: &[(&str, &PackWrite)]) {
+    let mut packs = packs.to_vec();
+    packs.sort_by_key(|(name, _)| *name);
+    let names: Vec<_> = packs
+        .iter()
+        .map(|(name, _)| format!("{name}.idx"))
+        .collect();
+    let mut entries: Vec<_> = (0u32..)
+        .zip(&packs)
+        .flat_map(|(id, (_, pack))| {
+            pack.entries.iter().map(move |entry| MultiPackIndexEntry {
+                oid: entry.oid,
+                pack_int_id: id,
+                offset: entry.offset,
+                force_large_offset: false,
+            })
+        })
+        .collect();
+    entries.sort_by_key(|entry| entry.oid);
+    let midx = MultiPackIndex::write(FORMAT, 1, &names, &entries).expect("write MIDX");
+    fs::write(dir.join("pack/multi-pack-index"), midx).expect("install MIDX");
+}
+
+fn reuse_store(dir: &Path, unusable: UnusablePack, midx: bool) -> ReuseStore {
+    let store = FileObjectDatabase::new(dir, FORMAT);
+    let healthy = undeltified(&blob(&format!("healthy {unusable:?} {midx}")));
+    let broken = undeltified(&blob(&format!("unusable {unusable:?} {midx}")));
+    let healthy_installed = store.install_pack(&healthy).expect("install H");
+    let x = store.install_pack(&broken).expect("install X");
+    if midx || matches!(unusable, UnusablePack::MidxOnlyNameMismatch) {
+        write_midx(
+            dir,
+            &[
+                (&healthy_installed.pack_name, &healthy),
+                (&x.pack_name, &broken),
+            ],
+        );
+    }
+    let other = undeltified(&blob(&format!("another pack {unusable:?} {midx}")));
+    let replace_index = |occupy: &dyn Fn(&Path)| {
+        fs::remove_file(&x.index_path).expect("remove X's index");
+        occupy(&x.index_path);
+    };
+    match unusable {
+        UnusablePack::TruncatedIdx => fs::OpenOptions::new()
+            .write(true)
+            .open(&x.index_path)
+            .and_then(|index| index.set_len(4))
+            .expect("truncate index"),
+        UnusablePack::IdxTrailerMismatch => {
+            // X's own entries with a pack checksum that is not X's trailer.
+            let mut index = broken.index.clone();
+            let at = index.len() - 2 * FORMAT.raw_len();
+            index[at] ^= 0xff;
+            fs::write(&x.index_path, index).expect("mismatch the index trailer");
+        }
+        UnusablePack::DanglingSymlinkIdx => {
+            replace_index(&|idx| symlink(dir.join("pack/missing"), idx).expect("dangling link"))
+        }
+        UnusablePack::NotADirectoryIdx => replace_index(&|idx| {
+            let file = dir.join("pack/plain");
+            fs::write(&file, b"a file").expect("plain file");
+            symlink(file.join("index"), idx).expect("link through a file")
+        }),
+        UnusablePack::DirectoryIdx => replace_index(&|idx| fs::create_dir(idx).expect("dir")),
+        UnusablePack::FifoIdx => replace_index(&|idx| {
+            let status = std::process::Command::new("mkfifo")
+                .arg(idx)
+                .status()
+                .expect("run mkfifo");
+            assert!(status.success(), "mkfifo failed");
+        }),
+        UnusablePack::MidxOnlyNameMismatch => {
+            replace_index(&|_| {});
+            fs::write(&x.pack_path, &other.pack).expect("replace pack under old name");
+        }
+    }
+    ReuseStore {
+        dir: dir.to_path_buf(),
+        healthy_oid: healthy.entries[0].oid,
+        healthy_pack: healthy_installed.pack_path,
+        unusable_oid: broken.entries[0].oid,
+        unusable_pack: x.pack_path,
+    }
+}
+
+/// Reuse discovery over `requested`, with the stderr lines it emitted.
+fn discover_reuse(
+    dir: &Path,
+    requested: &[ObjectId],
+) -> (sley_core::Result<Vec<PathBuf>>, Vec<String>) {
+    let stderr = Stderr::default();
+    let db = FileObjectDatabase::new(dir, FORMAT);
+    let requested: HashSet<_> = requested.iter().copied().collect();
+    let found = Diagnostics::new(stderr.clone()).scope(|| {
+        db.reusable_pack_candidates(&requested).map(|candidates| {
+            candidates
+                .into_iter()
+                .map(|candidate| candidate.pack_path.expect("file-backed candidate"))
+                .collect()
+        })
+    });
+    let lines = stderr.0.lock().expect("lines").clone();
+    (found, lines)
+}
+
+/// r10 item 1 (ruling c-7413082293): reuse discovery skips an unrelated pack
+/// that cannot be bound, with one warning naming it and the error kind, and
+/// still returns the healthy candidate.
+#[test]
+fn r10_reuse_discovery_skips_an_unusable_unrelated_pack() {
+    let root = Root::new("reuse-skip");
+    let mut failures = Vec::new();
+    for unusable in UNUSABLE_PACKS {
+        for midx in [false, true] {
+            let label = format!("{unusable:?} midx={midx}");
+            let store = reuse_store(&root.0.join(&label), unusable, midx);
+            let (found, lines) = discover_reuse(&store.dir, &[store.healthy_oid]);
+            let warnings: Vec<_> = lines
+                .iter()
+                .filter(|line| line.starts_with("warning:"))
+                .collect();
+            let pack = store.unusable_pack.display().to_string();
+            match found {
+                Ok(paths) if paths == [store.healthy_pack.clone()] => {}
+                other => failures.push(format!("{label}: candidates {other:?}")),
+            }
+            if warnings.len() != 1
+                || !warnings[0].contains(&pack)
+                || !warnings[0].contains("InvalidData")
+            {
+                failures.push(format!("{label}: want one warning naming X: {lines:#?}"));
+            }
+            println!("cell {label} {warnings:?}");
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// r10 item 2: reuse still fails when the unusable pack is the one holding a
+/// requested object (its MIDX entry or its own index places it there), and
+/// when the pack directory cannot be listed. A symlink to a valid index binds.
+#[test]
+fn r10_reuse_discovery_fails_for_a_requested_unusable_pack_or_a_listing_failure() {
+    let root = Root::new("reuse-fail");
+    let mut failures = Vec::new();
+    for unusable in UNUSABLE_PACKS {
+        for midx in [false, true] {
+            let label = format!("{unusable:?} midx={midx}");
+            let store = reuse_store(&root.0.join(&label), unusable, midx);
+            // Only a MIDX or X's own parseable index can place the object in X.
+            let placed = midx
+                || matches!(
+                    unusable,
+                    UnusablePack::IdxTrailerMismatch | UnusablePack::MidxOnlyNameMismatch
+                );
+            let (found, lines) =
+                discover_reuse(&store.dir, &[store.healthy_oid, store.unusable_oid]);
+            match (placed, found) {
+                (true, Err(error)) => match pack_open_error(&error) {
+                    Some(open)
+                        if open.pack_path == store.unusable_pack
+                            && open.source.kind() == io::ErrorKind::InvalidData => {}
+                    _ => failures.push(format!("{label}: wrong error {error:?}")),
+                },
+                (false, Ok(paths)) if paths == [store.healthy_pack.clone()] => {}
+                (_, other) => failures.push(format!("{label}: {other:?} {lines:#?}")),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+
+    // A pack directory that cannot be listed fails discovery.
+    let unlisted = root.0.join("unlisted");
+    fs::create_dir_all(&unlisted).expect("objects dir");
+    fs::write(unlisted.join("pack"), b"not a directory").expect("pack is a file");
+    let some_oid = blob("anything").object_id(FORMAT).expect("oid");
+    let (found, _) = discover_reuse(&unlisted, &[some_oid]);
+    let error = found.expect_err("a listing failure is an error");
+    assert!(pack_open_error(&error).is_none(), "{error:?}");
+
+    // A symlink to a valid index is X's sidecar and binds.
+    let linked = root.0.join("linked");
+    let store = FileObjectDatabase::new(&linked, FORMAT);
+    let object = blob("behind a linked index");
+    let written = undeltified(&object);
+    let installed = store.install_pack(&written).expect("install");
+    let real = linked.join("real-index");
+    fs::rename(&installed.index_path, &real).expect("move index aside");
+    symlink(&real, &installed.index_path).expect("link index");
+    let (found, lines) = discover_reuse(&linked, &[written.entries[0].oid]);
+    assert_eq!(found.expect("linked index binds"), [installed.pack_path]);
+    assert!(lines.is_empty(), "{lines:#?}");
+}
+
+/// r9 review SHOULD: the write warning names the alternate on one line, with
+/// control characters in its path escaped, and the I/O kind only.
+#[test]
+fn r10_the_write_warning_escapes_control_characters_in_the_alternate_path() {
+    let root = Root::new("write-warning-escape");
+    let a = root.0.join("alt\rwarning: forged\x1b[31m\x07");
+    broken_alternate(&a, Corruption::TruncatedIdx, "A");
+    let local = root.0.join("local");
+    configure_alternates(&local, &[&a]);
+    let target = blob("written past an oddly named alternate");
+    let stderr = Stderr::default();
+    let db = FileObjectDatabase::new(&local, FORMAT);
+    Diagnostics::new(stderr.clone())
+        .scope(|| db.write_object(target))
+        .expect("write locally");
+    let lines = stderr.0.lock().expect("lines").clone();
+    assert_eq!(lines.len(), 1, "one record: {lines:#?}");
+    let line = &lines[0];
+    assert!(!line.chars().any(char::is_control), "{line:?}");
+    assert!(
+        line.contains("alt\\rwarning: forged\\u{1b}[31m\\u{7}"),
+        "{line}"
+    );
+    assert!(line.contains("(InvalidData)"), "{line}");
+    assert!(
+        !line.contains("could not load pack"),
+        "no error details: {line}"
+    );
 }

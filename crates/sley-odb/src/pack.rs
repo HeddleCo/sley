@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use std::sync::{Arc, OnceLock};
 use std::{env, fs};
 
-use crate::alternates::AlternateErrors;
+use crate::alternates::{AlternateErrors, error_kind, pack_open_error, printable_path};
 use crate::{ObjectReader, ObjectWriter, ReusablePackCandidate, implied_empty_tree_object};
 
 use crate::install::{ObjectPrefixResolution, ObjectStorageInfo};
@@ -928,6 +928,7 @@ impl FileObjectDatabase {
             self.format,
             self.delta_base_cache_budget_per_pack,
             cache.as_ref(),
+            None,
         )?;
         *cache = Some(Arc::clone(&registry));
         Ok(registry)
@@ -963,10 +964,10 @@ impl FileObjectDatabase {
         let mut candidates = Vec::new();
         // Object reads surface errors from any alternate the transfer needs.
         // Reuse discovery is optional for alternates beyond those reads.
-        let snapshots = std::iter::once(self.pack_snapshot(false)?).chain(
+        let snapshots = std::iter::once(self.reuse_snapshot(object_ids)?).chain(
             self.alternate_stores()
                 .iter()
-                .filter_map(|store| store.pack_snapshot(false).ok()),
+                .filter_map(|store| store.reuse_snapshot(object_ids).ok()),
         );
         for snapshot in snapshots {
             let mut packs: Vec<_> = snapshot.packs.iter().collect();
@@ -988,6 +989,45 @@ impl FileObjectDatabase {
             }
         }
         Ok(candidates)
+    }
+
+    /// This store's packs for reuse discovery. A pack that cannot be bound is
+    /// not a candidate: it is skipped with one warning naming it and the error
+    /// kind. Skipping never serves its bytes; its objects still go through the
+    /// strict read path. Fails only when the skipped pack holds a requested
+    /// object, or the directory cannot be listed.
+    fn reuse_snapshot(
+        &self,
+        object_ids: &HashSet<ObjectId>,
+    ) -> Result<Arc<crate::registry::PackRegistrySnapshot>> {
+        match self.pack_snapshot(false) {
+            Err(error) if pack_open_error(&error).is_some() => {}
+            loaded => return loaded,
+        }
+        let mut unbound = Vec::new();
+        let snapshot = scan_pack_registry(
+            &self.pack_dir,
+            self.format,
+            self.delta_base_cache_budget_per_pack,
+            None,
+            Some(&mut unbound),
+        )?;
+        for error in unbound {
+            let Some(open) = pack_open_error(&error) else {
+                return Err(error);
+            };
+            if snapshot.may_hold_any(&open.pack_path, object_ids, self.format) {
+                return Err(error);
+            }
+            sley_core::diagnostic!(
+                Stderr,
+                true,
+                "warning: pack '{}' is not a reuse candidate ({})",
+                printable_path(&open.pack_path),
+                error_kind(&error)
+            );
+        }
+        Ok(snapshot)
     }
 
     pub(crate) fn packed_object_storage_info(

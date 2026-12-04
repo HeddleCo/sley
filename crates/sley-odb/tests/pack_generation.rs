@@ -220,6 +220,8 @@ fn r7_binding_reads_a_midx_pack_with_no_sidecar() {
 #[derive(Clone, Copy, Debug)]
 enum IndexSlot {
     DanglingSymlink,
+    /// A link whose target runs through a regular file (`NotADirectory`).
+    NotADirectoryLink,
     Directory,
     Fifo,
 }
@@ -246,6 +248,12 @@ fn occupy_index_slot(index_path: &std::path::Path, slot: IndexSlot) {
             std::os::unix::fs::symlink(index_path.with_extension("gone"), index_path)
                 .expect("dangling index link");
         }
+        IndexSlot::NotADirectoryLink => {
+            let file = index_path.with_extension("plain");
+            fs::write(&file, b"not a directory").expect("plain file");
+            std::os::unix::fs::symlink(file.join("index"), index_path)
+                .expect("index link through a file");
+        }
         IndexSlot::Directory => fs::create_dir(index_path).expect("index directory"),
         IndexSlot::Fifo => {
             let status = std::process::Command::new("mkfifo")
@@ -263,6 +271,7 @@ fn r9_an_invalid_index_slot_is_refused_never_served_by_midx_or_skipped() {
     let mut failures = Vec::new();
     for slot in [
         IndexSlot::DanglingSymlink,
+        IndexSlot::NotADirectoryLink,
         IndexSlot::Directory,
         IndexSlot::Fifo,
     ] {

@@ -280,6 +280,38 @@ impl PackRegistrySnapshot {
         Ok(None)
     }
 
+    /// Whether this store's MIDX, or the pack's own (unbound) index, places
+    /// one of `object_ids` in the pack at `pack_path`. Never serves the pack.
+    pub(crate) fn may_hold_any(
+        &self,
+        pack_path: &Path,
+        object_ids: &HashSet<ObjectId>,
+        format: ObjectFormat,
+    ) -> bool {
+        let stem = pack_path.file_stem();
+        let in_midx = self.midx.as_ref().is_ok_and(|layers| {
+            object_ids.iter().any(|oid| {
+                layers.iter().any(|layer| {
+                    layer
+                        .lookup
+                        .find(oid)
+                        .ok()
+                        .flatten()
+                        .and_then(|entry| layer.lookup.pack_name(entry.pack_int_id))
+                        .is_some_and(|name| Path::new(name).file_stem() == stem)
+                })
+            })
+        });
+        in_midx
+            || read_sidecar(&pack_path.with_extension("idx"))
+                .ok()
+                .flatten()
+                .and_then(|bytes| {
+                    PackIndexViewData::parse_trusted_source_without_checksum(bytes, format).ok()
+                })
+                .is_some_and(|index| object_ids.iter().any(|oid| index.find(oid).is_some()))
+    }
+
     pub(crate) fn orphan_index(&self, oid: &ObjectId) -> Result<Option<(&PackIndexViewData, u64)>> {
         if self.orphan_indexes.is_empty() {
             return Ok(None);
@@ -839,11 +871,15 @@ fn pack_dir_modified(pack_dir: &Path) -> Result<Option<std::time::SystemTime>> {
     }
 }
 
+/// Load the pack directory. A pack that cannot be bound fails the load, unless
+/// `unbound` collects such packs' errors (reuse discovery, which only
+/// optimises with them); a listing failure always fails it.
 pub(crate) fn scan_pack_registry(
     pack_dir: &Path,
     format: ObjectFormat,
     delta_base_cache_budget: usize,
     current: Option<&Arc<PackRegistrySnapshot>>,
+    mut unbound: Option<&mut Vec<GitError>>,
 ) -> Result<Arc<PackRegistrySnapshot>> {
     let modified = pack_dir_modified(pack_dir)?;
     let incremental_modified = pack_dir_modified(&pack_dir.join("multi-pack-index.d"))?;
@@ -916,99 +952,26 @@ pub(crate) fn scan_pack_registry(
     let mut packs = Vec::with_capacity(paths.len());
     let mut by_stem = HashMap::with_capacity(paths.len());
     for (_, _, path) in paths {
-        let Some(stem) = path.file_stem().map(|stem| stem.to_owned()) else {
-            continue;
+        let listed = BindListing {
+            indexes: &fingerprint.indexes,
+            midx_stems: &midx_stems,
+            loaded_packs: packs.len(),
         };
-        let idx = path.with_extension("idx");
-        let open_error = |failed_path: &Path, source| {
-            GitError::Callback(CallbackError::new(PackOpenError {
-                pack_path: path.clone(),
-                failed_path: failed_path.to_path_buf(),
-                loaded_packs: packs.len(),
-                source,
-            }))
-        };
-        let invalid_data = |failed_path: &Path, message| {
-            open_error(
-                failed_path,
-                io::Error::new(io::ErrorKind::InvalidData, message),
-            )
-        };
-        // Only an empty `.idx` slot is absent. Anything at the path, even a
-        // dangling symlink or a directory, is a sidecar that must bind.
-        let has_sidecar = match fs::symlink_metadata(&idx) {
-            Ok(_) => true,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-            Err(source) => return Err(open_error(&idx, source)),
-        };
-        if !has_sidecar && !midx_stems.contains(stem.as_os_str()) {
-            continue;
-        }
-        #[cfg(test)]
-        scan_hook::fire(path);
-        // A pack unlinked since the listing (a concurrent repack) is skipped
-        // alone; the rest of the snapshot still loads.
-        let mut file = match fs::File::open(path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(source) => return Err(open_error(path, source)),
-        };
-        // A sidecar that exists must parse: only an absent one lets MIDX
-        // offsets serve the pack.
-        let index = if has_sidecar {
-            let Some(bytes) = read_sidecar(&idx).map_err(|source| open_error(&idx, source))? else {
-                continue;
-            };
-            let index = PackIndexViewData::parse_trusted_source_without_checksum(
-                Arc::clone(&bytes),
-                format,
-            )
-            .map_err(|err| invalid_data(&idx, format!("index does not parse: {err}")))?;
-            Some((bytes, index))
-        } else {
-            None
-        };
-        // The trailer comes from the same descriptor that later serves reads.
-        let mut raw = [0; 32];
-        let raw = &mut raw[..format.raw_len()];
-        file.seek(SeekFrom::End(-(raw.len() as i64)))
-            .and_then(|_| file.read_exact(raw))
-            .map_err(|source| open_error(path, source))?;
-        let trailer = ObjectId::from_raw(format, raw)?;
-        let pack =
-            PinnedPack::from_sources(path.clone(), file, index, format, delta_base_cache_budget)?;
-        match pack.index() {
-            Some(index) if index.pack_checksum != trailer => {
-                return Err(invalid_data(
-                    &idx,
-                    format!(
-                        "index pack checksum {} does not match pack trailer {trailer}",
-                        index.pack_checksum
-                    ),
-                ));
+        match bind_listed_pack(path, &listed, format, delta_base_cache_budget) {
+            Ok(Some((stem, pack))) => {
+                by_stem.insert(stem, packs.len());
+                packs.push(Arc::new(pack));
             }
-            Some(_) => {}
-            // No sidecar: the pack is listed by the MIDX, whose offsets serve
-            // it, so only its name binds it. JGit and older Git name indexed
-            // packs otherwise.
-            None => {
-                let stem_hash = stem
-                    .to_str()
-                    .and_then(|stem| stem.strip_prefix("pack-"))
-                    .and_then(|hex| ObjectId::from_hex(format, hex).ok())
-                    .ok_or_else(|| {
-                        invalid_data(path, "pack name has no valid checksum".to_owned())
-                    })?;
-                if trailer != stem_hash {
-                    return Err(invalid_data(
-                        path,
-                        format!("pack trailer {trailer} does not match name {stem_hash}"),
-                    ));
+            Ok(None) => {}
+            // A pack that cannot be bound is not a candidate for a caller
+            // that only optimises with it; every other caller fails.
+            Err(error) => match unbound.as_deref_mut() {
+                Some(unbound) if crate::alternates::pack_open_error(&error).is_some() => {
+                    unbound.push(error);
                 }
-            }
+                _ => return Err(error),
+            },
         }
-        by_stem.insert(stem, packs.len());
-        packs.push(Arc::new(pack));
     }
     let mut orphan_indexes = HashMap::new();
     for stem in midx_stems {
@@ -1017,7 +980,8 @@ pub(crate) fn scan_pack_registry(
         }
         let mut name = stem.to_os_string();
         name.push(".idx");
-        if let Ok(bytes) = load_pack_index_data(&pack_dir.join(name))
+        // The payload is gone; its sidecar is read only if it is a file.
+        if let Ok(Some(bytes)) = read_sidecar(&pack_dir.join(name))
             && let Ok(index) =
                 PackIndexViewData::parse_trusted_source_without_checksum(bytes, format)
         {
@@ -1034,15 +998,133 @@ pub(crate) fn scan_pack_registry(
     }))
 }
 
-/// Read a pack's present `.idx`. `None` means it was unlinked since the
-/// listing. A path that does not lead to a regular file is invalid data.
-fn read_sidecar(idx: &Path) -> io::Result<Option<Arc<dyn PackIndexByteSource>>> {
-    let unresolved = || match fs::symlink_metadata(idx) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err),
+/// What the directory listing saw, for binding one listed pack.
+struct BindListing<'a> {
+    indexes: &'a HashSet<PathBuf>,
+    midx_stems: &'a HashSet<&'a std::ffi::OsStr>,
+    loaded_packs: usize,
+}
+
+/// Bind one listed pack to its index. `None` means the pack is not loaded: it
+/// has no sidecar and no MIDX lists it, or it was unlinked since the listing.
+fn bind_listed_pack(
+    path: &Path,
+    listed: &BindListing<'_>,
+    format: ObjectFormat,
+    delta_base_cache_budget: usize,
+) -> Result<Option<(OsString, PinnedPack)>> {
+    let Some(stem) = path.file_stem().map(|stem| stem.to_owned()) else {
+        return Ok(None);
+    };
+    let idx = path.with_extension("idx");
+    let open_error = |failed_path: &Path, source| {
+        GitError::Callback(CallbackError::new(PackOpenError {
+            pack_path: path.to_path_buf(),
+            failed_path: failed_path.to_path_buf(),
+            loaded_packs: listed.loaded_packs,
+            source,
+        }))
+    };
+    let invalid_data = |failed_path: &Path, message| {
+        open_error(
+            failed_path,
+            io::Error::new(io::ErrorKind::InvalidData, message),
+        )
+    };
+    // Only an `.idx` slot that is empty and was empty at the listing is
+    // absent. Anything at the path, even a dangling symlink or a directory, is
+    // a sidecar that must bind.
+    let has_sidecar = match fs::symlink_metadata(&idx) {
+        Ok(_) => true,
+        // Listed, then unlinked (a concurrent repack): skip this pack alone,
+        // so a stale MIDX never serves it.
+        Err(err) if err.kind() == io::ErrorKind::NotFound && listed.indexes.contains(&idx) => {
+            return Ok(None);
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(source) => return Err(open_error(&idx, source)),
+    };
+    if !has_sidecar && !listed.midx_stems.contains(stem.as_os_str()) {
+        return Ok(None);
+    }
+    #[cfg(test)]
+    scan_hook::fire(path);
+    // A pack unlinked since the listing (a concurrent repack) is skipped
+    // alone; the rest of the snapshot still loads.
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(open_error(path, source)),
+    };
+    // A sidecar that exists must parse: only an absent one lets MIDX
+    // offsets serve the pack.
+    let index = if has_sidecar {
+        let Some(bytes) = read_sidecar(&idx).map_err(|source| open_error(&idx, source))? else {
+            return Ok(None);
+        };
+        let index =
+            PackIndexViewData::parse_trusted_source_without_checksum(Arc::clone(&bytes), format)
+                .map_err(|err| invalid_data(&idx, format!("index does not parse: {err}")))?;
+        Some((bytes, index))
+    } else {
+        None
+    };
+    // The trailer comes from the same descriptor that later serves reads.
+    let mut raw = [0; 32];
+    let raw = &mut raw[..format.raw_len()];
+    file.seek(SeekFrom::End(-(raw.len() as i64)))
+        .and_then(|_| file.read_exact(raw))
+        .map_err(|source| open_error(path, source))?;
+    let trailer = ObjectId::from_raw(format, raw)?;
+    let pack = PinnedPack::from_sources(
+        path.to_path_buf(),
+        file,
+        index,
+        format,
+        delta_base_cache_budget,
+    )?;
+    match pack.index() {
+        Some(index) if index.pack_checksum != trailer => {
+            return Err(invalid_data(
+                &idx,
+                format!(
+                    "index pack checksum {} does not match pack trailer {trailer}",
+                    index.pack_checksum
+                ),
+            ));
+        }
+        Some(_) => {}
+        // No sidecar: the pack is listed by the MIDX, whose offsets serve
+        // it, so only its name binds it. JGit and older Git name indexed
+        // packs otherwise.
+        None => {
+            let stem_hash = stem
+                .to_str()
+                .and_then(|stem| stem.strip_prefix("pack-"))
+                .and_then(|hex| ObjectId::from_hex(format, hex).ok())
+                .ok_or_else(|| invalid_data(path, "pack name has no valid checksum".to_owned()))?;
+            if trailer != stem_hash {
+                return Err(invalid_data(
+                    path,
+                    format!("pack trailer {trailer} does not match name {stem_hash}"),
+                ));
+            }
+        }
+    }
+    Ok(Some((stem, pack)))
+}
+
+/// Read a pack's present `.idx` without ever opening anything but a regular
+/// file. `None` means the slot is empty (unlinked since the listing). Anything
+/// else at the path that does not resolve to a regular file, a dangling or
+/// looping symlink, a directory or a FIFO, is invalid data.
+pub(crate) fn read_sidecar(idx: &Path) -> io::Result<Option<Arc<dyn PackIndexByteSource>>> {
+    let unresolved = |err: io::Error| match fs::symlink_metadata(idx) {
+        Err(slot) if slot.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(slot) => Err(slot),
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "index path does not resolve to a file",
+            format!("index path does not resolve to a file: {err}"),
         )),
     };
     match fs::metadata(idx) {
@@ -1053,12 +1135,11 @@ fn read_sidecar(idx: &Path) -> io::Result<Option<Arc<dyn PackIndexByteSource>>> 
                 "index is not a regular file",
             ));
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return unresolved(),
-        Err(err) => return Err(err),
+        Err(err) => return unresolved(err),
     }
     match load_pack_index_data(idx) {
         Ok(bytes) => Ok(Some(bytes)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => unresolved(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => unresolved(err),
         Err(err) => Err(err),
     }
 }
@@ -1100,16 +1181,15 @@ pub(crate) mod scan_hook {
 /// keeps it all the way through copy.
 pub(crate) fn load_reuse_candidate(path: &Path, format: ObjectFormat) -> Result<Arc<PinnedPack>> {
     let file = fs::File::open(path)?;
-    let index = match load_pack_index_data(&path.with_extension("idx")) {
-        Ok(bytes) => {
+    let index = match read_sidecar(&path.with_extension("idx"))? {
+        Some(bytes) => {
             let index = PackIndexViewData::parse_trusted_source_without_checksum(
                 Arc::clone(&bytes),
                 format,
             )?;
             Some((bytes, index))
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err.into()),
+        None => None,
     };
     PinnedPack::from_sources(path.to_path_buf(), file, index, format, 0).map(Arc::new)
 }
@@ -1206,7 +1286,7 @@ mod vanished_pack_tests {
     use crate::{FileObjectDatabase, ObjectReader};
     use sley_core::ObjectFormat;
     use sley_object::{EncodedObject, ObjectType};
-    use sley_pack::PackFile;
+    use sley_pack::{MultiPackIndex, MultiPackIndexEntry, PackFile, PackWrite};
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -1214,6 +1294,31 @@ mod vanished_pack_tests {
 
     fn blob(body: &str) -> EncodedObject {
         EncodedObject::new(ObjectType::Blob, body.as_bytes().to_vec())
+    }
+
+    /// Write a MIDX over `packs` (installed name, written pack) into `store_dir`.
+    fn install_midx(store_dir: &Path, packs: &[(&str, &PackWrite)]) {
+        let mut packs = packs.to_vec();
+        packs.sort_by_key(|(name, _)| *name);
+        let names: Vec<_> = packs
+            .iter()
+            .map(|(name, _)| format!("{name}.idx"))
+            .collect();
+        let mut entries: Vec<_> = (0u32..)
+            .zip(&packs)
+            .flat_map(|(id, (_, pack))| {
+                pack.entries.iter().map(move |entry| MultiPackIndexEntry {
+                    oid: entry.oid,
+                    pack_int_id: id,
+                    offset: entry.offset,
+                    force_large_offset: false,
+                })
+            })
+            .collect();
+        entries.sort_by_key(|entry| entry.oid);
+        entries.dedup_by(|a, b| a.oid == b.oid);
+        let midx = MultiPackIndex::write(FORMAT, 1, &names, &entries).expect("write MIDX");
+        fs::write(store_dir.join("pack/multi-pack-index"), midx).expect("install MIDX");
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -1231,11 +1336,18 @@ mod vanished_pack_tests {
     }
 
     /// One cell: store `old` (the pack being repacked away) and its
-    /// replacement in `store_dir`, unlink one of `old`'s files in `window`,
-    /// then look up through `reader_dir` (the store itself or a store that
-    /// lists it as an alternate).
-    fn cell(root: &Path, alternate: bool, window: Window, unlinked: Unlinked) -> Vec<String> {
-        let label = format!("{alternate}-{window:?}-{unlinked:?}");
+    /// replacement in `store_dir`, optionally under a MIDX that still lists
+    /// `old`, unlink one of `old`'s files in `window`, then look up through
+    /// `reader_dir` (the store itself or a store that lists it as an
+    /// alternate).
+    fn cell(
+        root: &Path,
+        midx: bool,
+        alternate: bool,
+        window: Window,
+        unlinked: Unlinked,
+    ) -> Vec<String> {
+        let label = format!("midx-{midx}-{alternate}-{window:?}-{unlinked:?}");
         let case = root.join(&label);
         let store_dir = case.join("store");
         let store = FileObjectDatabase::new(&store_dir, FORMAT);
@@ -1244,8 +1356,18 @@ mod vanished_pack_tests {
         let only_new = blob(&format!("only in the replacement {label}"));
         let old = PackFile::write_undeltified(&[&shared, &only_old], FORMAT).expect("old pack");
         let new = PackFile::write_undeltified(&[&shared, &only_new], FORMAT).expect("new pack");
-        let old = store.install_pack(&old).expect("install old pack");
-        store.install_pack(&new).expect("install replacement");
+        let old_installed = store.install_pack(&old).expect("install old pack");
+        let new_installed = store.install_pack(&new).expect("install replacement");
+        if midx {
+            install_midx(
+                &store_dir,
+                &[
+                    (&old_installed.pack_name, &old),
+                    (&new_installed.pack_name, &new),
+                ],
+            );
+        }
+        let old = old_installed;
         let reader_dir = if alternate {
             let local = case.join("local");
             fs::create_dir_all(local.join("info")).expect("local info");
@@ -1280,6 +1402,18 @@ mod vanished_pack_tests {
             Ok(found) if found == want => {}
             other => failures.push(format!("{label} {what}: {other:?}, want Ok({want})")),
         };
+        // The scan that races the unlink never binds the vanished pack, and
+        // a stale MIDX never serves it from that snapshot.
+        let racing = if alternate {
+            db.alternate_stores()[0].pack_snapshot(false)
+        } else {
+            db.pack_snapshot(false)
+        };
+        check(
+            "racing snapshot holds only_old",
+            racing.and_then(|snapshot| snapshot.find(&oid(&only_old)).map(|hit| hit.is_some())),
+            false,
+        );
         check("contains(shared)", db.contains(&oid(&shared)), true);
         check("contains(only_new)", db.contains(&oid(&only_new)), true);
         check(
@@ -1295,7 +1429,20 @@ mod vanished_pack_tests {
             true,
         );
         // The vanished pack held the only copy: a plain miss, never an error.
-        check("contains(only_old)", db.contains(&oid(&only_old)), false);
+        // With a MIDX and only the `.idx` gone, a miss rescans and the fresh
+        // scan finds the payload with no listed sidecar: a MIDX-only pack it
+        // may bind, so only the racing snapshot is checked above.
+        if !(midx && matches!(unlinked, Unlinked::Index)) {
+            check("contains(only_old)", db.contains(&oid(&only_old)), false);
+            check(
+                "read_object(only_old) is absent",
+                match db.read_object(&oid(&only_old)) {
+                    Err(sley_core::GitError::NotFound(_)) => Ok(false),
+                    other => other.map(|_| true),
+                },
+                false,
+            );
+        }
         scan_hook::clear();
         failures
     }
@@ -1304,14 +1451,75 @@ mod vanished_pack_tests {
     fn a_pack_unlinked_between_listing_and_open_is_skipped_alone() {
         let root = crate::unique_temp_path(&std::env::temp_dir());
         let mut failures = Vec::new();
-        for alternate in [false, true] {
-            for window in [Window::Listed, Window::Opening] {
-                for unlinked in [Unlinked::Payload, Unlinked::Index] {
-                    failures.extend(cell(&root, alternate, window, unlinked));
+        for midx in [false, true] {
+            for alternate in [false, true] {
+                for window in [Window::Listed, Window::Opening] {
+                    for unlinked in [Unlinked::Payload, Unlinked::Index] {
+                        failures.extend(cell(&root, midx, alternate, window, unlinked));
+                    }
                 }
             }
         }
         let _ = fs::remove_dir_all(&root);
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// r9 review BLOCK 2: a MIDX still lists a pack whose payload is gone and
+    /// whose `.idx` slot holds a FIFO. Loading the snapshot never opens the
+    /// FIFO, so the healthy pack still serves. Bounded: a blocked load is
+    /// released by opening the FIFO's write end, and fails the test.
+    #[test]
+    fn a_fifo_left_at_a_vanished_payloads_index_never_stalls_the_snapshot() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = crate::unique_temp_path(&std::env::temp_dir());
+        let store = FileObjectDatabase::new(&root, FORMAT);
+        let healthy = blob("served by the healthy pack");
+        let healthy_oid = healthy.object_id(FORMAT).expect("oid");
+        let gone = blob("only in the vanished pack");
+        let healthy_pack = PackFile::write_undeltified(&[&healthy], FORMAT).expect("pack");
+        let gone_pack = PackFile::write_undeltified(&[&gone], FORMAT).expect("pack");
+        let healthy_installed = store.install_pack(&healthy_pack).expect("install");
+        let gone_installed = store.install_pack(&gone_pack).expect("install");
+        install_midx(
+            &root,
+            &[
+                (&healthy_installed.pack_name, &healthy_pack),
+                (&gone_installed.pack_name, &gone_pack),
+            ],
+        );
+        fs::remove_file(&gone_installed.pack_path).expect("payload vanishes");
+        fs::remove_file(&gone_installed.index_path).expect("remove index");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&gone_installed.index_path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        let (sent, received) = mpsc::channel();
+        let objects_dir = root.clone();
+        std::thread::spawn(move || {
+            let db = FileObjectDatabase::new(&objects_dir, FORMAT);
+            let outcomes = (
+                db.read_object(&healthy_oid)
+                    .map(|object| object.body.clone()),
+                db.object_storage_info(&healthy_oid)
+                    .map(|info| info.is_some()),
+            );
+            let _ = sent.send(outcomes);
+        });
+        let Ok((read, info)) = received.recv_timeout(Duration::from_secs(20)) else {
+            // Release the blocked open so the thread can finish, then fail.
+            let fifo = gone_installed.index_path;
+            std::thread::spawn(move || drop(fs::OpenOptions::new().write(true).open(fifo)));
+            panic!("loading the snapshot blocked on the FIFO at the vanished pack's .idx");
+        };
+        assert_eq!(read.expect("the healthy pack serves"), healthy.body);
+        assert!(
+            info.expect("storage info"),
+            "healthy object has storage info"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

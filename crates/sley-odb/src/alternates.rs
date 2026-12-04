@@ -66,10 +66,8 @@ impl AlternateErrors {
     fn is_absence(&self, error: &GitError) -> bool {
         match error {
             GitError::NotFound(NotFoundKind::Object { oid, .. }) => *oid == self.oid,
-            GitError::Callback(callback) => callback
-                .downcast_ref::<PackOpenError>()
+            _ => pack_open_error(error)
                 .is_some_and(|open| open.source.kind() == io::ErrorKind::NotFound),
-            _ => false,
         }
     }
 
@@ -93,22 +91,46 @@ impl AlternateErrors {
         let store = self
             .failed_store
             .as_deref()
-            .map_or_else(String::new, |store| store.display().to_string());
-        let open = match &error {
-            GitError::Callback(callback) => callback.downcast_ref::<PackOpenError>(),
-            _ => None,
-        };
-        let kind = open
-            .map(|open| open.source.kind())
-            .or_else(|| error.io_kind())
-            .map_or_else(|| "Other".to_owned(), |kind| format!("{kind:?}"));
+            .map_or_else(String::new, |store| printable_path(store));
         sley_core::diagnostic!(
             Stderr,
             true,
-            "warning: alternate object store '{store}' failed ({kind}): {error}; writing {} locally",
-            self.oid
+            "warning: alternate object store '{store}' failed ({}); writing the object locally",
+            error_kind(&error)
         );
     }
+}
+
+/// The pack bind failure behind `error`, if it is one. This classifies every
+/// pack failure: `NotFound` is a pack gone at open (absence), anything else a
+/// pack that cannot be bound.
+pub(crate) fn pack_open_error(error: &GitError) -> Option<&PackOpenError> {
+    match error {
+        GitError::Callback(callback) => callback.downcast_ref::<PackOpenError>(),
+        _ => None,
+    }
+}
+
+/// The I/O kind of `error` for a one-line diagnostic.
+pub(crate) fn error_kind(error: &GitError) -> String {
+    pack_open_error(error)
+        .map(|open| open.source.kind())
+        .or_else(|| error.io_kind())
+        .map_or_else(|| "Other".to_owned(), |kind| format!("{kind:?}"))
+}
+
+/// `path` for a one-line diagnostic: control characters are escaped, so a
+/// file name cannot split the record into several lines.
+pub(crate) fn printable_path(path: &Path) -> String {
+    let mut printable = String::new();
+    for c in path.display().to_string().chars() {
+        if c.is_control() {
+            printable.extend(c.escape_default());
+        } else {
+            printable.push(c);
+        }
+    }
+    printable
 }
 
 impl FileObjectDatabase {
