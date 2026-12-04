@@ -1198,21 +1198,24 @@ impl FileObjectDatabase {
         if self.freshen_packed_object(oid)? {
             return Ok(true);
         }
-        let freshened = self.find_in_alternates(
-            oid,
-            |alternate| {
-                alternate
-                    .freshen_existing_object(oid)
-                    .map(|found| found.then_some(()))
-            },
-            // A previous negative loose-cache probe may predate a sibling write.
-            || {
-                self.loose.invalidate_cache();
-                self.freshen_loose_object(oid)
-                    .map(|found| found.then_some(()))
-            },
-        )?;
-        Ok(freshened.is_some())
+        let mut errors = AlternateErrors::after(*oid, None);
+        let freshened = self.search_alternates(&mut errors, |alternate| {
+            alternate
+                .freshen_existing_object(oid)
+                .map(|found| found.then_some(()))
+        });
+        if freshened.is_some() {
+            return Ok(true);
+        }
+        // A previous negative loose-cache probe may predate a sibling write.
+        self.loose.invalidate_cache();
+        if self.freshen_loose_object(oid)? {
+            return Ok(true);
+        }
+        // No store holds a usable copy, so a damaged alternate must not stop
+        // the write.
+        errors.warn_and_write_locally();
+        Ok(false)
     }
 
     fn freshen_loose_object(&self, oid: &ObjectId) -> Result<bool> {

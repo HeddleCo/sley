@@ -12,6 +12,9 @@
 //! 4. The loose retry after the walk wins if it finds the object; its failure
 //!    never replaces a remembered error.
 //!
+//! A write is the exception to rule 3: the object is written locally anyway,
+//! with one warning naming the damaged alternate (`warn_and_write_locally`).
+//!
 //! Objects are still served only from packs bound to their index: this only
 //! decides which failures stop a lookup.
 
@@ -19,19 +22,35 @@ use crate::FileObjectDatabase;
 use crate::registry::PackOpenError;
 use sley_core::{GitError, NotFoundKind, ObjectId, Result};
 use std::io;
+use std::path::{Path, PathBuf};
 
 /// Failures seen while a lookup walks its alternates.
 #[derive(Debug)]
 pub(crate) struct AlternateErrors {
     oid: ObjectId,
     first: Option<GitError>,
+    /// The alternate whose failure is `first`, when an alternate supplied it.
+    /// Boxed so a lookup's stage stays small.
+    failed_store: Option<Box<PathBuf>>,
 }
 
 impl AlternateErrors {
     /// Start a lookup of `oid` that may already have a failure from an
     /// earlier source.
     pub(crate) fn after(oid: ObjectId, first: Option<GitError>) -> Self {
-        Self { oid, first }
+        Self {
+            oid,
+            first,
+            failed_store: None,
+        }
+    }
+
+    /// Record a failure of the alternate at `store`.
+    fn record_from(&mut self, store: &Path, error: GitError) {
+        if self.first.is_none() && !self.is_absence(&error) {
+            self.failed_store = Some(Box::new(store.to_path_buf()));
+        }
+        self.record(error);
     }
 
     /// Record one source's failure under rules 1 and 2.
@@ -63,6 +82,33 @@ impl AlternateErrors {
             (Err(error), None) | (_, Some(error)) => Err(error),
         }
     }
+
+    /// End a write's search once no store holds the object: a damaged
+    /// alternate cannot supply it, so the caller writes a local copy. Warns
+    /// once, naming that alternate and the error kind.
+    pub(crate) fn warn_and_write_locally(self) {
+        let Some(error) = self.first else {
+            return;
+        };
+        let store = self
+            .failed_store
+            .as_deref()
+            .map_or_else(String::new, |store| store.display().to_string());
+        let open = match &error {
+            GitError::Callback(callback) => callback.downcast_ref::<PackOpenError>(),
+            _ => None,
+        };
+        let kind = open
+            .map(|open| open.source.kind())
+            .or_else(|| error.io_kind())
+            .map_or_else(|| "Other".to_owned(), |kind| format!("{kind:?}"));
+        sley_core::diagnostic!(
+            Stderr,
+            true,
+            "warning: alternate object store '{store}' failed ({kind}): {error}; writing {} locally",
+            self.oid
+        );
+    }
 }
 
 impl FileObjectDatabase {
@@ -77,7 +123,7 @@ impl FileObjectDatabase {
             match probe(alternate) {
                 Ok(Some(found)) => return Some(found),
                 Ok(None) => {}
-                Err(error) => errors.record(error),
+                Err(error) => errors.record_from(&alternate.objects_dir, error),
             }
         }
         None

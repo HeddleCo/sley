@@ -878,6 +878,8 @@ pub(crate) fn scan_pack_registry(
     {
         return Ok(Arc::clone(current));
     }
+    #[cfg(test)]
+    scan_hook::fire(pack_dir);
     let mut paths: Vec<_> = fingerprint
         .packs
         .iter()
@@ -886,6 +888,8 @@ pub(crate) fn scan_pack_registry(
                 Some((metadata.modified().ok(), metadata.len(), path))
             }
             Ok(_) => None,
+            // Unlinked since the listing (a concurrent repack): skip it.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
             Err(_) => Some((None, 0, path)),
         })
         .collect();
@@ -916,15 +920,6 @@ pub(crate) fn scan_pack_registry(
             continue;
         };
         let idx = path.with_extension("idx");
-        // Keep the regular-file check, but report an open error if a sidecar
-        // seen during discovery can no longer be resolved.
-        let has_sidecar = match fs::metadata(&idx) {
-            Ok(metadata) => metadata.is_file(),
-            Err(_) => fingerprint.indexes.contains(&idx),
-        };
-        if !has_sidecar && !midx_stems.contains(stem.as_os_str()) {
-            continue;
-        }
         let open_error = |failed_path: &Path, source| {
             GitError::Callback(CallbackError::new(PackOpenError {
                 pack_path: path.clone(),
@@ -939,21 +934,40 @@ pub(crate) fn scan_pack_registry(
                 io::Error::new(io::ErrorKind::InvalidData, message),
             )
         };
-        let mut file = fs::File::open(path).map_err(|source| open_error(path, source))?;
+        // Only an empty `.idx` slot is absent. Anything at the path, even a
+        // dangling symlink or a directory, is a sidecar that must bind.
+        let has_sidecar = match fs::symlink_metadata(&idx) {
+            Ok(_) => true,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(source) => return Err(open_error(&idx, source)),
+        };
+        if !has_sidecar && !midx_stems.contains(stem.as_os_str()) {
+            continue;
+        }
+        #[cfg(test)]
+        scan_hook::fire(path);
+        // A pack unlinked since the listing (a concurrent repack) is skipped
+        // alone; the rest of the snapshot still loads.
+        let mut file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(source) => return Err(open_error(path, source)),
+        };
         // A sidecar that exists must parse: only an absent one lets MIDX
         // offsets serve the pack.
-        let index = has_sidecar
-            .then(|| {
-                let bytes =
-                    load_pack_index_data(&idx).map_err(|source| open_error(&idx, source))?;
-                let index = PackIndexViewData::parse_trusted_source_without_checksum(
-                    Arc::clone(&bytes),
-                    format,
-                )
-                .map_err(|err| invalid_data(&idx, format!("index does not parse: {err}")))?;
-                Ok::<_, GitError>((bytes, index))
-            })
-            .transpose()?;
+        let index = if has_sidecar {
+            let Some(bytes) = read_sidecar(&idx).map_err(|source| open_error(&idx, source))? else {
+                continue;
+            };
+            let index = PackIndexViewData::parse_trusted_source_without_checksum(
+                Arc::clone(&bytes),
+                format,
+            )
+            .map_err(|err| invalid_data(&idx, format!("index does not parse: {err}")))?;
+            Some((bytes, index))
+        } else {
+            None
+        };
         // The trailer comes from the same descriptor that later serves reads.
         let mut raw = [0; 32];
         let raw = &mut raw[..format.raw_len()];
@@ -1018,6 +1032,67 @@ pub(crate) fn scan_pack_registry(
         orphan_indexes,
         recent_pack: Mutex::new(None),
     }))
+}
+
+/// Read a pack's present `.idx`. `None` means it was unlinked since the
+/// listing. A path that does not lead to a regular file is invalid data.
+fn read_sidecar(idx: &Path) -> io::Result<Option<Arc<dyn PackIndexByteSource>>> {
+    let unresolved = || match fs::symlink_metadata(idx) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "index path does not resolve to a file",
+        )),
+    };
+    match fs::metadata(idx) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "index is not a regular file",
+            ));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return unresolved(),
+        Err(err) => return Err(err),
+    }
+    match load_pack_index_data(idx) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => unresolved(),
+        Err(err) => Err(err),
+    }
+}
+
+/// A test-only callback the registry scan fires with the pack directory once
+/// it is listed, and with each pack path just before that pack is opened, so
+/// tests can unlink files inside the listing-to-open window.
+#[cfg(test)]
+pub(crate) mod scan_hook {
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    type Hook = Box<dyn FnMut(&Path)>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Run `hook` on this thread's scans until [`clear`].
+    pub(crate) fn set(hook: impl FnMut(&Path) + 'static) {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(crate) fn clear() {
+        HOOK.with(|slot| *slot.borrow_mut() = None);
+    }
+
+    pub(super) fn fire(path: &Path) {
+        HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook(path);
+            }
+        });
+    }
 }
 
 /// Load a legacy ObjectReader candidate into its own one-pack store. The
@@ -1121,4 +1196,122 @@ pub(crate) fn alternate_object_dirs(objects_dir: &Path) -> Vec<PathBuf> {
         }
     }
     alternates
+}
+
+/// A pack unlinked between the directory listing and its open (a concurrent
+/// `git repack`) is skipped alone; the rest of the snapshot still serves.
+#[cfg(all(test, unix))]
+mod vanished_pack_tests {
+    use super::scan_hook;
+    use crate::{FileObjectDatabase, ObjectReader};
+    use sley_core::ObjectFormat;
+    use sley_object::{EncodedObject, ObjectType};
+    use sley_pack::PackFile;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    const FORMAT: ObjectFormat = ObjectFormat::Sha1;
+
+    fn blob(body: &str) -> EncodedObject {
+        EncodedObject::new(ObjectType::Blob, body.as_bytes().to_vec())
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Window {
+        /// After the listing, before the pack's metadata is read.
+        Listed,
+        /// After the metadata and sidecar checks, at the pack's open.
+        Opening,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Unlinked {
+        Payload,
+        Index,
+    }
+
+    /// One cell: store `old` (the pack being repacked away) and its
+    /// replacement in `store_dir`, unlink one of `old`'s files in `window`,
+    /// then look up through `reader_dir` (the store itself or a store that
+    /// lists it as an alternate).
+    fn cell(root: &Path, alternate: bool, window: Window, unlinked: Unlinked) -> Vec<String> {
+        let label = format!("{alternate}-{window:?}-{unlinked:?}");
+        let case = root.join(&label);
+        let store_dir = case.join("store");
+        let store = FileObjectDatabase::new(&store_dir, FORMAT);
+        let shared = blob(&format!("repacked into the replacement {label}"));
+        let only_old = blob(&format!("only in the vanished pack {label}"));
+        let only_new = blob(&format!("only in the replacement {label}"));
+        let old = PackFile::write_undeltified(&[&shared, &only_old], FORMAT).expect("old pack");
+        let new = PackFile::write_undeltified(&[&shared, &only_new], FORMAT).expect("new pack");
+        let old = store.install_pack(&old).expect("install old pack");
+        store.install_pack(&new).expect("install replacement");
+        let reader_dir = if alternate {
+            let local = case.join("local");
+            fs::create_dir_all(local.join("info")).expect("local info");
+            fs::write(
+                local.join("info/alternates"),
+                format!("{}\n", store_dir.display()),
+            )
+            .expect("alternates");
+            local
+        } else {
+            store_dir.clone()
+        };
+        let trigger: PathBuf = match window {
+            Window::Listed => store_dir.join("pack"),
+            Window::Opening => old.pack_path.clone(),
+        };
+        let victim = match unlinked {
+            Unlinked::Payload => old.pack_path,
+            Unlinked::Index => old.index_path,
+        };
+        let mut armed = true;
+        scan_hook::set(move |path| {
+            if armed && path == trigger {
+                armed = false;
+                fs::remove_file(&victim).expect("unlink inside the window");
+            }
+        });
+        let db = FileObjectDatabase::new(&reader_dir, FORMAT);
+        let oid = |object: &EncodedObject| object.object_id(FORMAT).expect("oid");
+        let mut failures = Vec::new();
+        let mut check = |what: &str, outcome: sley_core::Result<bool>, want: bool| match outcome {
+            Ok(found) if found == want => {}
+            other => failures.push(format!("{label} {what}: {other:?}, want Ok({want})")),
+        };
+        check("contains(shared)", db.contains(&oid(&shared)), true);
+        check("contains(only_new)", db.contains(&oid(&only_new)), true);
+        check(
+            "read_object(shared)",
+            db.read_object(&oid(&shared))
+                .map(|object| object.body == shared.body),
+            true,
+        );
+        check(
+            "header(only_new)",
+            db.read_object_header(&oid(&only_new))
+                .map(|header| header.is_some()),
+            true,
+        );
+        // The vanished pack held the only copy: a plain miss, never an error.
+        check("contains(only_old)", db.contains(&oid(&only_old)), false);
+        scan_hook::clear();
+        failures
+    }
+
+    #[test]
+    fn a_pack_unlinked_between_listing_and_open_is_skipped_alone() {
+        let root = crate::unique_temp_path(&std::env::temp_dir());
+        let mut failures = Vec::new();
+        for alternate in [false, true] {
+            for window in [Window::Listed, Window::Opening] {
+                for unlinked in [Unlinked::Payload, Unlinked::Index] {
+                    failures.extend(cell(&root, alternate, window, unlinked));
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
 }

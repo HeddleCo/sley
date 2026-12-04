@@ -214,6 +214,116 @@ fn r7_binding_reads_a_midx_pack_with_no_sidecar() {
     );
 }
 
+/// What occupies a pack's `.idx` slot. Only an empty slot (lstat NotFound) is
+/// absent; anything else there is a present sidecar that must bind.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+enum IndexSlot {
+    DanglingSymlink,
+    Directory,
+    Fifo,
+}
+
+#[cfg(unix)]
+fn index_open_error(error: &GitError) -> Option<&sley_odb::PackOpenError> {
+    use std::error::Error;
+
+    let mut source = error.source();
+    while let Some(cause) = source {
+        if let Some(open) = cause.downcast_ref::<sley_odb::PackOpenError>() {
+            return Some(open);
+        }
+        source = cause.source();
+    }
+    None
+}
+
+#[cfg(unix)]
+fn occupy_index_slot(index_path: &std::path::Path, slot: IndexSlot) {
+    fs::remove_file(index_path).expect("remove sidecar");
+    match slot {
+        IndexSlot::DanglingSymlink => {
+            std::os::unix::fs::symlink(index_path.with_extension("gone"), index_path)
+                .expect("dangling index link");
+        }
+        IndexSlot::Directory => fs::create_dir(index_path).expect("index directory"),
+        IndexSlot::Fifo => {
+            let status = std::process::Command::new("mkfifo")
+                .arg(index_path)
+                .status()
+                .expect("run mkfifo");
+            assert!(status.success(), "mkfifo failed");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn r9_an_invalid_index_slot_is_refused_never_served_by_midx_or_skipped() {
+    let mut failures = Vec::new();
+    for slot in [
+        IndexSlot::DanglingSymlink,
+        IndexSlot::Directory,
+        IndexSlot::Fifo,
+    ] {
+        for with_midx in [false, true] {
+            let store = Store::new(&format!("invalid-index-{slot:?}-midx-{with_midx}"));
+            let target = blob(&format!("object behind a {slot:?} index, midx {with_midx}"));
+            let oid = target.object_id(FORMAT).expect("target id");
+            let installed = install_binding_fixture(&store, &target, with_midx);
+            occupy_index_slot(&installed.index_path, slot);
+            let fresh = || FileObjectDatabase::new(store.db.objects_dir(), FORMAT);
+            let outcomes = [
+                ("read_object", fresh().read_object(&oid).map(|_| ())),
+                ("contains", fresh().contains(&oid).map(|_| ())),
+                (
+                    "read_object_header",
+                    fresh().read_object_header(&oid).map(|_| ()),
+                ),
+            ];
+            for (entry, outcome) in outcomes {
+                let verdict = match outcome {
+                    Ok(()) => "served or skipped".to_owned(),
+                    Err(error) => match index_open_error(&error) {
+                        Some(open)
+                            if (&open.pack_path, &open.failed_path)
+                                == (&installed.pack_path, &installed.index_path)
+                                && open.source.kind() == std::io::ErrorKind::InvalidData =>
+                        {
+                            continue;
+                        }
+                        _ => format!("wrong error {error:?}"),
+                    },
+                };
+                failures.push(format!("{slot:?} midx={with_midx} {entry}: {verdict}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn r9_a_symlink_to_a_valid_index_binds_its_pack() {
+    for with_midx in [false, true] {
+        let store = Store::new(&format!("linked-index-midx-{with_midx}"));
+        let target = blob(&format!("object behind a linked index, midx {with_midx}"));
+        let oid = target.object_id(FORMAT).expect("target id");
+        let installed = install_binding_fixture(&store, &target, with_midx);
+        let real = store.pack_dir.join("real-index");
+        fs::rename(&installed.index_path, &real).expect("move index aside");
+        std::os::unix::fs::symlink(&real, &installed.index_path).expect("link index");
+        assert_eq!(*store.db.read_object(&oid).expect("bound via link"), target);
+        // The link is the sidecar: a mismatched index behind it is refused.
+        let other = undeltified(&[&blob("some other pack")]);
+        fs::write(&real, &other.index).expect("swap the linked index");
+        let error = FileObjectDatabase::new(store.db.objects_dir(), FORMAT)
+            .read_object(&oid)
+            .expect_err("a mismatched linked index is refused");
+        assert_pack_binding_error(error, &installed.pack_path, "idx");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn r6_refresh_detects_same_tick_pack_replacement() {
@@ -377,7 +487,7 @@ fn store_with_unreadable_alternate(label: &str) -> (Store, Store, PathBuf, sley_
 fn assert_open_failure_rejects_snapshot(extension: &str) {
     use sley_core::NotFoundKind;
     use sley_odb::PackOpenError;
-    use std::{error::Error, os::unix::fs::symlink, time::UNIX_EPOCH};
+    use std::{error::Error, os::unix::fs::PermissionsExt, time::UNIX_EPOCH};
 
     let store = Store::new(&format!("pinned-open-{extension}"));
     let healthy = blob("healthy object");
@@ -390,8 +500,10 @@ fn assert_open_failure_rejects_snapshot(extension: &str) {
         .and_then(|file| file.set_modified(UNIX_EPOCH))
         .expect("backdate the broken pack");
     let failed_path = pack_path.with_extension(extension);
-    fs::remove_file(&failed_path).expect("remove fixture file");
-    symlink(store.pack_dir.join("missing"), &failed_path).expect("install dangling link");
+    // Present but unreadable: not a vanished pack (r9), so the open error
+    // still rejects the whole snapshot.
+    fs::set_permissions(&failed_path, fs::Permissions::from_mode(0o000))
+        .expect("make fixture unreadable");
     let os_error = fs::File::open(&failed_path).expect_err("fixture open must fail");
 
     let error = store

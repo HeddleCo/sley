@@ -6,6 +6,7 @@
 //! vanished at open (a concurrent repack) is skipped like git does.
 #![cfg(unix)]
 
+use sley_core::diagnostics::{DiagnosticSink, DiagnosticStream, Diagnostics};
 use sley_core::{GitError, ObjectFormat, ObjectId};
 use sley_object::{EncodedObject, ObjectType};
 use sley_odb::{FileObjectDatabase, ObjectReader, ObjectWriter, PackOpenError};
@@ -13,6 +14,7 @@ use sley_pack::{MultiPackIndex, MultiPackIndexEntry, PackFile, PackWrite};
 use std::error::Error;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use std::{fs, io};
 
@@ -136,9 +138,10 @@ fn pack_open_error(error: &GitError) -> Option<&PackOpenError> {
 
 /// The lookup entries under test, each on a fresh handle so no call warms
 /// another's caches. `Ok(true)` means the entry found the object.
-const ENTRIES: [&str; 6] = [
+const ENTRIES: [&str; 7] = [
     "contains",
     "object_storage_info",
+    "read_object_header",
     "presence_checker",
     "presence_checker_without_refresh",
     "write_object",
@@ -155,6 +158,9 @@ fn run_entry(
     match entry {
         "contains" => db.contains(oid),
         "object_storage_info" => db.object_storage_info(oid).map(|info| info.is_some()),
+        "read_object_header" => db
+            .read_object_header(oid)
+            .map(|header| header == Some((target.object_type, target.body.len() as u64))),
         "presence_checker" => db.presence_checker().contains(oid),
         "presence_checker_without_refresh" => db.presence_checker().contains_without_refresh(oid),
         // `write_object` freshens an existing copy instead of writing a new one.
@@ -227,7 +233,8 @@ fn with_no_supplier_the_first_bind_error_is_reported() {
     let target = blob("object in no store");
     let oid = target.object_id(FORMAT).expect("object id");
 
-    for entry in ENTRIES {
+    // `write_object` answers no lookup: it writes (see the r9 write test).
+    for entry in ENTRIES.into_iter().filter(|entry| *entry != "write_object") {
         let error = run_entry(entry, &local, &target, &oid).expect_err(&format!(
             "{entry}: a failed alternate and no supplier is an error"
         ));
@@ -249,7 +256,8 @@ fn a_vanished_pack_is_skipped_and_a_later_bind_error_is_reported() {
     let target = blob("object in no store");
     let oid = target.object_id(FORMAT).expect("object id");
 
-    for entry in ENTRIES {
+    // `write_object` answers no lookup: it writes (see the r9 write test).
+    for entry in ENTRIES.into_iter().filter(|entry| *entry != "write_object") {
         let error = run_entry(entry, &local, &target, &oid)
             .expect_err(&format!("{entry}: B's bind error must be reported"));
         let open = pack_open_error(&error)
@@ -292,4 +300,177 @@ fn a_vanished_pack_alone_reads_as_absent() {
     let db = open();
     assert_eq!(db.write_object(target).expect("write new object"), oid);
     assert!(db.loose().object_path(&oid).expect("path").exists());
+}
+
+/// Collects stderr diagnostics, one entry per emitted line.
+#[derive(Clone, Default)]
+struct Stderr(Arc<Mutex<Vec<String>>>);
+
+impl DiagnosticSink for Stderr {
+    fn write(&self, stream: DiagnosticStream, bytes: &[u8]) -> io::Result<()> {
+        if stream == DiagnosticStream::Stderr {
+            let mut lines = self.0.lock().expect("diagnostic lines");
+            lines.extend(String::from_utf8_lossy(bytes).lines().map(str::to_owned));
+        }
+        Ok(())
+    }
+}
+
+/// Ruling c-7412212404 (i) and r9 item 3: with a damaged alternate A and the
+/// object in no store, `write_object` writes the loose copy and warns once,
+/// naming A and the error kind. A vanished pack (absence) warns nothing.
+#[test]
+fn r9_write_object_writes_locally_past_a_damaged_alternate_and_warns_once() {
+    let root = Root::new("write-past");
+    for corruption in CORRUPTIONS {
+        let case = root.0.join(format!("{corruption:?}"));
+        let a = case.join("a");
+        broken_alternate(&a, corruption, "A");
+        let local = case.join("local");
+        configure_alternates(&local, &[&a]);
+        let target = blob(&format!("object written past A ({corruption:?})"));
+        let oid = target.object_id(FORMAT).expect("object id");
+
+        let stderr = Stderr::default();
+        let db = FileObjectDatabase::new(&local, FORMAT);
+        let written = Diagnostics::new(stderr.clone()).scope(|| db.write_object(target.clone()));
+        assert_eq!(
+            written.unwrap_or_else(|error| panic!("{corruption:?}: write failed: {error}")),
+            oid
+        );
+        assert!(
+            db.loose().object_path(&oid).expect("path").exists(),
+            "{corruption:?}: loose copy written"
+        );
+        let read = FileObjectDatabase::new(&local, FORMAT)
+            .read_object(&oid)
+            .expect("the written object reads back");
+        assert_eq!(read.body, target.body, "{corruption:?}");
+
+        let lines = stderr.0.lock().expect("lines").clone();
+        let warnings: Vec<_> = lines
+            .iter()
+            .filter(|line| line.starts_with("warning:"))
+            .collect();
+        if matches!(corruption, Corruption::DanglingPack) {
+            assert!(warnings.is_empty(), "absence is not a failure: {lines:#?}");
+        } else {
+            assert_eq!(warnings.len(), 1, "{corruption:?}: one warning: {lines:#?}");
+            let warning = warnings[0];
+            assert!(warning.contains(&*a.to_string_lossy()), "{warning}");
+            assert!(warning.contains("InvalidData"), "{warning}");
+        }
+    }
+}
+
+/// A pseudo-random body, so its deflate stream is long enough to damage.
+fn noisy_blob(label: &str) -> EncodedObject {
+    let mut body = label.as_bytes().to_vec();
+    body.extend((0u32..4096).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8));
+    EncodedObject::new(ObjectType::Blob, body)
+}
+
+/// Install `object` in `dir` and damage its packed copy's deflate stream. The
+/// index still binds the pack; only reading the entry fails.
+fn corrupt_packed_copy(dir: &Path, object: &EncodedObject) {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let pack = undeltified(object);
+    let installed = FileObjectDatabase::new(dir, FORMAT)
+        .install_pack(&pack)
+        .expect("install pack");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .open(&installed.pack_path)
+        .expect("open pack");
+    file.seek(SeekFrom::Start(pack.entries[0].offset + 16))
+        .and_then(|_| file.write_all(&[0xff; 64]))
+        .expect("damage the packed copy");
+}
+
+/// r9 item 4: a corrupt local packed copy enters the redundant stage, which
+/// must read past a damaged alternate A to B's copy, and report the copy's own
+/// error (not A's) when nothing supplies the object.
+#[test]
+fn r9_redundant_stage_reads_past_a_damaged_alternate() {
+    let root = Root::new("redundant");
+    let target = noisy_blob("redundant stage");
+    let oid = target.object_id(FORMAT).expect("object id");
+    let a = root.0.join("a");
+    broken_alternate(&a, Corruption::TruncatedIdx, "A");
+    let b = root.0.join("b");
+    FileObjectDatabase::new(&b, FORMAT)
+        .install_pack(&undeltified(&target))
+        .expect("install B's copy");
+
+    let supplied = root.0.join("supplied");
+    corrupt_packed_copy(&supplied, &target);
+    configure_alternates(&supplied, &[&a, &b]);
+    let db = FileObjectDatabase::new(&supplied, FORMAT);
+    assert!(
+        db.read_object_header(&oid).expect("header").is_some(),
+        "the corrupt copy is the registry's pick"
+    );
+    let read = db
+        .read_object(&oid)
+        .expect("B supplies past the corrupt copy and A");
+    assert_eq!(read.body, target.body);
+
+    let unsupplied = root.0.join("unsupplied");
+    corrupt_packed_copy(&unsupplied, &target);
+    configure_alternates(&unsupplied, &[&a]);
+    let error = FileObjectDatabase::new(&unsupplied, FORMAT)
+        .read_object(&oid)
+        .expect_err("no good copy anywhere");
+    assert!(
+        pack_open_error(&error).is_none() && error.not_found_kind().is_none(),
+        "the corrupt copy's own error comes first, got {error:?}"
+    );
+}
+
+/// r9 item 4: the final loose retry's failure surfaces when nothing failed
+/// before it, and never replaces an earlier alternate failure.
+#[test]
+fn r9_a_failing_final_loose_retry_keeps_the_first_error() {
+    let root = Root::new("loose-retry");
+    let a = root.0.join("a");
+    let a_pack = broken_alternate(&a, Corruption::TruncatedIdx, "A");
+    let healthy = root.0.join("healthy");
+    FileObjectDatabase::new(&healthy, FORMAT)
+        .install_pack(&undeltified(&blob("unrelated healthy object")))
+        .expect("install healthy alternate");
+    let target = blob("object a sibling writes loose, damaged");
+    let oid = target.object_id(FORMAT).expect("object id");
+
+    for (label, alternate) in [("damaged", &a), ("healthy", &healthy)] {
+        let local = root.0.join(format!("local-{label}"));
+        configure_alternates(&local, &[alternate]);
+        for entry in ["read_object", "read_object_header"] {
+            let db = FileObjectDatabase::new(&local, FORMAT);
+            // Warm the loose cache while the object is absent, then let a
+            // "sibling" write a damaged copy: only the final retry sees it.
+            assert!(!db.loose().exists(&oid).expect("warm the loose cache"));
+            let path = db.loose().object_path(&oid).expect("loose path");
+            fs::create_dir_all(path.parent().expect("fanout")).expect("fanout dir");
+            fs::write(&path, b"not zlib").expect("damaged loose copy");
+            let error = match entry {
+                "read_object" => db.read_object(&oid).map(|_| ()),
+                _ => db.read_object_header(&oid).map(|_| ()),
+            }
+            .expect_err(&format!("{label} {entry}: the damaged retry is not a hit"));
+            let open = pack_open_error(&error);
+            if label == "damaged" {
+                let open = open.unwrap_or_else(|| {
+                    panic!("{entry}: A's error must win over the retry's, got {error:?}")
+                });
+                assert_eq!(open.pack_path, a_pack, "{entry}");
+            } else {
+                assert!(
+                    open.is_none() && error.not_found_kind().is_none(),
+                    "{entry}: the retry's own failure, not a miss, got {error:?}"
+                );
+            }
+            fs::remove_file(&path).expect("reset");
+        }
+    }
 }
