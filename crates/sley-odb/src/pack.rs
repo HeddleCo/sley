@@ -113,7 +113,9 @@ pub struct PartialClonePolicy {
 }
 
 #[cfg(feature = "mmap")]
-pub(crate) fn load_pack_index_data(index_path: &Path) -> Result<Arc<dyn PackIndexByteSource>> {
+pub(crate) fn load_pack_index_data(
+    index_path: &Path,
+) -> std::io::Result<Arc<dyn PackIndexByteSource>> {
     match sley_mmap::MappedFile::open_pack(index_path) {
         Ok(mapped) => Ok(Arc::new(mapped)),
         Err(_) => Ok(Arc::new(fs::read(index_path)?)),
@@ -121,7 +123,9 @@ pub(crate) fn load_pack_index_data(index_path: &Path) -> Result<Arc<dyn PackInde
 }
 
 #[cfg(not(feature = "mmap"))]
-pub(crate) fn load_pack_index_data(index_path: &Path) -> Result<Arc<dyn PackIndexByteSource>> {
+pub(crate) fn load_pack_index_data(
+    index_path: &Path,
+) -> std::io::Result<Arc<dyn PackIndexByteSource>> {
     Ok(Arc::new(fs::read(index_path)?))
 }
 

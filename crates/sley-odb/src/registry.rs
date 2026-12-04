@@ -1,5 +1,5 @@
 use parking_lot::Mutex;
-use sley_core::{GitError, ObjectFormat, ObjectId, Result};
+use sley_core::{CallbackError, GitError, ObjectFormat, ObjectId, Result};
 use sley_pack::{
     BoundedPackDecoder, MultiPackIndex, MultiPackIndexOidLookup, PackIndex, PackIndexByteSource,
     PackIndexViewData, PackReadLimits, PackReadSource, PackReverseIndex,
@@ -8,10 +8,43 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::{env, fs, io};
+use std::{env, fmt, fs, io};
 
 use crate::loose::collect_loose_object_ids;
 use crate::pack::{FileObjectDatabase, LruOffsetCache, load_pack_index_data};
+
+/// A pack or its sidecar could not be opened while loading the pack registry.
+/// The error is preserved in the source chain of the returned [`GitError`].
+#[derive(Debug)]
+pub struct PackOpenError {
+    /// Path of the pack being loaded.
+    pub pack_path: PathBuf,
+    /// Path of the `.pack` or `.idx` that failed to open.
+    pub failed_path: PathBuf,
+    /// Number of packs successfully loaded into this snapshot before the failure.
+    pub loaded_packs: usize,
+    /// I/O error returned by the operating system.
+    pub source: io::Error,
+}
+
+impl fmt::Display for PackOpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "could not load pack {} with {} already loaded. Opening {} failed: {}. Run `git repack` to consolidate packs.",
+            self.pack_path.display(),
+            self.loaded_packs,
+            self.failed_path.display(),
+            self.source,
+        )
+    }
+}
+
+impl std::error::Error for PackOpenError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
 
 /// One installed pack and its offset-addressed state. Only the registry loader
 /// can create one. Renaming or unlinking its path leaves its descriptor intact.
@@ -35,8 +68,13 @@ enum PackPayload {
 }
 
 impl PinnedPack {
-    fn load(path: PathBuf, format: ObjectFormat, delta_base_cache_budget: usize) -> Result<Self> {
-        let file = fs::File::open(&path)?;
+    fn from_sources(
+        path: PathBuf,
+        file: fs::File,
+        index_bytes: Option<Arc<dyn PackIndexByteSource>>,
+        format: ObjectFormat,
+        delta_base_cache_budget: usize,
+    ) -> Result<Self> {
         let payload = if file.metadata()?.len() < format.raw_len() as u64 {
             PackPayload::Truncated(file)
         } else {
@@ -52,13 +90,11 @@ impl PinnedPack {
                 },
             )?)
         };
-        let idx = path.with_extension("idx");
-        let index_bytes = load_pack_index_data(&idx).ok();
         let index = index_bytes.as_ref().and_then(|bytes| {
             PackIndexViewData::parse_trusted_source_without_checksum(Arc::clone(bytes), format).ok()
         });
         let reverse_index = index.as_ref().and_then(|index| {
-            let bytes = fs::read(idx.with_extension("rev")).ok()?;
+            let bytes = fs::read(path.with_extension("rev")).ok()?;
             PackReverseIndex::parse(&bytes, format, index.count())
                 .ok()
                 .filter(|reverse| reverse.pack_checksum == index.pack_checksum)
@@ -804,13 +840,15 @@ pub(crate) fn scan_pack_registry(
     let modified = pack_dir_modified(pack_dir)?;
     let incremental_modified = pack_dir_modified(&pack_dir.join("multi-pack-index.d"))?;
     let mut paths = Vec::new();
-    let mut idx_count = 0;
+    let mut indexes = HashSet::new();
     match fs::read_dir(pack_dir) {
         Ok(entries) => {
             for entry in entries {
                 let path = entry?.path();
                 match path.extension().and_then(|ext| ext.to_str()) {
-                    Some("idx") => idx_count += 1,
+                    Some("idx") => {
+                        indexes.insert(path);
+                    }
                     Some("pack") => paths.push(path),
                     _ => {}
                 }
@@ -822,7 +860,7 @@ pub(crate) fn scan_pack_registry(
     let fingerprint = PackDirFingerprint {
         modified,
         incremental_modified,
-        idx_count,
+        idx_count: indexes.len(),
         pack_count: paths.len(),
     };
     if let Some(current) = current
@@ -832,11 +870,12 @@ pub(crate) fn scan_pack_registry(
     }
     let mut paths: Vec<_> = paths
         .into_iter()
-        .filter_map(|path| {
-            let metadata = fs::metadata(&path).ok()?;
-            metadata
-                .is_file()
-                .then(|| (metadata.modified().ok(), metadata.len(), path))
+        .filter_map(|path| match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => {
+                Some((metadata.modified().ok(), metadata.len(), path))
+            }
+            Ok(_) => None,
+            Err(_) => Some((None, 0, path)),
         })
         .collect();
     // Seed Git's most-recently-used search order with newer/larger packs.
@@ -865,14 +904,30 @@ pub(crate) fn scan_pack_registry(
         let Some(stem) = path.file_stem().map(|stem| stem.to_owned()) else {
             continue;
         };
-        if !path.with_extension("idx").is_file() && !midx_stems.contains(stem.as_os_str()) {
+        let idx = path.with_extension("idx");
+        // Keep the regular-file check, but report an open error if a sidecar
+        // seen during discovery can no longer be resolved.
+        let has_sidecar = match fs::metadata(&idx) {
+            Ok(metadata) => metadata.is_file(),
+            Err(_) => indexes.contains(&idx),
+        };
+        if !has_sidecar && !midx_stems.contains(stem.as_os_str()) {
             continue;
         }
-        let pack = match PinnedPack::load(path, format, delta_base_cache_budget) {
-            Ok(pack) => pack,
-            Err(err) if err.io_kind() == Some(io::ErrorKind::NotFound) => continue,
-            Err(err) => return Err(err),
+        let open_error = |failed_path: &Path, source| {
+            GitError::Callback(CallbackError::new(PackOpenError {
+                pack_path: path.clone(),
+                failed_path: failed_path.to_path_buf(),
+                loaded_packs: packs.len(),
+                source,
+            }))
         };
+        let file = fs::File::open(&path).map_err(|source| open_error(&path, source))?;
+        let index_bytes = has_sidecar
+            .then(|| load_pack_index_data(&idx).map_err(|source| open_error(&idx, source)))
+            .transpose()?;
+        let pack =
+            PinnedPack::from_sources(path, file, index_bytes, format, delta_base_cache_budget)?;
         by_stem.insert(stem, packs.len());
         packs.push(Arc::new(pack));
     }
@@ -904,7 +959,9 @@ pub(crate) fn scan_pack_registry(
 /// writer validates the caller's index entries against this descriptor and
 /// keeps it all the way through copy.
 pub(crate) fn load_reuse_candidate(path: &Path, format: ObjectFormat) -> Result<Arc<PinnedPack>> {
-    PinnedPack::load(path.to_path_buf(), format, 0).map(Arc::new)
+    let file = fs::File::open(path)?;
+    let index_bytes = load_pack_index_data(&path.with_extension("idx")).ok();
+    PinnedPack::from_sources(path.to_path_buf(), file, index_bytes, format, 0).map(Arc::new)
 }
 
 fn load_midx_layers(pack_dir: &Path, format: ObjectFormat) -> Result<Vec<MidxLayer>> {

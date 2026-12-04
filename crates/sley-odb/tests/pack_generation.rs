@@ -51,6 +51,75 @@ fn undeltified(objects: &[&EncodedObject]) -> PackWrite {
     PackFile::write_undeltified(objects, FORMAT).expect("write undeltified fixture")
 }
 
+#[cfg(unix)]
+fn assert_open_failure_rejects_snapshot(extension: &str) {
+    use sley_core::NotFoundKind;
+    use sley_odb::PackOpenError;
+    use std::{error::Error, os::unix::fs::symlink, time::UNIX_EPOCH};
+
+    let store = Store::new(&format!("pinned-open-{extension}"));
+    let healthy = blob("healthy object");
+    let oid = healthy.object_id(FORMAT).expect("healthy object ID");
+    store.write("pack-healthy", &undeltified(&[&healthy]));
+    store.write("pack-broken", &undeltified(&[&blob("broken pack object")]));
+    let pack_path = store.pack_dir.join("pack-broken.pack");
+    // The healthy pack must be loaded first, even on a coarse-mtime filesystem.
+    fs::File::open(&pack_path)
+        .and_then(|file| file.set_modified(UNIX_EPOCH))
+        .expect("backdate the broken pack");
+    let failed_path = pack_path.with_extension(extension);
+    fs::remove_file(&failed_path).expect("remove fixture file");
+    symlink(store.pack_dir.join("missing"), &failed_path).expect("install dangling link");
+    let os_error = fs::File::open(&failed_path).expect_err("fixture open must fail");
+
+    let error = store
+        .db
+        .read_object(&oid)
+        .expect_err("a failed open must reject the entire snapshot");
+    let open = error
+        .source()
+        .and_then(Error::source)
+        .and_then(|source| source.downcast_ref::<PackOpenError>())
+        .unwrap_or_else(|| panic!("expected a typed PackOpenError, got {error:?}"));
+    assert_eq!(open.pack_path, pack_path);
+    assert_eq!(open.failed_path, failed_path);
+    assert_eq!(open.loaded_packs, 1);
+    let source = open
+        .source()
+        .and_then(|source| source.downcast_ref::<std::io::Error>())
+        .expect("preserved I/O source");
+    assert_eq!(source.kind(), os_error.kind());
+    assert_eq!(source.to_string(), os_error.to_string());
+    let message = error.to_string();
+    assert!(message.contains("pack-broken.pack"), "{message}");
+    assert!(message.contains("with 1 already loaded"), "{message}");
+    assert!(message.contains(&os_error.to_string()), "{message}");
+    assert!(message.contains("git repack"), "{message}");
+
+    for name in ["pack-broken.pack", "pack-broken.idx", "pack-healthy.pack"] {
+        fs::remove_file(store.pack_dir.join(name)).expect("remove pack fixture");
+    }
+    let error = store
+        .db
+        .read_object(&oid)
+        .expect_err("a partial snapshot must never be published");
+    assert!(
+        matches!(error.not_found_kind(), Some(NotFoundKind::Object { oid: missing, .. }) if *missing == oid)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pinned_pack_open_failure_rejects_snapshot() {
+    assert_open_failure_rejects_snapshot("pack");
+}
+
+#[cfg(unix)]
+#[test]
+fn pinned_index_open_failure_rejects_snapshot() {
+    assert_open_failure_rejects_snapshot("idx");
+}
+
 #[test]
 fn same_path_rename_keeps_original_offset_mapping() {
     let store = Store::new("generation-full");
