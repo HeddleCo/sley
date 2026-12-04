@@ -1500,29 +1500,58 @@ fn validate_reusable_packs(
     // A legacy path hint is loaded once with its sidecars before validation.
     let mut packs = HashMap::new();
     for candidate in reader.reusable_pack_candidates(selected)? {
+        let mut entries = candidate.entries;
+        let all_zero = entries.iter().all(|entry| entry.crc32 == 0);
         let (data, has_crcs) = if let Some(path) = candidate.pack_path {
             let pack = packs
                 .entry(path)
                 .or_insert_with_key(|path| load_reuse_candidate(path, format).ok());
             let Some(pack) = pack else { continue };
-            let has_crcs = !pack.index().is_some_and(|index| {
-                index.version == 1
-                    && index.pack_checksum == candidate.pack_checksum
-                    && index.count() == candidate.entries.len()
-                    && candidate.entries.iter().all(|entry| {
-                        index
-                            .find(&entry.oid)
-                            .is_some_and(|found| found.offset == entry.offset)
-                    })
-            });
-            (ReusablePackData::Pinned(Arc::clone(pack)), has_crcs)
+            let has_v1_sidecar = all_zero
+                && pack.index().is_some_and(|index| index.version == 1)
+                && pack
+                    .index_bytes()
+                    .and_then(|bytes| PackIndex::parse(bytes, format).ok())
+                    .is_some_and(|index| {
+                        index.pack_checksum == candidate.pack_checksum
+                            && index.entries.len() == entries.len()
+                            && entries
+                                .iter()
+                                .all(|entry| index.find(&entry.oid) == Some(entry))
+                    });
+            (ReusablePackData::Pinned(Arc::clone(pack)), !has_v1_sidecar)
         } else {
+            // The public candidate has no index version. All-zero entries may
+            // come from v1, so establish CRCs by verifying the indexed objects
+            // and their offsets against the bytes, including any external base.
+            if all_zero {
+                let Ok(index) =
+                    PackIndex::write_v2_for_pack_with_base(&candidate.pack, format, |oid| {
+                        match reader.read_object(oid) {
+                            Ok(object) => Ok(Some(Arc::unwrap_or_clone(object))),
+                            Err(GitError::NotFound(_)) => Ok(None),
+                            Err(error) => Err(error),
+                        }
+                    })
+                else {
+                    continue;
+                };
+                entries.sort_unstable_by_key(|entry| entry.offset);
+                if entries.len() != index.entries.len()
+                    || entries.iter().zip(&index.entries).any(|(claimed, actual)| {
+                        claimed.offset != actual.offset || claimed.oid != actual.oid
+                    })
+                {
+                    continue;
+                }
+                entries = index.entries;
+            }
             (ReusablePackData::Bytes(candidate.pack), true)
         };
         if let Some(candidate) = validate_reusable_pack_candidate(
             format,
             data,
-            candidate.entries,
+            entries,
             candidate.pack_checksum,
             has_crcs,
         )? {
