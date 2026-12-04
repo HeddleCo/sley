@@ -896,13 +896,6 @@ impl FileObjectDatabase {
             // `cat-file --batch-check`.
             let mut memo = pack_lookup.pack().as_ref();
             let initial_delta_depth = context.delta_depth;
-            if let Some(header) = sley_pack::HeaderTypeCache::get(&memo, pack_lookup.offset())
-                && initial_delta_depth
-                    .checked_add(header.delta_depth)
-                    .is_some_and(|depth| depth <= sley_pack::MAX_READ_DELTA_CHAIN_DEPTH)
-            {
-                return Ok(header);
-            }
             let source = pack_lookup.pack().decoder()?;
             let resolve_ref_base = |base: &ObjectId, delta_depth: usize| {
                 context.check_ref_base(base)?;
@@ -975,13 +968,14 @@ impl FileObjectDatabase {
             return Ok(Vec::new());
         }
         let mut candidates = Vec::new();
-        let snapshots = std::iter::once(self.pack_snapshot(false)).chain(
+        // Object reads surface errors from any alternate the transfer needs.
+        // Reuse discovery is optional for alternates beyond those reads.
+        let snapshots = std::iter::once(self.pack_snapshot(false)?).chain(
             self.alternate_stores()
                 .iter()
-                .map(|store| store.pack_snapshot(false)),
+                .filter_map(|store| store.pack_snapshot(false).ok()),
         );
         for snapshot in snapshots {
-            let snapshot = snapshot?;
             let mut packs: Vec<_> = snapshot.packs.iter().collect();
             packs.sort_unstable_by_key(|pack| pack.path());
             for pack in packs {
