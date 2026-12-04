@@ -45,6 +45,28 @@ pub trait PackReadSource {
     }
 }
 
+// Keep the opaque accessor's concrete type distinct from S, even for static
+// borrows that can be cast to Any.
+struct PackSourceRef<'a, S>(&'a S);
+
+impl<S: PackReadSource> PackReadSource for PackSourceRef<'_, S> {
+    fn len(&self) -> io::Result<u64> {
+        self.0.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read_at(offset, buf)
+    }
+
+    fn as_bytes(&self) -> Option<&[u8]> {
+        self.0.as_bytes()
+    }
+
+    fn is_empty(&self) -> io::Result<bool> {
+        self.0.is_empty()
+    }
+}
+
 /// A borrowed in-memory source, useful for parity tests and already-bounded
 /// pack buffers. The decoder borrows the slice for its entire lifetime.
 #[derive(Debug, Clone, Copy)]
@@ -835,8 +857,8 @@ impl<S: PackReadSource> BoundedPackDecoder<S> {
     }
 
     /// The primary backing source, for copying or verifying raw pack ranges.
-    pub fn source(&self) -> &S {
-        &self.sources[0].source
+    pub fn source(&self) -> impl PackReadSource + '_ {
+        PackSourceRef(&self.sources[0].source)
     }
 
     /// Byte offset of the primary source's trailing checksum.

@@ -275,7 +275,7 @@ fn reuse_exact_single_pack(
     };
     let mut pack = Vec::new();
     let pack_len = source.trailer_offset() + format.raw_len() as u64;
-    if crate::reachability::copy_pack_source(source.source(), pack_len, &mut pack).is_err() {
+    if crate::reachability::copy_pack_source(&source.source(), pack_len, &mut pack).is_err() {
         return Ok(None);
     }
     validate_pack_checksum(&pack, format, &index.pack_checksum, "reused repack")?;

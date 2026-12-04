@@ -3122,7 +3122,7 @@ pub(crate) fn scan_pack_offsets_without_index(
     }
     let (actual, expected) = read_pack_checksum(
         format,
-        pack.source(),
+        &pack.source(),
         trailer_offset,
         &mut [0; PACK_COPY_WINDOW_BYTES],
     )?;
@@ -3131,7 +3131,7 @@ pub(crate) fn scan_pack_offsets_without_index(
             "pack checksum mismatch: expected {expected}, got {actual}"
         )));
     }
-    let count = read_pack_header(pack.source())?
+    let count = read_pack_header(&pack.source())?
         .ok_or_else(|| GitError::InvalidFormat("missing PACK signature".into()))?;
     let mut cursor = 12;
     for _ in 0..count {
