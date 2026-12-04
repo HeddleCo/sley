@@ -815,6 +815,79 @@ mod tests {
         }
     }
 
+    /// Subprocess launches for this test binary (sley#292).
+    mod launch {
+        use std::ffi::OsStr;
+        use std::io;
+        use std::ops::{Deref, DerefMut};
+        use std::process::Command;
+
+        /// Held while a launcher copy is open for writing.
+        pub(super) struct CopyPermit(());
+
+        impl CopyPermit {
+            pub(super) fn acquire() -> Self {
+                Self(())
+            }
+        }
+
+        /// The only way this test module builds a subprocess.
+        pub(super) struct GuardedCommand {
+            command: Command,
+        }
+
+        impl GuardedCommand {
+            pub(super) fn new(program: impl AsRef<OsStr>) -> Self {
+                Self {
+                    command: Command::new(program),
+                }
+            }
+
+            pub(super) fn try_new(program: impl AsRef<OsStr>) -> io::Result<Self> {
+                Ok(Self::new(program))
+            }
+        }
+
+        impl Deref for GuardedCommand {
+            type Target = Command;
+
+            fn deref(&self) -> &Command {
+                &self.command
+            }
+        }
+
+        impl DerefMut for GuardedCommand {
+            fn deref_mut(&mut self) -> &mut Command {
+                &mut self.command
+            }
+        }
+    }
+
+    /// sley#292: no subprocess may be launched while a launcher copy is open
+    /// for writing, so a launch attempted during a copy must not proceed.
+    #[test]
+    fn launches_cannot_start_while_a_launcher_copy_is_open() -> io::Result<()> {
+        let copy = launch::CopyPermit::acquire();
+        let during_copy = launch::GuardedCommand::try_new("true").map(drop);
+        drop(copy);
+        match during_copy {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            other => {
+                return Err(io::Error::other(format!(
+                    "a launch was constructed while a launcher copy held the write guard: \
+                     {other:?}"
+                )));
+            }
+        }
+
+        let status = launch::GuardedCommand::new("true").status()?;
+        assert!(
+            status.success(),
+            "a launch must proceed once the copy's guard drops: {status}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn variables_are_unique_in_order() {
         assert_eq!(
