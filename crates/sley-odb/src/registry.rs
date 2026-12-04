@@ -605,6 +605,7 @@ pub(crate) fn read_incremental_midx_chain(pack_dir: &Path) -> Result<Vec<String>
     let mut contents = String::new();
     let read = open_pack_dir_file(&path)
         .and_then(|file| file.map_or(Ok(0), |mut file| file.read_to_string(&mut contents)));
+    // The MIDX is only an accelerator: an unusable chain is ignored like an absent one.
     if read.is_err() {
         return Ok(Vec::new());
     }
@@ -928,10 +929,15 @@ pub(crate) fn scan_pack_registry(
             Ok(metadata) if metadata.is_file() => {
                 Some((metadata.modified().ok(), metadata.len(), path))
             }
-            Ok(_) => None,
             // Unlinked since the listing (a concurrent repack): skip it.
-            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-            Err(_) => Some((None, 0, path)),
+            _ if fs::symlink_metadata(path)
+                .is_err_and(|err| err.kind() == io::ErrorKind::NotFound) =>
+            {
+                None
+            }
+            // Anything else in the slot (a FIFO, a directory, a dangling
+            // link) is present: binding it below refuses it as InvalidData.
+            _ => Some((None, 0, path)),
         })
         .collect();
     // Seed Git's most-recently-used search order with newer/larger packs.
@@ -1898,6 +1904,116 @@ mod pack_dir_engine_tests {
         assert!(failures.is_empty(), "{failures:#?}");
     }
 
+    /// Stderr diagnostics, one entry per line.
+    #[derive(Clone, Default)]
+    struct Stderr(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl sley_core::diagnostics::DiagnosticSink for Stderr {
+        fn write(
+            &self,
+            stream: sley_core::diagnostics::DiagnosticStream,
+            bytes: &[u8],
+        ) -> io::Result<()> {
+            if stream == sley_core::diagnostics::DiagnosticStream::Stderr {
+                let mut lines = self.0.lock().expect("lines");
+                lines.extend(String::from_utf8_lossy(bytes).lines().map(str::to_owned));
+            }
+            Ok(())
+        }
+    }
+
+    /// The registry's sorting pass classifies a listed `.pack` by lstat: a
+    /// FIFO, directory or dangling link next to a valid `.idx` is present,
+    /// so the strict snapshot refuses it with InvalidData at the `.pack` and
+    /// reuse discovery skips it with one warning. A `.pack` unlinked between
+    /// the listing and that pass is skipped silently by both, and a link to a
+    /// valid `.pack` binds.
+    #[test]
+    fn r11c_a_non_regular_listed_pack_is_refused_and_an_unlinked_one_skipped() {
+        let mut failures = Vec::new();
+        for slot in [
+            None,
+            Some(Slot::Fifo),
+            Some(Slot::Directory),
+            Some(Slot::DanglingLink),
+            Some(Slot::LinkToValid),
+        ] {
+            let store = Store::new(&format!("listed-pack-{slot:?}"));
+            let pack = store.other.pack_path.clone();
+            let pack_dir = store.objects_dir.join("pack");
+            if let Some(slot) = slot {
+                fill(&store, &pack, slot, &fs::read(&pack).expect("pack"));
+            }
+            let refused = !matches!(slot, None | Some(Slot::LinkToValid));
+            let objects_dir = store.objects_dir.clone();
+            let target = store.target.object_id(FORMAT).expect("oid");
+            let victim = pack.clone();
+            let outcome = bounded(vec![pack.clone()], move || {
+                // With no slot filled, unlink the pack after the listing.
+                let mut armed = slot.is_none();
+                scan_hook::set(move |path| {
+                    if armed && path == pack_dir {
+                        armed = false;
+                        fs::remove_file(&victim).expect("unlink after the listing");
+                    }
+                });
+                let db = FileObjectDatabase::new(&objects_dir, FORMAT);
+                let strict = db.pack_snapshot(false).map(|snapshot| {
+                    let bound = snapshot.packs.iter().map(|pack| pack.path.clone());
+                    bound.collect::<Vec<_>>()
+                });
+                scan_hook::clear();
+                let stderr = Stderr::default();
+                let requested = [target].into_iter().collect();
+                let reuse = sley_core::diagnostics::Diagnostics::new(stderr.clone()).scope(|| {
+                    db.reusable_pinned_packs(&requested).map(|candidates| {
+                        candidates
+                            .iter()
+                            .map(|(pack, _)| pack.path.clone())
+                            .collect::<Vec<_>>()
+                    })
+                });
+                let lines = stderr.0.lock().expect("lines").clone();
+                (strict, reuse, lines)
+            });
+            let (strict, reuse, lines) = match outcome {
+                Ok(outcome) => outcome,
+                Err(why) => {
+                    failures.push(format!("{slot:?}: {why}"));
+                    continue;
+                }
+            };
+            let healthy = store.target_installed.pack_path.clone();
+            match (refused, strict) {
+                (false, Ok(bound)) if bound.contains(&pack) == slot.is_some() => {}
+                (true, Err(error)) => {
+                    if let Err(why) = invalid_data_at(&error, &pack) {
+                        failures.push(format!("{slot:?}: strict {why}"));
+                    }
+                }
+                (_, other) => failures.push(format!("{slot:?}: strict snapshot {other:?}")),
+            }
+            match reuse {
+                Ok(paths) if paths == [healthy.clone()] => {}
+                other => failures.push(format!("{slot:?}: reuse candidates {other:?}")),
+            }
+            let warnings: Vec<_> = lines
+                .iter()
+                .filter(|line| line.starts_with("warning:"))
+                .collect();
+            let named = |line: &&String| {
+                line.contains(&pack.display().to_string()) && line.contains("InvalidData")
+            };
+            let want = usize::from(refused);
+            if warnings.len() != want || !warnings.iter().all(named) {
+                failures.push(format!(
+                    "{slot:?}: want {want} warning naming the pack: {lines:#?}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
     /// load_reuse_candidate opens its `.pack` and `.rev` through the engine.
     #[test]
     fn r11_reuse_candidate_refuses_a_non_regular_pack_or_rev_and_follows_links() {
@@ -1942,38 +2058,60 @@ mod pack_dir_engine_tests {
     }
 
     /// The MIDX layer reads go through the engine: a FIFO at the monolithic
-    /// MIDX or an incremental layer is InvalidData, and a FIFO chain file is
-    /// read as no chain, as an unreadable chain always was. None hangs. A
-    /// pack's own index serves its objects ahead of the MIDX, so each cell
-    /// looks up an indexed object (served) and an absent one (where the MIDX
-    /// load result surfaces).
+    /// MIDX or an incremental layer is InvalidData. A FIFO chain file, static
+    /// or swapped in at its open, is an unusable chain, ignored like an absent
+    /// one. No cell hangs, and every object in the store is still found
+    /// through its pack's own `.idx`. An absent lookup surfaces the MIDX load
+    /// result.
     #[test]
     fn r11_a_fifo_at_a_midx_file_never_hangs() {
         let mut failures = Vec::new();
         for (what, relative) in [
             ("monolithic", "multi-pack-index"),
             ("chain", "multi-pack-index.d/multi-pack-index-chain"),
+            ("chain-swap", "multi-pack-index.d/multi-pack-index-chain"),
             ("layer", "multi-pack-index.d/multi-pack-index-0000.midx"),
         ] {
             let store = Store::new(&format!("midx-{what}"));
             let pack_dir = store.objects_dir.join("pack");
             let fifo = pack_dir.join(relative);
             fs::create_dir_all(pack_dir.join("multi-pack-index.d")).expect("midx dir");
-            if what == "layer" {
+            if matches!(what, "layer" | "chain-swap") {
                 fs::write(
                     pack_dir.join("multi-pack-index.d/multi-pack-index-chain"),
                     "0000\n",
                 )
                 .expect("chain");
             }
-            mkfifo(&fifo);
+            if what != "chain-swap" {
+                mkfifo(&fifo);
+            }
             let objects_dir = store.objects_dir.clone();
-            let target = store.target.object_id(FORMAT).expect("oid");
+            let every: Vec<_> = (store.target_pack.entries.iter())
+                .chain(&store.other_pack.entries)
+                .map(|entry| entry.oid)
+                .collect();
             let absent = blob("absent").object_id(FORMAT).expect("oid");
+            let swap = (what == "chain-swap").then(|| fifo.clone());
             let outcome = bounded(vec![fifo.clone()], move || {
+                if let Some(swap) = swap {
+                    let mut armed = true;
+                    scan_hook::set(move |path| {
+                        if armed && path == swap {
+                            armed = false;
+                            fs::remove_file(&swap).expect("unlink before swap");
+                            mkfifo(&swap);
+                        }
+                    });
+                }
                 let db = FileObjectDatabase::new(&objects_dir, FORMAT);
-                let served = db.read_object(&target).map(|object| object.body.clone());
-                (served, db.read_object(&absent).map(|_| ()))
+                let served: Vec<_> = every
+                    .iter()
+                    .map(|oid| db.read_object(oid).map(|_| ()))
+                    .collect();
+                let missed = db.read_object(&absent).map(|_| ());
+                scan_hook::clear();
+                (served, missed)
             });
             let (served, missed) = match outcome {
                 Ok(pair) => pair,
@@ -1982,13 +2120,14 @@ mod pack_dir_engine_tests {
                     continue;
                 }
             };
-            match served {
-                Ok(body) if body == store.target.body => {}
-                other => failures.push(format!("{what}: indexed lookup {other:?}")),
+            for result in served {
+                if let Err(error) = result {
+                    failures.push(format!("{what}: indexed lookup {error:?}"));
+                }
             }
             match (what, missed) {
-                ("chain", Err(GitError::NotFound(_))) => {}
-                ("monolithic" | "layer", Err(error)) => {
+                ("chain" | "chain-swap", _) => {}
+                (_, Err(error)) => {
                     if let Err(why) = invalid_data_at(&error, &fifo) {
                         failures.push(format!("{what}: absent lookup {why}"));
                     }

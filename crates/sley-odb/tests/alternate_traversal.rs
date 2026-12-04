@@ -21,8 +21,9 @@ use std::{fs, io};
 
 const FORMAT: ObjectFormat = ObjectFormat::Sha1;
 
-/// Alternate A's pack-set corruptions. The first four are bind failures
-/// (`InvalidData`); `DanglingPack` is a pack enumerated but gone at open.
+/// Alternate A's pack-set corruptions. The first five are bind failures
+/// (`InvalidData`): a dangling `.pack` link is present, so it is refused.
+/// `VanishedPack` is a payload gone with its `.idx` left behind: absence.
 #[derive(Clone, Copy, Debug)]
 enum Corruption {
     TruncatedIdx,
@@ -30,14 +31,16 @@ enum Corruption {
     IdxTrailerMismatch,
     MidxOnlyNameMismatch,
     DanglingPack,
+    VanishedPack,
 }
 
-const CORRUPTIONS: [Corruption; 5] = [
+const CORRUPTIONS: [Corruption; 6] = [
     Corruption::TruncatedIdx,
     Corruption::TruncatedIdxWithMidx,
     Corruption::IdxTrailerMismatch,
     Corruption::MidxOnlyNameMismatch,
     Corruption::DanglingPack,
+    Corruption::VanishedPack,
 ];
 
 struct Root(PathBuf);
@@ -111,6 +114,9 @@ fn broken_alternate(dir: &Path, corruption: Corruption, label: &str) -> PathBuf 
         Corruption::DanglingPack => {
             fs::remove_file(&installed.pack_path).expect("remove payload");
             symlink(dir.join("pack/missing"), &installed.pack_path).expect("break pack open");
+        }
+        Corruption::VanishedPack => {
+            fs::remove_file(&installed.pack_path).expect("remove payload");
         }
     }
     installed.pack_path
@@ -250,7 +256,7 @@ fn with_no_supplier_the_first_bind_error_is_reported() {
 #[test]
 fn a_vanished_pack_is_skipped_and_a_later_bind_error_is_reported() {
     let root = Root::new("vanished-then-broken");
-    broken_alternate(&root.0.join("a"), Corruption::DanglingPack, "A");
+    broken_alternate(&root.0.join("a"), Corruption::VanishedPack, "A");
     let b_pack = broken_alternate(&root.0.join("b"), Corruption::MidxOnlyNameMismatch, "B");
     let local = root.0.join("local");
     configure_alternates(&local, &[&root.0.join("a"), &root.0.join("b")]);
@@ -271,7 +277,7 @@ fn a_vanished_pack_is_skipped_and_a_later_bind_error_is_reported() {
 #[test]
 fn a_vanished_pack_alone_reads_as_absent() {
     let root = Root::new("vanished-only");
-    broken_alternate(&root.0.join("a"), Corruption::DanglingPack, "A");
+    broken_alternate(&root.0.join("a"), Corruption::VanishedPack, "A");
     let local = root.0.join("local");
     configure_alternates(&local, &[&root.0.join("a")]);
     let target = blob("object in no store");
@@ -353,7 +359,7 @@ fn r9_write_object_writes_locally_past_a_damaged_alternate_and_warns_once() {
             .iter()
             .filter(|line| line.starts_with("warning:"))
             .collect();
-        if matches!(corruption, Corruption::DanglingPack) {
+        if matches!(corruption, Corruption::VanishedPack) {
             assert!(warnings.is_empty(), "absence is not a failure: {lines:#?}");
         } else {
             assert_eq!(warnings.len(), 1, "{corruption:?}: one warning: {lines:#?}");

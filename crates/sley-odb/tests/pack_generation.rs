@@ -404,8 +404,10 @@ fn r8_reuse_reads_a_vanished_required_alternate_pack_as_missing() {
     use std::collections::HashSet;
 
     // A pack gone at open is a concurrent repack: skipped, as git does
-    // (ruling c-7411775224), so the object is reported missing.
-    let (store, _alternate, _, oid) = store_with_unreadable_alternate("required");
+    // (ruling c-7411775224), so the object is reported missing. The payload
+    // slot is emptied: a dangling link there is present, so it is refused.
+    let (store, _alternate, installed_path, oid) = store_with_unreadable_alternate("required");
+    fs::remove_file(&installed_path).expect("empty the payload slot");
     let error = build_reachable_pack_with_reuse_stats(&store.db, FORMAT, [oid], &HashSet::new())
         .expect_err("a transfer needing the vanished pack must fail");
     assert!(
