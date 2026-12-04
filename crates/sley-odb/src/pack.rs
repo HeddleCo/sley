@@ -1,8 +1,8 @@
 //! Pack-backed object storage and the content-addressed decoded-object cache.
 //!
 //! Cloned file handles share a registry snapshot. Its packs own their file
-//! descriptors, index data, and offset caches. A refresh drops the registry's
-//! reference while in-flight lookups keep their snapshot alive.
+//! descriptors and index data. A refresh drops the registry's reference while
+//! in-flight lookups keep their snapshot alive.
 
 use sley_core::{GitError, MissingObjectContext, ObjectFormat, ObjectId, Result};
 use sley_object::{Commit, EncodedObject, ObjectType, Tag, TreeEntries};
@@ -119,6 +119,7 @@ pub struct PartialClonePolicy {
 /// it neither thrashes on bulk reads of small objects nor blows up on a few
 /// large ones.
 pub(crate) type DecodedObjectCache = Arc<Mutex<LruObjectCache>>;
+pub(crate) type DeltaBaseCache = Arc<Mutex<LruCache<(u64, u64)>>>;
 
 /// Default approximate byte budget for the decoded-object LRU. Sized to comfortably
 /// hold the working set of a history walk (commits/trees/blobs and their delta
@@ -127,9 +128,8 @@ pub(crate) type DecodedObjectCache = Arc<Mutex<LruObjectCache>>;
 /// hook threaded into the object database, so this constant is the default.
 const DEFAULT_OBJECT_CACHE_BYTES: usize = 96 * 1024 * 1024;
 
-/// Default aggregate byte budget for delta-base caches. The database divides
-/// this across the packs visible when it opens, preventing a many-pack closure
-/// from multiplying the per-process cache by the repository's pack count.
+/// Default aggregate byte budget for delta bases across all packs in a reader
+/// and its retained alternates.
 /// Overridable via `SLEY_DELTA_BASE_CACHE_BYTES`.
 const DEFAULT_DELTA_BASE_CACHE_BYTES: usize = 96 * 1024 * 1024;
 
@@ -162,7 +162,7 @@ pub(crate) fn object_cache_budget() -> usize {
     })
 }
 
-/// Approximate aggregate byte budget for per-pack delta-base caches (see
+/// Approximate aggregate byte budget for the shared delta-base cache (see
 /// [`DEFAULT_DELTA_BASE_CACHE_BYTES`], `SLEY_DELTA_BASE_CACHE_BYTES`). Resolved
 /// once per process for the same reason as [`object_cache_budget`].
 pub(crate) fn delta_base_cache_budget() -> usize {
@@ -173,23 +173,6 @@ pub(crate) fn delta_base_cache_budget() -> usize {
             DEFAULT_DELTA_BASE_CACHE_BYTES,
         )
     })
-}
-
-fn per_pack_delta_base_cache_budget(objects_dir: &Path, alternates: &[PathBuf]) -> usize {
-    let pack_count = std::iter::once(objects_dir)
-        .chain(alternates.iter().map(PathBuf::as_path))
-        .map(|object_dir| {
-            fs::read_dir(object_dir.join("pack"))
-                .ok()
-                .into_iter()
-                .flatten()
-                .filter_map(std::result::Result::ok)
-                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "pack"))
-                .count()
-        })
-        .sum::<usize>()
-        .max(1);
-    delta_base_cache_budget() / pack_count
 }
 
 /// Whether to re-hash every object on read and compare it to the requested id.
@@ -216,7 +199,7 @@ pub(crate) fn verify_reads_enabled() -> bool {
 /// cache adapts to object size. On access an entry is moved to most-recently-used;
 /// on insert, least-recently-used entries are dropped until the budget holds. A
 /// budget of `0` makes the cache inert. Generic over the key so it backs both the
-/// oid-keyed decoded-object cache and the offset-keyed delta-base cache.
+/// decoded-object cache and the delta-base cache.
 #[derive(Debug)]
 pub(crate) struct LruCache<K: std::hash::Hash + Eq + Clone> {
     budget: usize,
@@ -242,6 +225,11 @@ impl<K: std::hash::Hash + Eq + Clone> LruCache<K> {
             head: None,
             tail: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn used_bytes(&self) -> usize {
+        self.used
     }
 
     pub(crate) fn get(&mut self, key: &K) -> Option<Arc<EncodedObject>> {
@@ -367,10 +355,8 @@ impl<K: std::hash::Hash + Eq + Clone> LruCache<K> {
     }
 }
 
-/// Decoded-object cache keyed by object id (loose + packed reads share it).
-type LruObjectCache = LruCache<ObjectId>;
-/// Delta-base cache keyed by in-pack byte offset, scoped to one pack.
-pub(crate) type LruOffsetCache = LruCache<u64>;
+/// Keep hits local to each store's lookup, even though eviction is shared.
+type LruObjectCache = LruCache<(usize, ObjectId)>;
 
 /// Active object ids while header-only ref-delta resolution crosses packs.
 ///
@@ -499,7 +485,8 @@ pub struct FileObjectDatabase {
     pub(crate) format: ObjectFormat,
     pub(crate) pack_registry: PackRegistryCache,
     pub(crate) decoded: DecodedObjectCache,
-    pub(crate) delta_base_cache_budget_per_pack: usize,
+    pub(crate) decoded_scope: usize,
+    delta_bases: DeltaBaseCache,
     pub(crate) promisor_objects: Arc<OnceLock<HashSet<ObjectId>>>,
     /// Whether the owning repository actually has a promisor remote configured
     /// (`extensions.partialclone` is set, or some `remote.<name>.promisor` is
@@ -558,9 +545,25 @@ impl FileObjectDatabase {
         format: ObjectFormat,
         alternates: Vec<PathBuf>,
     ) -> Self {
+        Self::with_caches(
+            objects_dir,
+            format,
+            alternates,
+            Arc::new(Mutex::new(LruObjectCache::new(object_cache_budget()))),
+            0,
+            Arc::new(Mutex::new(LruCache::new(delta_base_cache_budget()))),
+        )
+    }
+
+    fn with_caches(
+        objects_dir: PathBuf,
+        format: ObjectFormat,
+        alternates: Vec<PathBuf>,
+        decoded: DecodedObjectCache,
+        decoded_scope: usize,
+        delta_bases: DeltaBaseCache,
+    ) -> Self {
         let pack_dir = objects_dir.join("pack");
-        let delta_base_cache_budget_per_pack =
-            per_pack_delta_base_cache_budget(&objects_dir, &alternates);
         Self {
             loose: LooseObjectStore::new(objects_dir.clone(), format),
             pack_dir,
@@ -569,8 +572,9 @@ impl FileObjectDatabase {
             objects_dir,
             format,
             pack_registry: Arc::default(),
-            decoded: Arc::new(Mutex::new(LruObjectCache::new(object_cache_budget()))),
-            delta_base_cache_budget_per_pack,
+            decoded,
+            decoded_scope,
+            delta_bases,
             promisor_objects: Arc::new(OnceLock::new()),
             promisor_remote_present: false,
             shallow_grafts: Arc::new(std::sync::OnceLock::new()),
@@ -633,7 +637,19 @@ impl FileObjectDatabase {
         self.alternate_stores.get_or_init(|| {
             self.alternates
                 .iter()
-                .map(|path| Self::without_alternates(path, self.format))
+                .enumerate()
+                .map(|(index, path)| {
+                    // Retained alternate lookups are single-level, with their
+                    // own cache keys in the parent's shared LRU.
+                    Self::with_caches(
+                        path.clone(),
+                        self.format,
+                        Vec::new(),
+                        Arc::clone(&self.decoded),
+                        index + 1,
+                        Arc::clone(&self.delta_bases),
+                    )
+                })
                 .collect()
         })
     }
@@ -643,14 +659,21 @@ impl FileObjectDatabase {
     /// `fetch` or `install_pack`). Long-lived `Repository` sessions call this
     /// via the owning repository's `refresh_objects` hook.
     pub fn refresh_read_cache(&self) {
-        *self.pack_registry.lock() = None;
+        self.refresh_store_caches();
         if let Ok(mut cache) = self.decoded.lock() {
             cache.clear();
         }
+        if let Ok(mut cache) = self.delta_bases.lock() {
+            cache.clear();
+        }
+    }
+
+    fn refresh_store_caches(&self) {
+        *self.pack_registry.lock() = None;
         self.loose.invalidate_cache();
         if let Some(alternates) = self.alternate_stores.get() {
             for alternate in alternates {
-                alternate.refresh_read_cache();
+                alternate.refresh_store_caches();
             }
         }
     }
@@ -791,7 +814,7 @@ impl FileObjectDatabase {
         // through storage so its depth participates in the cumulative limit.
         if context.delta_depth == 0
             && let Ok(mut cache) = self.decoded.lock()
-            && let Some(object) = cache.get(oid)
+            && let Some(object) = cache.get(&(self.decoded_scope, *oid))
         {
             return Ok(Some(sley_pack::PackObjectHeader::undeltified(
                 object.object_type,
@@ -909,7 +932,7 @@ impl FileObjectDatabase {
         let registry = scan_pack_registry(
             &self.pack_dir,
             self.format,
-            self.delta_base_cache_budget_per_pack,
+            &self.delta_bases,
             cache.as_ref(),
             None,
         )?;
@@ -991,7 +1014,7 @@ impl FileObjectDatabase {
         let snapshot = scan_pack_registry(
             &self.pack_dir,
             self.format,
-            self.delta_base_cache_budget_per_pack,
+            &self.delta_bases,
             None,
             Some(&mut unbound),
         )?;

@@ -202,7 +202,8 @@ impl<'a> Reader<'a> {
     }
 
     fn cached(&self, store: usize, oid: &ObjectId) -> Option<Arc<EncodedObject>> {
-        self.store(store).decoded.lock().ok()?.get(oid)
+        let db = self.store(store);
+        db.decoded.lock().ok()?.get(&(db.decoded_scope, *oid))
     }
 
     fn next_pack_copy(
@@ -301,7 +302,7 @@ impl<'a> Reader<'a> {
             }
         }
         if let Ok(mut cache) = db.decoded.lock() {
-            cache.put(oid, Arc::clone(&object));
+            cache.put((db.decoded_scope, oid), Arc::clone(&object));
         }
         Ok(object)
     }

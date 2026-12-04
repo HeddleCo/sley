@@ -9,10 +9,11 @@ use std::ffi::OsString;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{env, fmt, fs, io};
 
 use crate::loose::collect_loose_object_ids;
-use crate::pack::{FileObjectDatabase, LruOffsetCache};
+use crate::pack::{DeltaBaseCache, FileObjectDatabase, LruCache};
 
 /// A pack or its sidecar could not be opened or bound while loading the pack registry.
 /// The error is preserved in the source chain of the returned [`GitError`].
@@ -61,7 +62,10 @@ pub(crate) struct PinnedPack {
     index: Option<PackIndexViewData>,
     index_bytes: Option<Arc<dyn PackIndexByteSource>>,
     reverse_index: Option<PackReverseIndex>,
-    delta_cache: std::sync::Mutex<LruOffsetCache>,
+    delta_cache: DeltaBaseCache,
+    // A replacement can reuse the same path and offsets while an older
+    // snapshot is still pinned. Give each binding its own cache keys.
+    delta_cache_id: u64,
     // Memoized header depth keeps a warm delta read subject to the same
     // cumulative depth limit as a cold walk.
     header_type_cache: std::sync::Mutex<HashMap<u64, sley_pack::PackObjectHeader>>,
@@ -84,7 +88,7 @@ impl PinnedPack {
         index: Option<(Arc<dyn PackIndexByteSource>, PackIndexViewData)>,
         reverse: Option<Arc<dyn PackIndexByteSource>>,
         format: ObjectFormat,
-        delta_base_cache_budget: usize,
+        delta_cache: DeltaBaseCache,
     ) -> Result<Self> {
         let payload = if file.metadata()?.len() < format.raw_len() as u64 {
             PackPayload::Truncated(file)
@@ -107,13 +111,15 @@ impl PinnedPack {
                 .ok()
                 .filter(|reverse| reverse.pack_checksum == index.pack_checksum)
         });
+        static NEXT_DELTA_CACHE_ID: AtomicU64 = AtomicU64::new(0);
         Ok(Self {
             path,
             payload,
             index,
             index_bytes,
             reverse_index,
-            delta_cache: std::sync::Mutex::new(LruOffsetCache::new(delta_base_cache_budget)),
+            delta_cache,
+            delta_cache_id: NEXT_DELTA_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             header_type_cache: std::sync::Mutex::new(HashMap::new()),
         })
     }
@@ -154,12 +160,15 @@ impl PinnedPack {
 
 impl sley_pack::PackDeltaCache for PinnedPack {
     fn get(&self, offset: u64) -> Option<Arc<sley_object::EncodedObject>> {
-        self.delta_cache.lock().ok()?.get(&offset)
+        self.delta_cache
+            .lock()
+            .ok()?
+            .get(&(self.delta_cache_id, offset))
     }
 
     fn insert(&self, offset: u64, object: Arc<sley_object::EncodedObject>) {
         if let Ok(mut cache) = self.delta_cache.lock() {
-            cache.put(offset, object);
+            cache.put((self.delta_cache_id, offset), object);
         }
     }
 }
@@ -883,7 +892,7 @@ fn pack_dir_modified(pack_dir: &Path) -> Result<Option<std::time::SystemTime>> {
 pub(crate) fn scan_pack_registry(
     pack_dir: &Path,
     format: ObjectFormat,
-    delta_base_cache_budget: usize,
+    delta_cache: &DeltaBaseCache,
     current: Option<&Arc<PackRegistrySnapshot>>,
     mut unbound: Option<&mut Vec<GitError>>,
 ) -> Result<Arc<PackRegistrySnapshot>> {
@@ -961,7 +970,7 @@ pub(crate) fn scan_pack_registry(
             midx_stems: &midx_stems,
             loaded_packs: packs.len(),
         };
-        match bind_listed_pack(path, &listed, format, delta_base_cache_budget) {
+        match bind_listed_pack(path, &listed, format, delta_cache) {
             Ok(Some((stem, pack))) => {
                 by_stem.insert(stem, packs.len());
                 packs.push(Arc::new(pack));
@@ -1015,7 +1024,7 @@ fn bind_listed_pack(
     path: &Path,
     listed: &BindListing<'_>,
     format: ObjectFormat,
-    delta_base_cache_budget: usize,
+    delta_cache: &DeltaBaseCache,
 ) -> Result<Option<(OsString, PinnedPack)>> {
     let Some(stem) = path.file_stem().map(|stem| stem.to_owned()) else {
         return Ok(None);
@@ -1091,7 +1100,7 @@ fn bind_listed_pack(
         index,
         reverse,
         format,
-        delta_base_cache_budget,
+        Arc::clone(delta_cache),
     )?;
     match pack.index() {
         Some(index) if index.pack_checksum != trailer => {
@@ -1250,7 +1259,16 @@ pub(crate) fn load_reuse_candidate(path: &Path, format: ObjectFormat) -> Result<
         Some(_) => read_pack_dir_file(&path.with_extension("rev"), None)?,
         None => None,
     };
-    PinnedPack::from_sources(path.to_path_buf(), file, index, reverse, format, 0).map(Arc::new)
+    let delta_cache = Arc::new(std::sync::Mutex::new(LruCache::new(0)));
+    PinnedPack::from_sources(
+        path.to_path_buf(),
+        file,
+        index,
+        reverse,
+        format,
+        delta_cache,
+    )
+    .map(Arc::new)
 }
 
 fn load_midx_layers(pack_dir: &Path, format: ObjectFormat) -> Result<Vec<MidxLayer>> {
@@ -1300,6 +1318,9 @@ fn load_midx_layer(path: &Path, format: ObjectFormat, monolithic: bool) -> Resul
         lookup,
     })
 }
+
+#[cfg(test)]
+mod cache_budget_tests;
 
 pub(crate) fn alternate_object_dirs(objects_dir: &Path) -> Vec<PathBuf> {
     let mut alternates = Vec::new();
