@@ -201,8 +201,8 @@ struct MidxLayer {
 struct PackDirFingerprint {
     modified: Option<std::time::SystemTime>,
     incremental_modified: Option<std::time::SystemTime>,
-    idx_count: usize,
-    pack_count: usize,
+    indexes: HashSet<PathBuf>,
+    packs: HashSet<PathBuf>,
 }
 
 /// The packs and all lookup metadata observed by one load of the directory.
@@ -845,7 +845,7 @@ pub(crate) fn scan_pack_registry(
 ) -> Result<Arc<PackRegistrySnapshot>> {
     let modified = pack_dir_modified(pack_dir)?;
     let incremental_modified = pack_dir_modified(&pack_dir.join("multi-pack-index.d"))?;
-    let mut paths = Vec::new();
+    let mut paths = HashSet::new();
     let mut indexes = HashSet::new();
     match fs::read_dir(pack_dir) {
         Ok(entries) => {
@@ -855,7 +855,9 @@ pub(crate) fn scan_pack_registry(
                     Some("idx") => {
                         indexes.insert(path);
                     }
-                    Some("pack") => paths.push(path),
+                    Some("pack") => {
+                        paths.insert(path);
+                    }
                     _ => {}
                 }
             }
@@ -866,17 +868,18 @@ pub(crate) fn scan_pack_registry(
     let fingerprint = PackDirFingerprint {
         modified,
         incremental_modified,
-        idx_count: indexes.len(),
-        pack_count: paths.len(),
+        indexes,
+        packs: paths,
     };
     if let Some(current) = current
         && current.fingerprint == fingerprint
     {
         return Ok(Arc::clone(current));
     }
-    let mut paths: Vec<_> = paths
-        .into_iter()
-        .filter_map(|path| match fs::metadata(&path) {
+    let mut paths: Vec<_> = fingerprint
+        .packs
+        .iter()
+        .filter_map(|path| match fs::metadata(path) {
             Ok(metadata) if metadata.is_file() => {
                 Some((metadata.modified().ok(), metadata.len(), path))
             }
@@ -888,7 +891,7 @@ pub(crate) fn scan_pack_registry(
     paths.sort_unstable_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.2.cmp(b.2))
     });
     let midx = load_midx_layers(pack_dir, format);
     let mut midx_stems = HashSet::new();
@@ -915,7 +918,7 @@ pub(crate) fn scan_pack_registry(
         // seen during discovery can no longer be resolved.
         let has_sidecar = match fs::metadata(&idx) {
             Ok(metadata) => metadata.is_file(),
-            Err(_) => indexes.contains(&idx),
+            Err(_) => fingerprint.indexes.contains(&idx),
         };
         if !has_sidecar && !midx_stems.contains(stem.as_os_str()) {
             continue;
@@ -928,7 +931,7 @@ pub(crate) fn scan_pack_registry(
                 source,
             }))
         };
-        let mut file = fs::File::open(&path).map_err(|source| open_error(&path, source))?;
+        let mut file = fs::File::open(path).map_err(|source| open_error(path, source))?;
         let index_bytes = has_sidecar
             .then(|| load_pack_index_data(&idx).map_err(|source| open_error(&idx, source)))
             .transpose()?;
@@ -944,16 +947,16 @@ pub(crate) fn scan_pack_registry(
             .to_str()
             .and_then(|stem| stem.strip_prefix("pack-"))
             .and_then(|hex| ObjectId::from_hex(format, hex).ok())
-            .ok_or_else(|| invalid_data(&path, "pack name has no valid checksum".to_owned()))?;
+            .ok_or_else(|| invalid_data(path, "pack name has no valid checksum".to_owned()))?;
         let mut raw = [0; 32];
         let raw = &mut raw[..format.raw_len()];
         file.seek(SeekFrom::End(-(raw.len() as i64)))
             .and_then(|_| file.read_exact(raw))
-            .map_err(|source| open_error(&path, source))?;
+            .map_err(|source| open_error(path, source))?;
         let trailer = ObjectId::from_raw(format, raw)?;
         if trailer != stem_hash {
             return Err(invalid_data(
-                &path,
+                path,
                 format!("pack trailer {trailer} does not match name {stem_hash}"),
             ));
         }
