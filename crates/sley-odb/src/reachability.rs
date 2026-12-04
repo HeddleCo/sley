@@ -17,8 +17,7 @@ use std::sync::Arc;
 use std::{env, fs};
 
 use crate::{
-    ObjectReader, ObjectWriter, ReusablePackCandidate, grafted_parents, unique_temp_path,
-    with_missing_object_context,
+    ObjectReader, ObjectWriter, grafted_parents, unique_temp_path, with_missing_object_context,
 };
 
 use crate::install::{
@@ -26,8 +25,10 @@ use crate::install::{
     RawPackInstallResult, RawPackInstaller, ReachablePackFile, ReachablePackWriteSummary,
 };
 use crate::loose::{LooseObjectStore, collect_loose_object_ids};
-use crate::pack::{FileObjectDatabase, PackSource, open_pack_source};
-use crate::registry::{read_incremental_midx_chain, repository_objects_dir};
+use crate::pack::FileObjectDatabase;
+use crate::registry::{
+    PinnedPack, load_reuse_candidate, read_incremental_midx_chain, repository_objects_dir,
+};
 use sley_pack::{PackReadSource, SlicePackSource};
 
 pub fn collect_reachable_object_ids<R, I>(
@@ -988,7 +989,7 @@ where
 
 #[derive(Debug)]
 struct ValidatedReusablePack {
-    pack: Arc<ReusablePackGeneration>,
+    pack: Arc<ReusablePack>,
     entries: Vec<ValidatedReusableEntry>,
     oids: HashSet<ObjectId>,
     self_contained: bool,
@@ -1007,53 +1008,24 @@ struct ValidatedReusableEntry {
 
 #[derive(Debug)]
 struct SelectedReusableEntry {
-    pack: Arc<ReusablePackGeneration>,
+    pack: Arc<ReusablePack>,
     entry: ValidatedReusableEntry,
 }
 
 #[derive(Debug)]
-struct ReusablePackGeneration {
-    backing: ReusablePackBacking,
+struct ReusablePack {
+    data: ReusablePackData,
     checksum: ObjectId,
     len: u64,
 }
 
-#[derive(Debug)]
-enum ReusablePackBacking {
-    Bytes(Arc<[u8]>),
-    Path(PathBuf),
-}
-
-impl ReusablePackBacking {
-    fn open(&self, format: ObjectFormat) -> Result<ReusablePackData> {
-        match self {
-            Self::Bytes(bytes) => Ok(ReusablePackData::Bytes(Arc::clone(bytes))),
-            Self::Path(path) => Ok(ReusablePackData::File(open_pack_source(path, format)?)),
-        }
-    }
-}
-
-impl ReusablePackGeneration {
-    fn reopen(&self) -> Result<ReusablePackData> {
-        let format = self.checksum.format();
-        let pack = self.backing.open(format)?;
-        if pack.len()? != self.len
-            || read_pack_trailer(format, &pack, self.len - format.raw_len() as u64)?
-                != self.checksum
-        {
-            return Err(GitError::InvalidFormat(
-                "reusable pack generation changed".into(),
-            ));
-        }
-        Ok(pack)
-    }
-
-    fn copy_to(&self, source: &ReusablePackData, writer: &mut impl Write) -> Result<()> {
+impl ReusablePack {
+    fn copy_to(&self, writer: &mut impl Write) -> Result<()> {
         let format = self.checksum.format();
         let trailer_offset = self.len - format.raw_len() as u64;
         let mut digest = StreamingDigest::new(format);
         visit_pack_range(
-            source,
+            &self.data,
             0,
             trailer_offset,
             &mut [0; PACK_COPY_WINDOW_BYTES],
@@ -1063,7 +1035,7 @@ impl ReusablePackGeneration {
                 Ok(())
             },
         )?;
-        let trailer = read_pack_trailer(format, source, trailer_offset)?;
+        let trailer = read_pack_trailer(format, &self.data, trailer_offset)?;
         if trailer != self.checksum || digest.finalize()? != trailer {
             return Err(GitError::InvalidFormat(
                 "reused pack checksum changed during copy".into(),
@@ -1074,48 +1046,24 @@ impl ReusablePackGeneration {
     }
 }
 
-/// Selected entries are grouped by candidate. Hold just the current
-/// candidate open, regardless of how many packs the repository contains.
-#[derive(Default)]
-struct ReusablePackCopy {
-    current: Option<(Arc<ReusablePackGeneration>, ReusablePackData)>,
-}
-
-impl ReusablePackCopy {
-    fn source(&mut self, pack: &Arc<ReusablePackGeneration>) -> Result<&ReusablePackData> {
-        if self
-            .current
-            .as_ref()
-            .is_none_or(|(current, _)| !Arc::ptr_eq(current, pack))
-        {
-            self.current = None;
-            self.current = Some((Arc::clone(pack), pack.reopen()?));
-        }
-        self.current
-            .as_ref()
-            .map(|(_, source)| source)
-            .ok_or_else(|| GitError::InvalidFormat("reusable pack source unavailable".into()))
-    }
-}
-
 #[derive(Debug)]
 enum ReusablePackData {
     Bytes(Arc<[u8]>),
-    File(PackSource),
+    Pinned(Arc<PinnedPack>),
 }
 
 impl PackReadSource for ReusablePackData {
     fn len(&self) -> io::Result<u64> {
         match self {
             Self::Bytes(bytes) => Ok(bytes.len() as u64),
-            Self::File(pack) => pack.source().len(),
+            Self::Pinned(pack) => pack.len(),
         }
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Bytes(bytes) => SlicePackSource::new(bytes).read_at(offset, buf),
-            Self::File(pack) => pack.source().read_at(offset, buf),
+            Self::Pinned(pack) => pack.read_at(offset, buf),
         }
     }
 }
@@ -1222,22 +1170,13 @@ fn build_reachable_pack_objects_with_reuse<R: ObjectReader>(
             objects.iter().map(|entry| entry.oid).collect()
         }
     };
-    let candidates = reader.reusable_pack_candidates(&selected)?;
-    let mut validated = Vec::with_capacity(candidates.len());
-    for candidate in candidates {
-        if let Some(candidate) = validate_reusable_pack_candidate(format, candidate)? {
-            validated.push(candidate);
-        }
-    }
+    let validated = validate_reusable_packs(reader, format, &selected)?;
 
     // Degenerate pack-reuse case: the selected closure is exactly one
     // self-contained source pack. Preserve the complete byte stream, including
     // OFS_DELTA distances, header, and checksum.
     for candidate in &validated {
-        if candidate.self_contained
-            && candidate.oids == selected
-            && let Ok(source) = candidate.pack.reopen()
-        {
+        if candidate.self_contained && candidate.oids == selected {
             let entries = candidate
                 .entries
                 .iter()
@@ -1263,7 +1202,7 @@ fn build_reachable_pack_objects_with_reuse<R: ObjectReader>(
                 pack: PackWrite {
                     pack: {
                         let mut pack = Vec::new();
-                        candidate.pack.copy_to(&source, &mut pack)?;
+                        candidate.pack.copy_to(&mut pack)?;
                         pack
                     },
                     index,
@@ -1396,20 +1335,11 @@ where
         return Ok(None);
     }
 
-    let candidates = reader.reusable_pack_candidates(&selected)?;
-    let mut validated = Vec::with_capacity(candidates.len());
-    for candidate in candidates {
-        if let Some(candidate) = validate_reusable_pack_candidate(format, candidate)? {
-            validated.push(candidate);
-        }
-    }
+    let validated = validate_reusable_packs(reader, format, &selected)?;
 
     for candidate in &validated {
-        if candidate.self_contained
-            && candidate.oids == selected
-            && let Ok(source) = candidate.pack.reopen()
-        {
-            candidate.pack.copy_to(&source, writer)?;
+        if candidate.self_contained && candidate.oids == selected {
+            candidate.pack.copy_to(writer)?;
             let entries = candidate
                 .entries
                 .iter()
@@ -1505,11 +1435,10 @@ where
         entries.extend(fresh.entries);
     }
 
-    let mut copy = ReusablePackCopy::default();
     let mut window = [0; PACK_COPY_WINDOW_BYTES];
     for reused in &reused_entries {
         let offset = output.position();
-        let source = copy.source(&reused.pack)?;
+        let source = &reused.pack.data;
         let crc32 = write_selected_reusable_entry(source, &reused.entry, &mut window, |chunk| {
             output.write_pack_bytes(chunk)
         })?;
@@ -1547,46 +1476,88 @@ where
     }))
 }
 
+fn validate_reusable_packs(
+    reader: &impl ObjectReader,
+    format: ObjectFormat,
+    selected: &HashSet<ObjectId>,
+) -> Result<Vec<ValidatedReusablePack>> {
+    let mut validated = Vec::new();
+    if let Some(db) = reader.as_file_object_database() {
+        for (pack, index) in db.reusable_pinned_packs(selected)? {
+            if let Some(candidate) = validate_reusable_pack_candidate(
+                format,
+                ReusablePackData::Pinned(pack),
+                index.entries,
+                index.pack_checksum,
+                index.version != 1,
+            )? {
+                validated.push(candidate);
+            }
+        }
+        return Ok(validated);
+    }
+    // Generic ObjectReaders can still supply the published candidate shape.
+    // A legacy path hint is loaded once with its sidecars before validation.
+    let mut packs = HashMap::new();
+    for candidate in reader.reusable_pack_candidates(selected)? {
+        let (data, has_crcs) = if let Some(path) = candidate.pack_path {
+            let pack = packs
+                .entry(path)
+                .or_insert_with_key(|path| load_reuse_candidate(path, format).ok());
+            let Some(pack) = pack else { continue };
+            let has_crcs = !pack.index().is_some_and(|index| {
+                index.version == 1
+                    && index.pack_checksum == candidate.pack_checksum
+                    && index.count() == candidate.entries.len()
+                    && candidate.entries.iter().all(|entry| {
+                        index
+                            .find(&entry.oid)
+                            .is_some_and(|found| found.offset == entry.offset)
+                    })
+            });
+            (ReusablePackData::Pinned(Arc::clone(pack)), has_crcs)
+        } else {
+            (ReusablePackData::Bytes(candidate.pack), true)
+        };
+        if let Some(candidate) = validate_reusable_pack_candidate(
+            format,
+            data,
+            candidate.entries,
+            candidate.pack_checksum,
+            has_crcs,
+        )? {
+            validated.push(candidate);
+        }
+    }
+    Ok(validated)
+}
+
 fn validate_reusable_pack_candidate(
     format: ObjectFormat,
-    candidate: ReusablePackCandidate,
+    pack: ReusablePackData,
+    mut by_offset: Vec<PackIndexEntry>,
+    checksum: ObjectId,
+    has_index_crcs: bool,
 ) -> Result<Option<ValidatedReusablePack>> {
-    let backing = match candidate.pack_path {
-        Some(path) => ReusablePackBacking::Path(path),
-        None => ReusablePackBacking::Bytes(candidate.pack),
-    };
-    // Validation holds one descriptor. The validated offsets outlive that
-    // descriptor only together with the checksum required on reopen.
-    let Ok(pack) = backing.open(format) else {
-        return Ok(None);
-    };
     let pack_len = pack.len()?;
     let hash_len = format.raw_len() as u64;
-    if pack_len < 12 + hash_len || candidate.pack_checksum.format() != format {
+    if pack_len < 12 + hash_len || checksum.format() != format {
         return Ok(None);
     }
     let Ok(Some(declared_count)) = read_pack_header(&pack) else {
         return Ok(None);
     };
-    if declared_count as usize != candidate.entries.len() {
+    if declared_count as usize != by_offset.len() {
         return Ok(None);
     }
     let trailer_offset = pack_len - hash_len;
     let mut window = [0; PACK_COPY_WINDOW_BYTES];
     let (actual, trailer) = read_pack_checksum(format, &pack, trailer_offset, &mut window)?;
-    if actual != trailer || trailer != candidate.pack_checksum {
+    if actual != trailer || trailer != checksum {
         return Ok(None);
     }
 
-    // Version 1 indexes have no CRC table. For that format, use the CRC of
-    // the bytes verified by the pack checksum. A zero CRC in v2 is still a CRC.
-    let has_index_crcs = !matches!(&backing, ReusablePackBacking::Path(path)
-        if candidate.entries.iter().any(|entry| entry.crc32 == 0)
-            && fs::read(path.with_extension("idx")).ok()
-                .and_then(|bytes| PackIndex::parse(&bytes, format).ok())
-                .is_some_and(|index| index.version == 1
-                    && index.pack_checksum == trailer && index.entries == candidate.entries));
-    let mut by_offset = candidate.entries;
+    // V1 sidecars lack CRCs. Establish the baseline from the verified bytes.
     by_offset.sort_by_key(|entry| entry.offset);
     let mut oids = HashSet::with_capacity(by_offset.len());
     let mut offset_oids = HashMap::with_capacity(by_offset.len());
@@ -1642,8 +1613,8 @@ fn validate_reusable_pack_candidate(
             .is_none_or(|base_oid| oids.contains(&base_oid))
     });
     Ok(Some(ValidatedReusablePack {
-        pack: Arc::new(ReusablePackGeneration {
-            backing,
+        pack: Arc::new(ReusablePack {
+            data: pack,
             checksum: trailer,
             len: pack_len,
         }),
@@ -1752,11 +1723,10 @@ fn assemble_generated_and_reused_entries(
         entries.extend(fresh.entries);
     }
 
-    let mut copy = ReusablePackCopy::default();
     let mut window = [0; PACK_COPY_WINDOW_BYTES];
     for reused in reused {
         let offset = out.len() as u64;
-        let source = copy.source(&reused.pack)?;
+        let source = &reused.pack.data;
         let crc32 = write_selected_reusable_entry(source, &reused.entry, &mut window, |chunk| {
             out.extend_from_slice(chunk);
             Ok(())
@@ -1785,11 +1755,7 @@ fn assemble_generated_and_reused_entries(
     })
 }
 
-pub(crate) fn copy_pack_source(
-    pack: &impl PackReadSource,
-    len: u64,
-    writer: &mut impl Write,
-) -> Result<()> {
+pub(crate) fn copy_pack_source(pack: &PinnedPack, len: u64, writer: &mut impl Write) -> Result<()> {
     let mut window = [0; PACK_COPY_WINDOW_BYTES];
     visit_pack_range(pack, 0, len, &mut window, |chunk| {
         writer.write_all(chunk)?;
@@ -2362,6 +2328,7 @@ mod thin_base_tests {
 #[cfg(test)]
 mod pack_reuse_tests {
     use super::*;
+    use crate::ReusablePackCandidate;
     use std::io::{Seek, SeekFrom};
 
     #[derive(Clone)]
@@ -2443,7 +2410,7 @@ mod pack_reuse_tests {
     }
 
     #[test]
-    fn generation_whole_reuse_checks_the_emitted_trailer() {
+    fn pinned_whole_reuse_checks_the_emitted_trailer() {
         let root = unique_temp_path(&env::temp_dir());
         fs::create_dir(&root).expect("create fixture directory");
         let path = root.join("original.pack");
@@ -2489,7 +2456,7 @@ mod pack_reuse_tests {
     }
 
     #[test]
-    fn generation_whole_reuse_survives_rename_during_copy() {
+    fn pinned_whole_reuse_survives_rename_during_copy() {
         let root = unique_temp_path(&env::temp_dir());
         fs::create_dir(&root).expect("create fixture directory");
         let path = root.join("original.pack");
@@ -2536,7 +2503,7 @@ mod pack_reuse_tests {
     }
 
     #[test]
-    fn generation_partial_reuse_checks_entry_crc_before_emitting() {
+    fn pinned_partial_reuse_checks_entry_crc_before_emitting() {
         let root = unique_temp_path(&env::temp_dir());
         fs::create_dir(&root).expect("create fixture directory");
         let path = root.join("original.pack");
@@ -2579,10 +2546,10 @@ mod pack_reuse_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn generation_reuse_keeps_one_candidate_descriptor() {
+    fn reuse_shares_each_loaded_descriptor_until_the_last_reference_drops() {
         let root = unique_temp_path(&env::temp_dir());
         let db = FileObjectDatabase::new(root.join("objects"), ObjectFormat::Sha1);
-        let open_candidates = || {
+        let open_packs = || {
             fs::read_dir("/proc/self/fd")
                 .expect("list this process's descriptors")
                 .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
@@ -2593,47 +2560,22 @@ mod pack_reuse_tests {
         for id in 0..12 {
             let object = EncodedObject::new(ObjectType::Blob, vec![id]);
             let pack = PackFile::write_undeltified_sha1(&[object]).expect("write pack");
-            db.install_pack(&pack)
-                .expect("install candidate in repository");
+            db.install_pack(&pack).expect("install pack");
             oids.insert(pack.entries[0].oid);
         }
-        let candidates = db
-            .reusable_pack_candidates(&oids)
-            .expect("discover candidates");
+        assert_eq!(open_packs(), 0);
+        let candidates =
+            validate_reusable_packs(&db, ObjectFormat::Sha1, &oids).expect("validate candidates");
         assert_eq!(candidates.len(), 12);
-        let paths = candidates
-            .iter()
-            .map(|candidate| candidate.pack_path.clone().expect("file-backed candidate"))
-            .collect::<Vec<_>>();
-        let candidates = candidates
-            .into_iter()
-            .map(|candidate| {
-                validate_reusable_pack_candidate(ObjectFormat::Sha1, candidate)
-                    .expect("validate candidate")
-                    .expect("accept candidate")
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            open_candidates(),
-            0,
-            "validated candidates must release their descriptors"
-        );
-        let mut copy = ReusablePackCopy::default();
-        for candidate in &candidates {
-            copy.source(&candidate.pack).expect("reopen the generation");
-            assert_eq!(open_candidates(), 1);
-        }
-        let last = candidates.last().expect("last candidate");
-        let staged = root.join("staged.pack");
-        fs::copy(&paths[0], &staged).expect("stage other pack");
-        fs::rename(staged, paths.last().expect("last path")).expect("replace last pack");
-        drop(copy);
-        let result = last.pack.reopen();
-        assert!(
-            matches!(result, Err(GitError::InvalidFormat(ref message))
-            if message == "reusable pack generation changed"),
-            "{result:?}"
-        );
+        assert_eq!(open_packs(), 12);
+        let again = validate_reusable_packs(&db, ObjectFormat::Sha1, &oids)
+            .expect("validate candidates again");
+        assert_eq!(open_packs(), 12);
+        db.refresh_read_cache();
+        drop(again);
+        assert_eq!(open_packs(), 12);
+        drop(candidates);
+        assert_eq!(open_packs(), 0);
         fs::remove_dir_all(root).expect("remove fixture");
     }
 
@@ -3485,16 +3427,17 @@ pub(crate) fn scan_pack_index_offsets(
 
 pub(crate) fn scan_pack_offsets_without_index(
     format: ObjectFormat,
-    pack: &PackSource,
+    source: &PinnedPack,
     target_offset: u64,
 ) -> Result<Option<u64>> {
+    let pack = source.decoder()?;
     let trailer_offset = pack.trailer_offset();
     if trailer_offset < 12 {
         return Err(GitError::InvalidFormat("pack file too short".into()));
     }
     let (actual, expected) = read_pack_checksum(
         format,
-        &pack.source(),
+        source,
         trailer_offset,
         &mut [0; PACK_COPY_WINDOW_BYTES],
     )?;
@@ -3503,7 +3446,7 @@ pub(crate) fn scan_pack_offsets_without_index(
             "pack checksum mismatch: expected {expected}, got {actual}"
         )));
     }
-    let count = read_pack_header(&pack.source())?
+    let count = read_pack_header(source)?
         .ok_or_else(|| GitError::InvalidFormat("missing PACK signature".into()))?;
     let mut cursor = 12;
     for _ in 0..count {

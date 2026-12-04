@@ -47,7 +47,8 @@ pub struct ReusablePackCandidate {
     /// In-memory pack bytes supplied by generic readers.
     pub pack: Arc<[u8]>,
     /// File-backed pack source supplied by filesystem readers. When present,
-    /// reachable-pack reuse validates and streams this path in bounded chunks.
+    /// reachable-pack reuse loads it into a store snapshot before validation.
+    /// Installed ODB readers share the pinned packs from their own snapshot.
     pub pack_path: Option<PathBuf>,
     pub entries: Vec<PackIndexEntry>,
     pub pack_checksum: ObjectId,
@@ -80,6 +81,12 @@ pub trait ObjectReader {
         _object_ids: &HashSet<ObjectId>,
     ) -> Result<Vec<ReusablePackCandidate>> {
         Ok(Vec::new())
+    }
+
+    /// Expose installed packs to the transfer writer through their store snapshot.
+    #[doc(hidden)]
+    fn as_file_object_database(&self) -> Option<&FileObjectDatabase> {
+        None
     }
 
     /// Return the immediate on-disk delta base for `oid`, when the reader can
@@ -842,7 +849,7 @@ mod tests {
             .expect("test operation should succeed")
             .expect("the object is packed");
         let mut pack_bytes = fs::read(selected.pack_path()).expect("test operation should succeed");
-        let entry = usize::try_from(selected.offset).expect("test operation should succeed");
+        let entry = usize::try_from(selected.offset()).expect("test operation should succeed");
         pack_bytes[entry + 4] ^= 0xff;
         fs::write(selected.pack_path(), &pack_bytes).expect("test operation should succeed");
         db.refresh_read_cache();
@@ -1392,7 +1399,8 @@ mod tests {
             .write_object(object.clone())
             .expect("test operation should succeed");
         fs::create_dir_all(&db.pack_dir).expect("test operation should succeed");
-        fs::write(&db.midx_path, b"MIDX").expect("test operation should succeed");
+        fs::write(db.pack_dir.join("multi-pack-index"), b"MIDX")
+            .expect("test operation should succeed");
 
         assert_eq!(
             db.read_object_header(&oid)
@@ -3032,10 +3040,9 @@ mod tests {
     }
 
     #[test]
-    fn file_database_pack_registry_loads_indexes_lazily_and_refreshes_after_count_change() {
+    fn file_database_pack_registry_refreshes_after_pack_is_added() {
         let root = temp_root("sley-file-odb-pack-registry-refresh");
         let git_dir = root.join(".git");
-        let pack_dir = git_dir.join("objects").join("pack");
         fs::create_dir_all(git_dir.join("objects")).expect("test operation should succeed");
         let db = FileObjectDatabase::from_git_dir(&git_dir, ObjectFormat::Sha1);
 
@@ -3048,25 +3055,14 @@ mod tests {
         db.install_pack(&first_pack)
             .expect("test operation should succeed");
 
-        let first_registry = db
-            .cached_pack_registry(&pack_dir, false)
-            .expect("test operation should succeed");
-        assert_eq!(first_registry.fingerprint.idx_count, 1);
-        assert_eq!(first_registry.fingerprint.pack_count, 1);
+        let first_registry = db.pack_snapshot(false).expect("first snapshot");
         assert_eq!(first_registry.packs.len(), 1);
-        assert!(first_registry.packs[0].index.read().is_none());
-        assert!(db.pack_source.read().is_none());
 
-        // Existence checks use the parsed index directly. A full read opens
-        // the pack source.
         assert!(
             db.contains(&first_oid)
                 .expect("test operation should succeed")
         );
-        assert!(first_registry.packs[0].index.read().is_some());
-        assert!(db.pack_source.read().is_none());
         assert_eq!(read_object_for_assert(&db, &first_oid), first);
-        assert!(db.pack_source.read().is_some());
 
         let second = EncodedObject::new(ObjectType::Blob, b"registry second\n".to_vec());
         let second_oid = second
@@ -3077,12 +3073,8 @@ mod tests {
         db.install_pack(&second_pack)
             .expect("test operation should succeed");
 
-        let refreshed = db
-            .cached_pack_registry(&pack_dir, true)
-            .expect("test operation should succeed");
+        let refreshed = db.pack_snapshot(true).expect("refreshed snapshot");
         assert!(!Arc::ptr_eq(&first_registry, &refreshed));
-        assert_eq!(refreshed.fingerprint.idx_count, 2);
-        assert_eq!(refreshed.fingerprint.pack_count, 2);
         assert_eq!(refreshed.packs.len(), 2);
         assert_eq!(read_object_for_assert(&db, &second_oid), second);
 

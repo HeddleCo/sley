@@ -6,6 +6,8 @@
 in installed packs, including lookups through alternate stores and
 multi-pack indexes. An installed-object walk can keep its database open
 without retaining a whole-pack mapping or heap buffer for those lookups.
-Reads bind index offsets to the pack generation they describe, so a
-concurrent Git repack can replace a pack while an object walk is in progress.
+Each loaded pack keeps an open file descriptor with its index. Reads and
+reuse copies continue on that descriptor if a concurrent Git repack replaces
+or removes the pack. In-flight reads keep their descriptors across a store
+refresh.
 Pack and index formats remain compatible with existing repositories.

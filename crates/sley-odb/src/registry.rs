@@ -1,196 +1,353 @@
-use parking_lot::RwLock;
+use parking_lot::Mutex;
 use sley_core::{GitError, ObjectFormat, ObjectId, Result};
-use sley_pack::{MultiPackIndex, MultiPackIndexOidLookup, PackIndex, PackIndexViewData};
+use sley_pack::{
+    BoundedPackDecoder, MultiPackIndex, MultiPackIndexOidLookup, PackIndex, PackIndexByteSource,
+    PackIndexViewData, PackReadLimits, PackReadSource, PackReverseIndex,
+};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::{env, fs};
+use std::{env, fs, io};
 
 use crate::loose::collect_loose_object_ids;
-use crate::pack::{FileObjectDatabase, LruOffsetCache, PackHeaderTypeCache, load_pack_index_data};
+use crate::pack::{FileObjectDatabase, LruOffsetCache, load_pack_index_data};
+
+/// One installed pack and its offset-addressed state. Only the registry loader
+/// can create one. Renaming or unlinking its path leaves its descriptor intact.
+#[derive(Debug)]
+pub(crate) struct PinnedPack {
+    path: PathBuf,
+    payload: PackPayload,
+    index: Option<PackIndexViewData>,
+    index_bytes: Option<Arc<dyn PackIndexByteSource>>,
+    reverse_index: Option<PackReverseIndex>,
+    delta_cache: std::sync::Mutex<LruOffsetCache>,
+    // Memoized header depth keeps a warm delta read subject to the same
+    // cumulative depth limit as a cold walk.
+    header_type_cache: std::sync::Mutex<HashMap<u64, sley_pack::PackObjectHeader>>,
+}
 
 #[derive(Debug)]
-pub(crate) struct RegisteredPack {
-    pub(crate) idx: PathBuf,
-    pub(crate) pack: PathBuf,
-    pub(crate) index: RwLock<Option<Arc<PackIndexViewData>>>,
-    pub(crate) delta_cache: Arc<Mutex<LruOffsetCache>>,
-    pub(crate) header_type_cache: PackHeaderTypeCache,
+enum PackPayload {
+    Readable(BoundedPackDecoder<fs::File>),
+    Truncated(fs::File),
 }
 
-impl RegisteredPack {
-    pub(crate) fn new(idx: PathBuf, pack: PathBuf, delta_base_cache_budget: usize) -> Self {
-        Self {
-            idx,
-            pack,
-            index: RwLock::new(None),
-            delta_cache: Arc::new(Mutex::new(LruOffsetCache::new(delta_base_cache_budget))),
-            header_type_cache: Arc::new(Mutex::new(HashMap::new())),
-        }
-    }
-
-    pub(crate) fn index(&self, format: ObjectFormat) -> Result<Arc<PackIndexViewData>> {
-        if let Some(index) = self.index.read().as_ref() {
-            return Ok(Arc::clone(index));
-        }
-        let index_bytes = load_pack_index_data(&self.idx)?;
-        let index = Arc::new(PackIndexViewData::parse_trusted_source_without_checksum(
+impl PinnedPack {
+    fn load(path: PathBuf, format: ObjectFormat, delta_base_cache_budget: usize) -> Result<Self> {
+        let file = fs::File::open(&path)?;
+        let payload = if file.metadata()?.len() < format.raw_len() as u64 {
+            PackPayload::Truncated(file)
+        } else {
+            PackPayload::Readable(BoundedPackDecoder::new(
+                file,
+                format,
+                PackReadLimits {
+                    // The ODB owns decoded-object and delta-base caching, and
+                    // preserves its object size support with bounded input reads.
+                    max_materialized_bytes: usize::MAX,
+                    max_cached_bytes: 0,
+                    ..PackReadLimits::default()
+                },
+            )?)
+        };
+        let idx = path.with_extension("idx");
+        let index_bytes = load_pack_index_data(&idx).ok();
+        let index = index_bytes.as_ref().and_then(|bytes| {
+            PackIndexViewData::parse_trusted_source_without_checksum(Arc::clone(bytes), format).ok()
+        });
+        let reverse_index = index.as_ref().and_then(|index| {
+            let bytes = fs::read(idx.with_extension("rev")).ok()?;
+            PackReverseIndex::parse(&bytes, format, index.count())
+                .ok()
+                .filter(|reverse| reverse.pack_checksum == index.pack_checksum)
+        });
+        Ok(Self {
+            path,
+            payload,
+            index,
             index_bytes,
-            format,
-        )?);
-        // The offset caches on this record belong to its first index snapshot.
-        Ok(Arc::clone(self.index.write().get_or_insert(index)))
+            reverse_index,
+            delta_cache: std::sync::Mutex::new(LruOffsetCache::new(delta_base_cache_budget)),
+            header_type_cache: std::sync::Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn decoder(&self) -> Result<&BoundedPackDecoder<fs::File>> {
+        match &self.payload {
+            PackPayload::Readable(decoder) => Ok(decoder),
+            PackPayload::Truncated(_) => Err(GitError::InvalidFormat(
+                "pack smaller than its trailer".into(),
+            )),
+        }
+    }
+
+    pub(crate) fn index(&self) -> Option<&PackIndexViewData> {
+        self.index.as_ref()
+    }
+
+    pub(crate) fn index_bytes(&self) -> Option<&[u8]> {
+        self.index_bytes.as_ref().map(|bytes| bytes.as_bytes())
+    }
+
+    pub(crate) fn index_offset(&self, oid: &ObjectId) -> Option<u64> {
+        Some(self.index()?.find(oid)?.offset)
+    }
+
+    fn oid_at_offset(&self, offset: u64) -> Option<ObjectId> {
+        let index = self.index()?;
+        match &self.reverse_index {
+            Some(reverse) => reverse.oid_at_offset(index, offset),
+            None => index.oid_at_offset_linear(offset),
+        }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PackDirFingerprint {
-    pub(crate) modified: Option<std::time::SystemTime>,
-    pub(crate) idx_count: usize,
-    pub(crate) pack_count: usize,
+impl sley_pack::PackDeltaCache for PinnedPack {
+    fn get(&self, offset: u64) -> Option<Arc<sley_object::EncodedObject>> {
+        self.delta_cache.lock().ok()?.get(&offset)
+    }
+
+    fn insert(&self, offset: u64, object: Arc<sley_object::EncodedObject>) {
+        if let Ok(mut cache) = self.delta_cache.lock() {
+            cache.put(offset, object);
+        }
+    }
 }
 
-/// Snapshot of a pack directory's lookup state, shared across cloned handles.
-/// New packs are still found: a lookup that misses every cached pack re-scans the
-/// directory once before concluding the object is absent (see
-/// [`FileObjectDatabase::find_pack_containing`]).
+impl sley_pack::HeaderTypeCache for &PinnedPack {
+    fn get(&self, offset: u64) -> Option<sley_pack::PackObjectHeader> {
+        self.header_type_cache.lock().ok()?.get(&offset).copied()
+    }
+
+    fn put(&mut self, offset: u64, header: sley_pack::PackObjectHeader) {
+        if let Ok(mut cache) = self.header_type_cache.lock() {
+            cache.insert(offset, header);
+        }
+    }
+}
+
+impl PackReadSource for PinnedPack {
+    fn len(&self) -> io::Result<u64> {
+        match &self.payload {
+            PackPayload::Readable(decoder) => decoder.source().len(),
+            PackPayload::Truncated(file) => file.len(),
+        }
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        match &self.payload {
+            PackPayload::Readable(decoder) => decoder.source().read_at(offset, buf),
+            PackPayload::Truncated(file) => file.read_at(offset, buf),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct MidxLayer {
+    monolithic: bool,
+    bytes: Arc<dyn PackIndexByteSource>,
+    lookup: MultiPackIndexOidLookup,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PackDirFingerprint {
+    modified: Option<std::time::SystemTime>,
+    incremental_modified: Option<std::time::SystemTime>,
+    idx_count: usize,
+    pack_count: usize,
+}
+
+/// The packs and all lookup metadata observed by one load of the directory.
 #[derive(Debug)]
 pub(crate) struct PackRegistrySnapshot {
-    pub(crate) fingerprint: PackDirFingerprint,
-    pub(crate) packs: Vec<Arc<RegisteredPack>>,
-    pub(crate) recent_pack: Mutex<Option<usize>>,
+    fingerprint: PackDirFingerprint,
+    pub(crate) packs: Vec<Arc<PinnedPack>>,
+    by_stem: HashMap<OsString, usize>,
+    midx: Result<Vec<MidxLayer>>,
+    // Legacy storage-size queries through a MIDX can describe an entry from
+    // two indexed offsets even when the payload is gone.
+    orphan_indexes: HashMap<OsString, PackIndexViewData>,
+    recent_pack: Mutex<Option<usize>>,
+}
+
+#[derive(Debug)]
+struct PackPosition {
+    pack: usize,
+    offset: u64,
+    midx: Option<(usize, u32)>,
 }
 
 impl PackRegistrySnapshot {
-    pub(crate) fn new(fingerprint: PackDirFingerprint, packs: Vec<Arc<RegisteredPack>>) -> Self {
-        Self {
-            fingerprint,
-            packs,
-            recent_pack: Mutex::new(None),
-        }
+    pub(crate) fn find(self: &Arc<Self>, oid: &ObjectId) -> Result<Option<PackLookup>> {
+        Ok(self.locate(oid)?.map(|position| PackLookup {
+            registry: Arc::clone(self),
+            position,
+        }))
     }
 
-    pub(crate) fn cached_hint(&self) -> Option<usize> {
-        self.recent_pack
-            .lock()
-            .ok()
-            .and_then(|hint| *hint)
-            .filter(|pack_index| *pack_index < self.packs.len())
+    fn locate(&self, oid: &ObjectId) -> Result<Option<PackPosition>> {
+        let midx = self.find_in_midx(oid);
+        if matches!(midx, Ok(Some(_))) {
+            return midx;
+        }
+        if let Some(position) = self.find_in_indexes(oid) {
+            return Ok(Some(position));
+        }
+        midx
     }
 
-    pub(crate) fn remember_hint(&self, pack_index: usize) {
-        if let Ok(mut hint) = self.recent_pack.lock() {
-            *hint = Some(pack_index);
+    fn find_in_midx(&self, oid: &ObjectId) -> Result<Option<PackPosition>> {
+        for (layer, midx) in self.midx.as_ref().map_err(Clone::clone)?.iter().enumerate() {
+            let Some(entry) = midx.lookup.find(oid)? else {
+                continue;
+            };
+            let Some(name) = midx.lookup.pack_name(entry.pack_int_id) else {
+                continue;
+            };
+            let name = Path::new(name);
+            let Some(&index) = name.file_stem().and_then(|stem| self.by_stem.get(stem)) else {
+                continue;
+            };
+            let pack = &self.packs[index];
+            // A sidecar is authoritative for that pack. The MIDX selects
+            // among packs and can outlive a removed pack or an alias.
+            let position = if pack.index().is_some() {
+                let Some(offset) = pack.index_offset(oid) else {
+                    continue;
+                };
+                PackPosition {
+                    pack: index,
+                    offset,
+                    midx: None,
+                }
+            } else {
+                PackPosition {
+                    pack: index,
+                    offset: entry.offset,
+                    midx: Some((layer, entry.pack_int_id)),
+                }
+            };
+            return Ok(Some(position));
         }
+        Ok(None)
+    }
+
+    pub(crate) fn orphan_index(&self, oid: &ObjectId) -> Result<Option<(&PackIndexViewData, u64)>> {
+        if self.orphan_indexes.is_empty() {
+            return Ok(None);
+        }
+        for layer in self.midx.as_ref().map_err(Clone::clone)? {
+            let Some(entry) = layer.lookup.find(oid)? else {
+                continue;
+            };
+            let Some(name) = layer.lookup.pack_name(entry.pack_int_id) else {
+                continue;
+            };
+            if let Some(index) = Path::new(name)
+                .file_stem()
+                .and_then(|stem| self.orphan_indexes.get(stem))
+                && let Some(entry) = index.find(oid)
+            {
+                return Ok(Some((index, entry.offset)));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn indexed_lookup_at(
+        self: &Arc<Self>,
+        index: usize,
+        oid: &ObjectId,
+    ) -> Option<PackLookup> {
+        let position = self.indexed_position_at(index, oid)?;
+        Some(PackLookup {
+            registry: Arc::clone(self),
+            position,
+        })
+    }
+
+    fn indexed_position_at(&self, index: usize, oid: &ObjectId) -> Option<PackPosition> {
+        Some(PackPosition {
+            pack: index,
+            offset: self.packs.get(index)?.index_offset(oid)?,
+            midx: None,
+        })
+    }
+
+    fn find_in_indexes(&self, oid: &ObjectId) -> Option<PackPosition> {
+        let hint = *self.recent_pack.lock();
+        if let Some(index) = hint
+            && let Some(found) = self.indexed_position_at(index, oid)
+        {
+            return Some(found);
+        }
+        for index in 0..self.packs.len() {
+            if Some(index) != hint
+                && let Some(found) = self.indexed_position_at(index, oid)
+            {
+                *self.recent_pack.lock() = Some(index);
+                return Some(found);
+            }
+        }
+        None
     }
 }
 
-/// Cached pack-registry snapshot for this object directory, shared across cloned
-/// handles. A `FileObjectDatabase` owns exactly one object directory, so this is
-/// an `Option` instead of another path-keyed map.
 pub(crate) type PackRegistryCache = Arc<Mutex<Option<Arc<PackRegistrySnapshot>>>>;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct PackLookup {
-    source: PackLookupSource,
-    pub(crate) offset: u64,
-    pub(crate) checksum: ObjectId,
-}
-
-#[derive(Debug, Clone)]
-enum PackLookupSource {
-    Registered(Arc<RegisteredPack>),
-    Path(PathBuf),
+    pub(crate) registry: Arc<PackRegistrySnapshot>,
+    position: PackPosition,
 }
 
 impl PackLookup {
-    pub(crate) fn from_registered(
-        pack: Arc<RegisteredPack>,
-        offset: u64,
-        checksum: ObjectId,
-    ) -> Self {
-        Self {
-            source: PackLookupSource::Registered(pack),
-            offset,
-            checksum,
-        }
+    pub(crate) fn pack(&self) -> &Arc<PinnedPack> {
+        &self.registry.packs[self.position.pack]
     }
 
-    pub(crate) fn from_path(pack: PathBuf, offset: u64, checksum: ObjectId) -> Self {
-        Self {
-            source: PackLookupSource::Path(pack),
-            offset,
-            checksum,
-        }
+    pub(crate) fn offset(&self) -> u64 {
+        self.position.offset
     }
 
     pub(crate) fn pack_path(&self) -> &Path {
-        match &self.source {
-            PackLookupSource::Registered(pack) => &pack.pack,
-            PackLookupSource::Path(path) => path,
-        }
+        self.pack().path()
     }
 
-    pub(crate) fn pack_index(
+    pub(crate) fn oid_at_offset(
         &self,
-        database: &FileObjectDatabase,
-    ) -> Result<Arc<PackIndexViewData>> {
-        let index = match &self.source {
-            PackLookupSource::Registered(pack) => pack.index(database.format),
-            PackLookupSource::Path(path) => database.cached_pack_index(&path.with_extension("idx")),
-        }?;
-        if index.pack_checksum != self.checksum {
-            return Err(GitError::not_found("pack index generation changed"));
+        format: ObjectFormat,
+        offset: u64,
+    ) -> Result<Option<ObjectId>> {
+        if let Some((layer, pack_int_id)) = self.position.midx {
+            let layers = self.registry.midx.as_ref().map_err(Clone::clone)?;
+            let layer = &layers[layer];
+            if !layer.monolithic {
+                return Ok(None);
+            }
+            let midx = MultiPackIndex::parse(layer.bytes.as_bytes(), format)?;
+            return Ok(midx.objects.iter().find_map(|entry| {
+                (entry.pack_int_id == pack_int_id && entry.offset == offset).then_some(entry.oid)
+            }));
         }
-        Ok(index)
-    }
-
-    pub(crate) fn delta_cache(
-        &self,
-        database: &FileObjectDatabase,
-    ) -> Option<Arc<Mutex<LruOffsetCache>>> {
-        match &self.source {
-            PackLookupSource::Registered(pack) => Some(Arc::clone(&pack.delta_cache)),
-            PackLookupSource::Path(path) => database.pack_delta_cache(path, self.checksum),
-        }
-    }
-
-    pub(crate) fn header_type_cache(
-        &self,
-        database: &FileObjectDatabase,
-    ) -> Option<PackHeaderTypeCache> {
-        match &self.source {
-            PackLookupSource::Registered(pack) => Some(Arc::clone(&pack.header_type_cache)),
-            PackLookupSource::Path(path) => database.pack_header_type_cache(path, self.checksum),
-        }
+        Ok(self.pack().oid_at_offset(offset))
     }
 }
 
 pub struct ObjectPresenceChecker {
     db: FileObjectDatabase,
-    pack_dir: PathBuf,
-    midx: Option<Arc<MultiPackIndexOidLookup>>,
     registry: Option<Arc<PackRegistrySnapshot>>,
-    registry_indexes: Vec<Option<Arc<PackIndexViewData>>>,
-    recent_pack: Option<usize>,
-    prepared_packs: bool,
-    prepared_registry: bool,
 }
 
 impl ObjectPresenceChecker {
     pub(crate) fn new(db: FileObjectDatabase) -> Self {
-        let pack_dir = db.objects_dir.join("pack");
-        Self {
-            db,
-            pack_dir,
-            midx: None,
-            registry: None,
-            registry_indexes: Vec::new(),
-            recent_pack: None,
-            prepared_packs: false,
-            prepared_registry: false,
-        }
+        Self { db, registry: None }
     }
 
     pub fn contains(&mut self, oid: &ObjectId) -> Result<bool> {
@@ -220,114 +377,36 @@ impl ObjectPresenceChecker {
         if self.db.loose.exists(oid)? {
             return Ok(true);
         }
-        if self.find_packed(oid, false)? {
+        let registry = match self.registry.as_ref() {
+            Some(registry) => registry,
+            None => self.registry.insert(self.db.pack_snapshot(false)?),
+        };
+        if registry.locate(oid)?.is_some() {
             return Ok(true);
         }
-        if refresh_on_miss && self.find_packed(oid, true)? {
-            return Ok(true);
+        if refresh_on_miss {
+            let refreshed = self.db.pack_snapshot(true)?;
+            if !Arc::ptr_eq(registry, &refreshed) {
+                let found = refreshed.locate(oid)?.is_some();
+                self.registry = Some(refreshed);
+                if found {
+                    return Ok(true);
+                }
+            }
         }
-        for alternate in &self.db.alternates {
-            if FileObjectDatabase::without_alternates(alternate, self.db.format).contains(oid)? {
+        for alternate in self.db.alternate_stores() {
+            if alternate.contains(oid)? {
                 return Ok(true);
             }
         }
         if !refresh_on_miss {
             return Ok(false);
         }
-        // Preserve the regular contains() reprepare-on-miss behavior for loose
-        // objects that appeared after the fanout cache was populated.
         self.db.loose.invalidate_cache();
         self.db.loose.exists(oid)
     }
-
-    pub(crate) fn find_packed(&mut self, oid: &ObjectId, force_rescan: bool) -> Result<bool> {
-        self.prepare_packs(force_rescan)?;
-        if let Some(midx) = &self.midx
-            && midx.contains(oid)
-        {
-            return Ok(true);
-        }
-        self.prepare_registry(force_rescan)?;
-        self.find_in_registry(oid)
-    }
-
-    pub(crate) fn prepare_packs(&mut self, force_rescan: bool) -> Result<()> {
-        if self.prepared_packs && !force_rescan {
-            return Ok(());
-        }
-        let midx_path = self.pack_dir.join("multi-pack-index");
-        self.midx = self.db.cached_multi_pack_index_oid_lookup(&midx_path)?;
-        self.prepared_packs = true;
-        Ok(())
-    }
-
-    pub(crate) fn prepare_registry(&mut self, force_rescan: bool) -> Result<()> {
-        if self.prepared_registry && !force_rescan {
-            return Ok(());
-        }
-        let registry = self.db.cached_pack_registry(&self.pack_dir, force_rescan)?;
-        let registry_changed = match self.registry.as_ref() {
-            Some(cached) => !Arc::ptr_eq(cached, &registry),
-            None => true,
-        };
-        if registry_changed {
-            self.registry_indexes = vec![None; registry.packs.len()];
-            self.recent_pack = None;
-            self.registry = Some(registry);
-        }
-        self.prepared_registry = true;
-        Ok(())
-    }
-
-    pub(crate) fn find_in_registry(&mut self, oid: &ObjectId) -> Result<bool> {
-        let Some(registry) = self.registry.as_ref().map(Arc::clone) else {
-            return Ok(false);
-        };
-        if let Some(pack_index) = self
-            .recent_pack
-            .filter(|pack_index| *pack_index < registry.packs.len())
-        {
-            let index = self.registry_index(&registry, pack_index)?;
-            if index.find(oid).is_some() {
-                return Ok(true);
-            }
-        }
-        for pack_index in 0..registry.packs.len() {
-            if Some(pack_index) == self.recent_pack {
-                continue;
-            }
-            let index = self.registry_index(&registry, pack_index)?;
-            if index.find(oid).is_some() {
-                self.recent_pack = Some(pack_index);
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    pub(crate) fn registry_index(
-        &mut self,
-        registry: &PackRegistrySnapshot,
-        pack_index: usize,
-    ) -> Result<Arc<PackIndexViewData>> {
-        if self.registry_indexes.len() != registry.packs.len() {
-            self.registry_indexes = vec![None; registry.packs.len()];
-            self.recent_pack = None;
-        }
-        if let Some(index) = self
-            .registry_indexes
-            .get(pack_index)
-            .and_then(|index| index.as_ref())
-        {
-            return Ok(Arc::clone(index));
-        }
-        let index = registry.packs[pack_index].index(self.db.format)?;
-        if let Some(slot) = self.registry_indexes.get_mut(pack_index) {
-            *slot = Some(Arc::clone(&index));
-        }
-        Ok(index)
-    }
 }
+
 pub fn repository_objects_dir(git_dir: impl AsRef<Path>) -> PathBuf {
     env::var_os("GIT_OBJECT_DIRECTORY")
         .map(PathBuf::from)
@@ -711,112 +790,174 @@ pub(crate) fn validate_object_id_prefix(format: ObjectFormat, prefix: &str) -> R
 fn pack_dir_modified(pack_dir: &Path) -> Result<Option<std::time::SystemTime>> {
     match fs::metadata(pack_dir) {
         Ok(metadata) => Ok(metadata.modified().ok()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(GitError::from(err)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
     }
 }
 
-/// Scan `pack_dir` for `.idx` files that have a matching `.pack` sibling and
-/// register each pair for lazy index parsing. An `.idx` without its `.pack` is
-/// skipped (an orphan index cannot serve objects), matching the prior per-read
-/// behavior.
 pub(crate) fn scan_pack_registry(
     pack_dir: &Path,
+    format: ObjectFormat,
     delta_base_cache_budget: usize,
-) -> Result<PackRegistrySnapshot> {
+    current: Option<&Arc<PackRegistrySnapshot>>,
+) -> Result<Arc<PackRegistrySnapshot>> {
     let modified = pack_dir_modified(pack_dir)?;
-    let entries = match fs::read_dir(pack_dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(PackRegistrySnapshot::new(
-                PackDirFingerprint {
-                    modified,
-                    idx_count: 0,
-                    pack_count: 0,
-                },
-                Vec::new(),
-            ));
-        }
-        Err(err) => return Err(GitError::from(err)),
-    };
-
-    let mut idx_paths = Vec::new();
+    let incremental_modified = pack_dir_modified(&pack_dir.join("multi-pack-index.d"))?;
+    let mut paths = Vec::new();
     let mut idx_count = 0;
-    let mut pack_count = 0;
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        match path.extension().and_then(|ext| ext.to_str()) {
-            Some("idx") => {
-                idx_count += 1;
-                idx_paths.push(path);
+    match fs::read_dir(pack_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let path = entry?.path();
+                match path.extension().and_then(|ext| ext.to_str()) {
+                    Some("idx") => idx_count += 1,
+                    Some("pack") => paths.push(path),
+                    _ => {}
+                }
             }
-            Some("pack") => {
-                pack_count += 1;
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    let fingerprint = PackDirFingerprint {
+        modified,
+        incremental_modified,
+        idx_count,
+        pack_count: paths.len(),
+    };
+    if let Some(current) = current
+        && current.fingerprint == fingerprint
+    {
+        return Ok(Arc::clone(current));
+    }
+    let mut paths: Vec<_> = paths
+        .into_iter()
+        .filter_map(|path| {
+            let metadata = fs::metadata(&path).ok()?;
+            metadata
+                .is_file()
+                .then(|| (metadata.modified().ok(), metadata.len(), path))
+        })
+        .collect();
+    // Seed Git's most-recently-used search order with newer/larger packs.
+    paths.sort_unstable_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let midx = load_midx_layers(pack_dir, format);
+    let mut midx_stems = HashSet::new();
+    if let Ok(layers) = &midx {
+        for layer in layers {
+            for id in 0.. {
+                let Some(name) = layer.lookup.pack_name(id) else {
+                    break;
+                };
+                if let Some(stem) = Path::new(name).file_stem() {
+                    midx_stems.insert(stem);
+                }
             }
-            _ => {}
         }
     }
-
-    let mut packs = Vec::new();
-    for idx in idx_paths {
-        let pack = idx.with_extension("pack");
-        let Ok(metadata) = fs::metadata(&pack) else {
+    let mut packs = Vec::with_capacity(paths.len());
+    let mut by_stem = HashMap::with_capacity(paths.len());
+    for (_, _, path) in paths {
+        let Some(stem) = path.file_stem().map(|stem| stem.to_owned()) else {
             continue;
         };
-        let modified = pack_sort_modified(&metadata);
-        packs.push((
-            modified,
-            metadata.len(),
-            Arc::new(RegisteredPack::new(idx, pack, delta_base_cache_budget)),
-        ));
+        if !path.with_extension("idx").is_file() && !midx_stems.contains(stem.as_os_str()) {
+            continue;
+        }
+        let pack = match PinnedPack::load(path, format, delta_base_cache_budget) {
+            Ok(pack) => pack,
+            Err(err) if err.io_kind() == Some(io::ErrorKind::NotFound) => continue,
+            Err(err) => return Err(err),
+        };
+        by_stem.insert(stem, packs.len());
+        packs.push(Arc::new(pack));
     }
-    // Git keeps a most-recently-used pack order; seed ours with newer/larger
-    // packs before falling back to the path. In repositories with many packs,
-    // this avoids parsing a long run of unrelated `.idx` files before the first
-    // lookup establishes the recent-pack hint.
-    packs.sort_by(|left, right| {
-        right
-            .0
-            .cmp(&left.0)
-            .then_with(|| right.1.cmp(&left.1))
-            .then_with(|| left.2.idx.cmp(&right.2.idx))
-    });
-    let packs = packs.into_iter().map(|(_, _, pack)| pack).collect();
-    Ok(PackRegistrySnapshot::new(
-        PackDirFingerprint {
-            modified,
-            idx_count,
-            pack_count,
-        },
+    let mut orphan_indexes = HashMap::new();
+    for stem in midx_stems {
+        if by_stem.contains_key(stem) {
+            continue;
+        }
+        let mut name = stem.to_os_string();
+        name.push(".idx");
+        if let Ok(bytes) = load_pack_index_data(&pack_dir.join(name))
+            && let Ok(index) =
+                PackIndexViewData::parse_trusted_source_without_checksum(bytes, format)
+        {
+            orphan_indexes.insert(stem.to_os_string(), index);
+        }
+    }
+    Ok(Arc::new(PackRegistrySnapshot {
+        fingerprint,
         packs,
-    ))
+        by_stem,
+        midx,
+        orphan_indexes,
+        recent_pack: Mutex::new(None),
+    }))
 }
 
-fn pack_sort_modified(metadata: &fs::Metadata) -> (u64, u32) {
-    metadata
-        .modified()
-        .ok()
-        .and_then(|modified| {
-            modified
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()
-                .map(|duration| (duration.as_secs(), duration.subsec_nanos()))
-        })
-        .unwrap_or((0, 0))
+/// Load a legacy ObjectReader candidate into its own one-pack store. The
+/// writer validates the caller's index entries against this descriptor and
+/// keeps it all the way through copy.
+pub(crate) fn load_reuse_candidate(path: &Path, format: ObjectFormat) -> Result<Arc<PinnedPack>> {
+    PinnedPack::load(path.to_path_buf(), format, 0).map(Arc::new)
 }
 
-/// Whether two pack registries reference the same pack/index paths (order is
-/// already normalized by [`scan_pack_registry`]).
-pub(crate) fn same_registered_pack_set(
-    left: &[Arc<RegisteredPack>],
-    right: &[Arc<RegisteredPack>],
-) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right.iter())
-            .all(|(a, b)| a.idx == b.idx && a.pack == b.pack)
+fn load_midx_layers(pack_dir: &Path, format: ObjectFormat) -> Result<Vec<MidxLayer>> {
+    let mut layers = Vec::new();
+    let path = pack_dir.join("multi-pack-index");
+    match load_midx_layer(&path, format, true) {
+        Ok(layer) => layers.push(layer),
+        Err(err) if err.io_kind() == Some(io::ErrorKind::NotFound) => {}
+        Err(GitError::InvalidFormat(message))
+            if message.starts_with("multi-pack-index hash id ") =>
+        {
+            let actual = message.split_whitespace().nth(3).unwrap_or("0");
+            let expected = match format {
+                ObjectFormat::Sha1 => 1,
+                ObjectFormat::Sha256 => 2,
+            };
+            sley_core::diagnostic!(
+                Stderr,
+                true,
+                "error: multi-pack-index hash version {actual} does not match version {expected}"
+            );
+        }
+        Err(err) => return Err(err),
+    }
+    let midx_dir = pack_dir.join("multi-pack-index.d");
+    for checksum in read_incremental_midx_chain(pack_dir)?.iter().rev() {
+        let path = midx_dir.join(format!("multi-pack-index-{checksum}.midx"));
+        match load_midx_layer(&path, format, false) {
+            Ok(layer) => layers.push(layer),
+            Err(GitError::InvalidFormat(_)) => {}
+            Err(err) if err.io_kind() == Some(io::ErrorKind::NotFound) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(layers)
+}
+
+fn load_midx_layer(path: &Path, format: ObjectFormat, monolithic: bool) -> Result<MidxLayer> {
+    #[cfg(feature = "mmap")]
+    let mapped = sley_mmap::MappedFile::open_multi_pack_index(path).ok();
+    #[cfg(feature = "mmap")]
+    let bytes: Arc<dyn PackIndexByteSource> = match mapped {
+        Some(mapped) => Arc::new(mapped),
+        None => Arc::new(fs::read(path)?),
+    };
+    #[cfg(not(feature = "mmap"))]
+    let bytes: Arc<dyn PackIndexByteSource> = Arc::new(fs::read(path)?);
+    let lookup = MultiPackIndexOidLookup::parse(Arc::clone(&bytes), format)?;
+    Ok(MidxLayer {
+        monolithic,
+        bytes,
+        lookup,
+    })
 }
 
 pub(crate) fn alternate_object_dirs(objects_dir: &Path) -> Vec<PathBuf> {

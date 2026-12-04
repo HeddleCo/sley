@@ -32,7 +32,7 @@ impl Store {
                 self.pack_dir.join(format!("{from}.{extension}")),
                 self.pack_dir.join(format!("{to}.{extension}")),
             )
-            .expect("publish pack generation by rename");
+            .expect("publish pack and index by rename");
         }
     }
 }
@@ -52,7 +52,7 @@ fn undeltified(objects: &[&EncodedObject]) -> PackWrite {
 }
 
 #[test]
-fn generation_rename_reselects_before_caching() {
+fn same_path_rename_keeps_original_offset_mapping() {
     let store = Store::new("generation-full");
     let warm = blob("warm A");
     let target = blob("target object");
@@ -109,10 +109,10 @@ fn generation_rename_reselects_before_caching() {
 }
 
 #[test]
-fn generation_header_memo_hit_needs_no_source() {
+fn pinned_header_memo_survives_unlink() {
     let store = Store::new("generation-header-memo");
     let memoized = blob("memoized header");
-    let switch = blob("evict the open source");
+    let switch = blob("second pack");
     store.write("pack-A", &undeltified(&[&memoized]));
     store.write("pack-B", &undeltified(&[&switch]));
     let oid = memoized.object_id(FORMAT).expect("memoized id");
@@ -124,20 +124,20 @@ fn generation_header_memo_hit_needs_no_source() {
     store
         .db
         .read_object_header(&switch.object_id(FORMAT).expect("switch id"))
-        .expect("switch the source");
-    fs::remove_file(store.pack_dir.join("pack-A.pack")).expect("remove evicted payload");
+        .expect("read the second pack");
+    fs::remove_file(store.pack_dir.join("pack-A.pack")).expect("unlink the first pack");
 
     assert_eq!(
         store
             .db
             .read_object_header(&oid)
-            .expect("use memo without opening payload"),
+            .expect("read memo from the pinned pack"),
         expected
     );
 }
 
 #[test]
-fn generation_cold_header_reselects_after_rename() {
+fn pinned_cold_header_survives_same_path_rename() {
     let store = Store::new("generation-header-retry");
     let warm = blob("warm A");
     let target = blob("target object");
@@ -159,7 +159,128 @@ fn generation_cold_header_reselects_after_rename() {
         store
             .db
             .read_object_header(&target_oid)
-            .expect("retry header lookup"),
+            .expect("read cold header from the pinned pack"),
         Some((ObjectType::Blob, target.body.len() as u64)),
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn pinned_midx_pack_survives_unlink_after_repack() {
+    let store = Store::new("pinned-midx-unlink");
+    let warm = blob("warm A");
+    let target = blob("cold A");
+    let warm_oid = warm.object_id(FORMAT).expect("warm id");
+    let target_oid = target.object_id(FORMAT).expect("target id");
+    let original = undeltified(&[&warm, &target]);
+    let stem = format!("pack-{}", original.checksum.to_hex());
+    // Leave A without a sidecar to exercise a pack named only by the MIDX.
+    let original_path = store.pack_dir.join(format!("{stem}.pack"));
+    fs::write(&original_path, &original.pack).expect("install original pack");
+    let midx = sley_pack::MultiPackIndex::write(
+        FORMAT,
+        1,
+        &[format!("{stem}.idx")],
+        &original
+            .entries
+            .iter()
+            .map(|entry| sley_pack::MultiPackIndexEntry {
+                oid: entry.oid,
+                pack_int_id: 0,
+                offset: entry.offset,
+                force_large_offset: false,
+            })
+            .collect::<Vec<_>>(),
+    )
+    .expect("write old MIDX preferring A");
+    fs::write(store.pack_dir.join("multi-pack-index"), midx).expect("install MIDX");
+    let switch = blob("standalone pack");
+    store.write("pack-switch", &undeltified(&[&switch]));
+    assert_eq!(*store.db.read_object(&warm_oid).expect("read warm A"), warm);
+    store
+        .db
+        .read_object(&switch.object_id(FORMAT).expect("switch id"))
+        .expect("read standalone pack");
+
+    let replacement = undeltified(&[&target, &warm]);
+    assert_ne!(replacement.checksum, original.checksum);
+    store.write(
+        &format!("pack-{}", replacement.checksum.to_hex()),
+        &replacement,
+    );
+    fs::remove_file(original_path).expect("unlink repacked A");
+    assert_eq!(
+        *store
+            .db
+            .read_object(&target_oid)
+            .expect("read cold A after repack"),
+        target
+    );
+    store.db.refresh_read_cache();
+    assert_eq!(
+        *store
+            .db
+            .read_object(&target_oid)
+            .expect("find B despite old MIDX"),
+        target
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pinned_reuse_survives_repack_between_validation_and_copy() {
+    use sley_odb::write_reachable_pack_with_reuse_stats_to_writer;
+    use std::{
+        collections::HashSet,
+        io::{self, Write},
+    };
+
+    struct RepackOnFirstWrite<F> {
+        repack: Option<F>,
+        output: Vec<u8>,
+    }
+    impl<F: FnOnce()> Write for RepackOnFirstWrite<F> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if let Some(repack) = self.repack.take() {
+                repack();
+            }
+            self.output.write(bytes)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let store = Store::new("pinned-reuse-repack");
+    let target = blob("reused entry");
+    let extra = blob("excluded entry");
+    let oid = target.object_id(FORMAT).expect("target oid");
+    let original = undeltified(&[&target, &extra]);
+    let original = store.db.install_pack(&original).expect("install A");
+    let mut output = RepackOnFirstWrite {
+        repack: Some(|| {
+            let replacement = undeltified(&[&extra, &target]);
+            let replacement = store.db.install_pack(&replacement).expect("install B");
+            assert_ne!(original.pack_path, replacement.pack_path);
+            fs::remove_file(&original.pack_path).expect("unlink A after validation");
+            fs::remove_file(&original.index_path).expect("unlink A sidecar");
+            store.db.refresh_read_cache();
+        }),
+        output: Vec::new(),
+    };
+    let result = write_reachable_pack_with_reuse_stats_to_writer(
+        &store.db,
+        FORMAT,
+        [oid],
+        &HashSet::new(),
+        &mut output,
+    )
+    .expect("finish streaming after repack")
+    .expect("nonempty pack");
+    assert!(output.repack.is_none());
+    assert_eq!(result.reuse.verbatim_entries, 1);
+    assert!(!result.reuse.whole_pack);
+    let decoded = PackFile::parse(&output.output, FORMAT).expect("read streamed pack");
+    assert_eq!(decoded.checksum, result.summary.checksum);
+    assert_eq!(result.summary.object_count, 1);
 }
