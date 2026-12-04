@@ -139,6 +139,77 @@ fn r6_binding_refuses_a_mismatched_pack_named_by_midx_only() {
     assert_pack_binding_error(error, &pack_path, "pack");
 }
 
+fn install_binding_fixture(
+    store: &Store,
+    object: &EncodedObject,
+    with_midx: bool,
+) -> sley_odb::PackInstallResult {
+    use sley_pack::{MultiPackIndex, MultiPackIndexEntry};
+
+    let pack = undeltified(&[object]);
+    let installed = store.install(&pack);
+    if with_midx {
+        let entry = &pack.entries[0];
+        let midx = MultiPackIndex::write(
+            FORMAT,
+            1,
+            &[format!("{}.idx", installed.pack_name)],
+            &[MultiPackIndexEntry {
+                oid: entry.oid,
+                pack_int_id: 0,
+                offset: entry.offset,
+                force_large_offset: false,
+            }],
+        )
+        .expect("write valid MIDX");
+        fs::write(store.pack_dir.join("multi-pack-index"), midx).expect("install MIDX");
+    }
+    installed
+}
+
+fn assert_truncated_sidecar_is_refused(with_midx: bool) {
+    let store = Store::new(&format!("truncated-index-midx-{with_midx}"));
+    let target = blob("packed object with a truncated sidecar");
+    let oid = target.object_id(FORMAT).expect("target id");
+    let installed = install_binding_fixture(&store, &target, with_midx);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&installed.index_path)
+        .and_then(|index| index.set_len(4))
+        .expect("truncate index");
+
+    let error = store
+        .db
+        .read_object(&oid)
+        .expect_err("refuse a pack with a truncated sidecar");
+    assert!(error.to_string().contains(&*installed.index_path.to_string_lossy()));
+    assert_pack_binding_error(error, &installed.pack_path, "idx");
+}
+
+#[test]
+fn r7_binding_refuses_a_truncated_sidecar_with_midx() {
+    assert_truncated_sidecar_is_refused(true);
+}
+
+#[test]
+fn r7_binding_refuses_a_truncated_sidecar_without_midx() {
+    assert_truncated_sidecar_is_refused(false);
+}
+
+#[test]
+fn r7_binding_reads_a_midx_pack_with_no_sidecar() {
+    let store = Store::new("absent-index-with-midx");
+    let target = blob("packed object with no sidecar");
+    let oid = target.object_id(FORMAT).expect("target id");
+    let installed = install_binding_fixture(&store, &target, true);
+    fs::remove_file(installed.index_path).expect("remove sidecar");
+
+    assert_eq!(
+        *store.db.read_object(&oid).expect("serve via MIDX offsets"),
+        target,
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn r6_refresh_detects_same_tick_pack_replacement() {
@@ -218,6 +289,33 @@ fn r6_reuse_preserves_typed_failure_for_a_required_alternate() {
         .unwrap_or_else(|| panic!("expected the alternate's PackOpenError, got {error:?}"));
     assert_eq!(open.pack_path, installed_path);
     assert_eq!(open.source.kind(), std::io::ErrorKind::NotFound);
+}
+
+#[cfg(unix)]
+#[test]
+fn r7_reuse_reads_past_an_unreadable_earlier_alternate() {
+    use sley_odb::build_reachable_pack_with_reuse_stats;
+    use std::collections::HashSet;
+
+    // Alternate A has an unrelated pack that cannot be opened; B holds the object.
+    let (mut store, _broken, _, unrelated) = store_with_unreadable_alternate("ordered");
+    let healthy = Store::new("r7-ordered-healthy-alternate");
+    let target = blob("object only in the second alternate");
+    let oid = target.object_id(FORMAT).expect("target id");
+    assert_ne!(oid, unrelated);
+    healthy.install(&undeltified(&[&target]));
+    let alternates = store.db.objects_dir().join("info").join("alternates");
+    let mut listed = fs::read_to_string(&alternates).expect("read alternates");
+    listed.push_str(&format!("{}\n", healthy.db.objects_dir().display()));
+    fs::write(&alternates, listed).expect("append second alternate");
+    store.db = FileObjectDatabase::new(store.db.objects_dir(), FORMAT);
+
+    let build = build_reachable_pack_with_reuse_stats(&store.db, FORMAT, [oid], &HashSet::new())
+        .expect("a healthy later alternate must supply the object")
+        .expect("nonempty transfer");
+    let parsed = PackFile::parse(&build.pack.pack, FORMAT).expect("read transfer pack");
+    assert_eq!(parsed.entries.len(), 1);
+    assert_eq!(parsed.entries[0].object, target);
 }
 
 #[cfg(unix)]
