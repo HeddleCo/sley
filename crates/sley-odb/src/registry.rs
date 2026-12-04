@@ -6,6 +6,7 @@ use sley_pack::{
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{env, fmt, fs, io};
@@ -13,25 +14,30 @@ use std::{env, fmt, fs, io};
 use crate::loose::collect_loose_object_ids;
 use crate::pack::{FileObjectDatabase, LruOffsetCache, load_pack_index_data};
 
-/// A pack or its sidecar could not be opened while loading the pack registry.
+/// A pack or its sidecar could not be opened or bound while loading the pack registry.
 /// The error is preserved in the source chain of the returned [`GitError`].
 #[derive(Debug)]
 pub struct PackOpenError {
     /// Path of the pack being loaded.
     pub pack_path: PathBuf,
-    /// Path of the `.pack` or `.idx` that failed to open.
+    /// Path of the `.pack` or `.idx` that failed to open or validate.
     pub failed_path: PathBuf,
     /// Number of packs successfully loaded into this snapshot before the failure.
     pub loaded_packs: usize,
-    /// I/O error returned by the operating system.
+    /// The underlying I/O error or an invalid-data error describing the mismatch.
     pub source: io::Error,
 }
 
 impl fmt::Display for PackOpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let action = if self.source.kind() == io::ErrorKind::InvalidData {
+            "Validating"
+        } else {
+            "Opening"
+        };
         write!(
             f,
-            "could not load pack {} with {} already loaded. Opening {} failed: {}. Run `git repack` to consolidate packs.",
+            "could not load pack {} with {} already loaded. {action} {} failed: {}. Run `git repack` to consolidate packs.",
             self.pack_path.display(),
             self.loaded_packs,
             self.failed_path.display(),
@@ -922,12 +928,53 @@ pub(crate) fn scan_pack_registry(
                 source,
             }))
         };
-        let file = fs::File::open(&path).map_err(|source| open_error(&path, source))?;
+        let mut file = fs::File::open(&path).map_err(|source| open_error(&path, source))?;
         let index_bytes = has_sidecar
             .then(|| load_pack_index_data(&idx).map_err(|source| open_error(&idx, source)))
             .transpose()?;
-        let pack =
-            PinnedPack::from_sources(path, file, index_bytes, format, delta_base_cache_budget)?;
+        let invalid_data = |failed_path: &Path, message| {
+            open_error(
+                failed_path,
+                io::Error::new(io::ErrorKind::InvalidData, message),
+            )
+        };
+        // The trailer comes from the same descriptor that later serves reads.
+        // The stem binds MIDX-only packs, which have no individual index.
+        let stem_hash = stem
+            .to_str()
+            .and_then(|stem| stem.strip_prefix("pack-"))
+            .and_then(|hex| ObjectId::from_hex(format, hex).ok())
+            .ok_or_else(|| invalid_data(&path, "pack name has no valid checksum".to_owned()))?;
+        let mut raw = [0; 32];
+        let raw = &mut raw[..format.raw_len()];
+        file.seek(SeekFrom::End(-(raw.len() as i64)))
+            .and_then(|_| file.read_exact(raw))
+            .map_err(|source| open_error(&path, source))?;
+        let trailer = ObjectId::from_raw(format, raw)?;
+        if trailer != stem_hash {
+            return Err(invalid_data(
+                &path,
+                format!("pack trailer {trailer} does not match name {stem_hash}"),
+            ));
+        }
+        let pack = PinnedPack::from_sources(
+            path.clone(),
+            file,
+            index_bytes,
+            format,
+            delta_base_cache_budget,
+        )?;
+        if let Some(index) = pack.index()
+            && index.pack_checksum != trailer
+        {
+            return Err(invalid_data(
+                &idx,
+                format!(
+                    "index pack checksum {} does not match pack trailer {trailer}",
+                    index.pack_checksum
+                ),
+            ));
+        }
         by_stem.insert(stem, packs.len());
         packs.push(Arc::new(pack));
     }
