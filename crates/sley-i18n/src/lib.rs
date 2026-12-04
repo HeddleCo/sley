@@ -864,9 +864,14 @@ mod tests {
             },
         }
 
-        /// The only way this test module builds a subprocess. It cannot be
-        /// built without a `Permit`, and the `Command` is reachable only
-        /// through `Deref`, which borrows the value that owns the permit.
+        /// The only way this test module builds a subprocess. Both fields are
+        /// private to `launch`, so outside it a `GuardedCommand { .. }`
+        /// literal is E0451 and the only constructors are `new`/`try_new`
+        /// (read guard) and `CopyPermit::command` (write guard). The `Command`
+        /// is reachable only through `Deref`, which borrows the value that
+        /// owns the permit, so every spawn through it happens under the guard.
+        /// This fences `GuardedCommand`, not `std::process::Command` itself:
+        /// a fully qualified `std::process::Command::new` still compiles.
         pub(super) struct GuardedCommand<'a> {
             command: Command,
             _permit: Permit<'a>,
