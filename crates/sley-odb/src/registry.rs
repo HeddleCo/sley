@@ -74,10 +74,12 @@ enum PackPayload {
 }
 
 impl PinnedPack {
+    /// `index` is the parsed view of `index_bytes`; callers parse it so a
+    /// sidecar that exists but does not parse is refused, never dropped.
     fn from_sources(
         path: PathBuf,
         file: fs::File,
-        index_bytes: Option<Arc<dyn PackIndexByteSource>>,
+        index: Option<(Arc<dyn PackIndexByteSource>, PackIndexViewData)>,
         format: ObjectFormat,
         delta_base_cache_budget: usize,
     ) -> Result<Self> {
@@ -96,9 +98,7 @@ impl PinnedPack {
                 },
             )?)
         };
-        let index = index_bytes.as_ref().and_then(|bytes| {
-            PackIndexViewData::parse_trusted_source_without_checksum(Arc::clone(bytes), format).ok()
-        });
+        let (index_bytes, index) = index.unzip();
         let reverse_index = index.as_ref().and_then(|index| {
             let bytes = fs::read(path.with_extension("rev")).ok()?;
             PackReverseIndex::parse(&bytes, format, index.count())
@@ -931,16 +931,27 @@ pub(crate) fn scan_pack_registry(
                 source,
             }))
         };
-        let mut file = fs::File::open(path).map_err(|source| open_error(path, source))?;
-        let index_bytes = has_sidecar
-            .then(|| load_pack_index_data(&idx).map_err(|source| open_error(&idx, source)))
-            .transpose()?;
         let invalid_data = |failed_path: &Path, message| {
             open_error(
                 failed_path,
                 io::Error::new(io::ErrorKind::InvalidData, message),
             )
         };
+        let mut file = fs::File::open(path).map_err(|source| open_error(path, source))?;
+        // A sidecar that exists must parse: only an absent one lets MIDX
+        // offsets serve the pack.
+        let index = has_sidecar
+            .then(|| {
+                let bytes =
+                    load_pack_index_data(&idx).map_err(|source| open_error(&idx, source))?;
+                let index = PackIndexViewData::parse_trusted_source_without_checksum(
+                    Arc::clone(&bytes),
+                    format,
+                )
+                .map_err(|err| invalid_data(&idx, format!("index does not parse: {err}")))?;
+                Ok::<_, GitError>((bytes, index))
+            })
+            .transpose()?;
         // The trailer comes from the same descriptor that later serves reads.
         let mut raw = [0; 32];
         let raw = &mut raw[..format.raw_len()];
@@ -948,13 +959,8 @@ pub(crate) fn scan_pack_registry(
             .and_then(|_| file.read_exact(raw))
             .map_err(|source| open_error(path, source))?;
         let trailer = ObjectId::from_raw(format, raw)?;
-        let pack = PinnedPack::from_sources(
-            path.clone(),
-            file,
-            index_bytes,
-            format,
-            delta_base_cache_budget,
-        )?;
+        let pack =
+            PinnedPack::from_sources(path.clone(), file, index, format, delta_base_cache_budget)?;
         match pack.index() {
             Some(index) if index.pack_checksum != trailer => {
                 return Err(invalid_data(
@@ -966,9 +972,10 @@ pub(crate) fn scan_pack_registry(
                 ));
             }
             Some(_) => {}
-            // MIDX offsets serve a pack without a usable index, so only its
-            // name binds it. JGit and older Git name indexed packs otherwise.
-            None if midx_stems.contains(stem.as_os_str()) => {
+            // No sidecar: the pack is listed by the MIDX, whose offsets serve
+            // it, so only its name binds it. JGit and older Git name indexed
+            // packs otherwise.
+            None => {
                 let stem_hash = stem
                     .to_str()
                     .and_then(|stem| stem.strip_prefix("pack-"))
@@ -983,7 +990,6 @@ pub(crate) fn scan_pack_registry(
                     ));
                 }
             }
-            None => {}
         }
         by_stem.insert(stem, packs.len());
         packs.push(Arc::new(pack));
@@ -1017,8 +1023,18 @@ pub(crate) fn scan_pack_registry(
 /// keeps it all the way through copy.
 pub(crate) fn load_reuse_candidate(path: &Path, format: ObjectFormat) -> Result<Arc<PinnedPack>> {
     let file = fs::File::open(path)?;
-    let index_bytes = load_pack_index_data(&path.with_extension("idx")).ok();
-    PinnedPack::from_sources(path.to_path_buf(), file, index_bytes, format, 0).map(Arc::new)
+    let index = match load_pack_index_data(&path.with_extension("idx")) {
+        Ok(bytes) => {
+            let index = PackIndexViewData::parse_trusted_source_without_checksum(
+                Arc::clone(&bytes),
+                format,
+            )?;
+            Some((bytes, index))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
+    PinnedPack::from_sources(path.to_path_buf(), file, index, format, 0).map(Arc::new)
 }
 
 fn load_midx_layers(pack_dir: &Path, format: ObjectFormat) -> Result<Vec<MidxLayer>> {
