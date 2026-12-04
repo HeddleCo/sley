@@ -182,7 +182,11 @@ fn assert_truncated_sidecar_is_refused(with_midx: bool) {
         .db
         .read_object(&oid)
         .expect_err("refuse a pack with a truncated sidecar");
-    assert!(error.to_string().contains(&*installed.index_path.to_string_lossy()));
+    assert!(
+        error
+            .to_string()
+            .contains(&*installed.index_path.to_string_lossy())
+    );
     assert_pack_binding_error(error, &installed.pack_path, "idx");
 }
 
