@@ -242,20 +242,20 @@ fn bitmap_lookup_cache(
 /// index files, unreachable objects in the existing pack, or newly reachable
 /// objects all fall back to the ordinary writer path.
 fn reuse_exact_single_pack(
-    objects_dir: &Path,
+    database: &FileObjectDatabase,
     format: ObjectFormat,
     objects: &[ReachablePackObject],
     retained_pack_stems: &[String],
 ) -> Result<Option<RepackResult>> {
-    let pack_paths = existing_pack_files(&objects_dir.join("pack"))?;
-    let [pack_path] = pack_paths.as_slice() else {
+    let snapshot = database.pack_snapshot(false)?;
+    let [source] = snapshot.packs.as_slice() else {
         return Ok(None);
     };
-    let index_path = pack_path.with_extension("idx");
-    let Ok(index_bytes) = fs::read(&index_path) else {
+    let pack_path = source.path();
+    let Some(index_bytes) = source.index_bytes() else {
         return Ok(None);
     };
-    let index = match PackIndex::parse(&index_bytes, format) {
+    let index = match PackIndex::parse(index_bytes, format) {
         Ok(index) => index,
         Err(_) => return Ok(None),
     };
@@ -270,20 +270,24 @@ fn reuse_exact_single_pack(
     {
         return Ok(None);
     }
-    let pack = match fs::read(pack_path) {
-        Ok(pack) => pack,
-        Err(_) => return Ok(None),
+    let mut pack = Vec::new();
+    let Ok(decoder) = source.decoder() else {
+        return Ok(None);
     };
+    let pack_len = decoder.trailer_offset() + format.raw_len() as u64;
+    if crate::reachability::copy_pack_source(source.as_ref(), pack_len, &mut pack).is_err() {
+        return Ok(None);
+    }
     validate_pack_checksum(&pack, format, &index.pack_checksum, "reused repack")?;
 
     let canonical_name = format!("pack-{}.pack", index.pack_checksum.to_hex());
     let obsolete_packs =
         if pack_path.file_name().and_then(|name| name.to_str()) != Some(&canonical_name) {
-            vec![pack_path.clone()]
+            vec![pack_path.to_path_buf()]
         } else {
             Vec::new()
         };
-    let mut packed_loose = loose_object_ids(objects_dir, format)?
+    let mut packed_loose = loose_object_ids(database.objects_dir(), format)?
         .into_iter()
         .filter(|oid| reachable.contains(oid))
         .collect::<Vec<_>>();
@@ -291,7 +295,7 @@ fn reuse_exact_single_pack(
 
     Ok(Some(RepackResult {
         pack,
-        idx: index_bytes,
+        idx: index_bytes.to_vec(),
         object_count: index.entries.len(),
         obsolete_packs,
         packed_loose,
@@ -930,7 +934,7 @@ fn repack_reachable_objects_with_filter_to(
     if filter_to.is_none()
         && !options.force_rewrite
         && let Some(mut reused) =
-            reuse_exact_single_pack(&objects_dir, format, &objects, &retained_pack_stems)?
+            reuse_exact_single_pack(&database, format, &objects, &retained_pack_stems)?
     {
         if retained_pack_stems.is_empty() && promisor_oids.is_empty() {
             reused.loose_prune_outcome = LooseObjectPruneOutcome::Complete;

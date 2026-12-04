@@ -8,21 +8,21 @@
 //! outside the walk, so a plain packed read pushes no lookup frames.
 //!
 //! Each stage below mirrors one step of the store's source order: the
-//! registry-selected pack copy, then loose storage, a re-selected pack, the
-//! alternates and a refreshed loose probe; or, when a packed copy is corrupt,
+//! registry-selected pack copy, then loose storage and the
+//! alternates, followed by a refreshed loose probe; or, when a packed copy is corrupt,
 //! every redundant copy before the original error is reported.
 
-use crate::pack::{LruOffsetCache, PackData, PackDeltaCacheAdapter, verify_reads_enabled};
-use crate::registry::PackLookup;
+use crate::alternates::AlternateErrors;
+use crate::pack::verify_reads_enabled;
+use crate::registry::{PackLookup, PinnedPack};
 use crate::{FileObjectDatabase, ObjectReader, implied_empty_tree_object};
 use sley_core::{GitError, MissingObjectContext, ObjectId, Result};
 use sley_object::EncodedObject;
 use sley_pack::chain::{DeltaChainBase, DeltaChainResolver, DeltaChainStep, resolve_delta_chain};
-use sley_pack::{DecodedPackEntry, DeltaBase, PackDeltaCache, PackIndex, read_pack_entry_at};
+use sley_pack::{DecodedPackEntry, DeltaBase, PackDeltaCache};
 use smallvec::SmallVec;
 use std::collections::VecDeque;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Read `oid` from `db` (no replacement mapping).
 pub(crate) fn read_object(db: &FileObjectDatabase, oid: &ObjectId) -> Result<Arc<EncodedObject>> {
@@ -78,22 +78,21 @@ enum Location {
 enum Stage {
     /// The registry-selected pack copy is being read.
     Primary { source: usize },
-    /// A pack re-selected after the first copy reported not-found; its errors
-    /// are final.
-    Reselected,
     /// No pack copy: alternates are being read, then loose storage is
-    /// re-probed. `loose_error` is the earlier loose failure, if any.
+    /// re-probed. `errors` holds the earliest loose or alternate failure
+    /// under the alternates policy, reported only if no remaining source
+    /// supplies the object.
     Alternates {
         remaining: VecDeque<Location>,
-        loose_error: Option<GitError>,
+        errors: AlternateErrors,
     },
-    /// A copy was corrupt: try every redundant copy, ignoring their errors,
-    /// then report `error`. Other packs are found by a lazy directory scan,
-    /// then the alternates are opened.
+    /// A copy was corrupt: try every redundant copy, then report the copy's
+    /// error, which `errors` already holds as the first failure. Search other
+    /// packs in the same snapshot first.
     Redundant {
-        packs: Option<PackScan>,
+        packs: PackScan,
         alternates: Option<VecDeque<Location>>,
-        error: GitError,
+        errors: AlternateErrors,
     },
 }
 
@@ -106,7 +105,7 @@ struct Lookup {
 enum Entry {
     Lookup(Lookup),
     Copy {
-        store: usize,
+        source: usize,
         oid: ObjectId,
     },
     Packed {
@@ -117,20 +116,16 @@ enum Entry {
     },
 }
 
-/// A lazy scan of a store's pack directory for redundant copies. Like a
-/// plain directory walk, it stops at the first usable copy, so a later
-/// unreadable entry cannot fail a read that an earlier copy satisfies.
+/// Cursor over redundant copies in the original pack snapshot.
 struct PackScan {
-    entries: std::fs::ReadDir,
-    exclude: Option<PathBuf>,
+    next: usize,
+    exclude: usize,
 }
 
-/// One pack file in one store, opened lazily.
+/// One pinned pack in one store.
 struct Source {
     store: usize,
     lookup: PackLookup,
-    bytes: Option<Arc<PackData>>,
-    cache: Option<Arc<Mutex<LruOffsetCache>>>,
 }
 
 /// Where a lookup goes next.
@@ -147,8 +142,6 @@ enum Start {
 
 struct Reader<'a> {
     db: &'a FileObjectDatabase,
-    /// Alternate stores, opened on first use; store `n` is `alternates[n - 1]`.
-    alternates: Vec<Option<FileObjectDatabase>>,
     /// Packs touched by this read; almost always one or two.
     sources: SmallVec<[Source; 2]>,
     /// Lookups queued for OFS-base recovery.
@@ -159,7 +152,6 @@ impl<'a> Reader<'a> {
     fn new(db: &'a FileObjectDatabase) -> Self {
         Self {
             db,
-            alternates: Vec::new(),
             sources: SmallVec::new(),
             queued: Vec::new(),
         }
@@ -167,11 +159,7 @@ impl<'a> Reader<'a> {
 
     fn store(&self, store: usize) -> &FileObjectDatabase {
         match store.checked_sub(1) {
-            Some(index) => self
-                .alternates
-                .get(index)
-                .and_then(Option::as_ref)
-                .unwrap_or(self.db),
+            Some(index) => self.db.alternate_stores().get(index).unwrap_or(self.db),
             None => self.db,
         }
     }
@@ -182,39 +170,20 @@ impl<'a> Reader<'a> {
         if store != LOCAL {
             return VecDeque::new();
         }
-        let count = self.db.alternates.len();
-        if self.alternates.len() < count {
-            self.alternates.resize_with(count, || None);
-        }
-        (0..count)
-            .map(|index| {
-                if self.alternates[index].is_none() {
-                    self.alternates[index] = Some(FileObjectDatabase::without_alternates(
-                        &self.db.alternates[index],
-                        self.db.format,
-                    ));
-                }
-                Location::Object(index + 1, oid)
-            })
+        (1..=self.db.alternate_stores().len())
+            .map(|index| Location::Object(index, oid))
             .collect()
     }
 
     fn source(&mut self, store: usize, lookup: PackLookup) -> Location {
-        let offset = lookup.offset;
-        let existing = self
-            .sources
-            .iter()
-            .position(|source| source.store == store && source.lookup.pack == lookup.pack);
+        let offset = lookup.offset();
+        let existing = self.sources.iter().position(|source| {
+            source.store == store && Arc::ptr_eq(source.lookup.pack(), lookup.pack())
+        });
         let source = match existing {
             Some(source) => source,
             None => {
-                let cache = lookup.delta_cache(self.store(store));
-                self.sources.push(Source {
-                    store,
-                    lookup,
-                    bytes: None,
-                    cache,
-                });
+                self.sources.push(Source { store, lookup });
                 self.sources.len() - 1
             }
         };
@@ -233,59 +202,57 @@ impl<'a> Reader<'a> {
     }
 
     fn cached(&self, store: usize, oid: &ObjectId) -> Option<Arc<EncodedObject>> {
-        self.store(store).decoded.lock().ok()?.get(oid)
+        let db = self.store(store);
+        db.decoded.lock().ok()?.get(&(db.decoded_scope, *oid))
     }
 
-    /// The next copy of `oid` in `scan`, reading `.idx` files directly so
-    /// the registry, whose first hit is the excluded pack, is bypassed.
-    /// Unreadable or unparsable indexes are skipped; a directory read error
-    /// is reported.
     fn next_pack_copy(
         &mut self,
         store: usize,
         oid: ObjectId,
         scan: &mut PackScan,
-    ) -> Result<Option<Location>> {
-        let format = self.store(store).format;
-        for entry in scan.entries.by_ref() {
-            let idx_path = entry?.path();
-            if idx_path.extension().and_then(|ext| ext.to_str()) != Some("idx") {
-                continue;
-            }
-            let pack_path = idx_path.with_extension("pack");
-            if scan.exclude.as_ref() == Some(&pack_path) {
-                continue;
-            }
-            let Ok(idx_bytes) = std::fs::read(&idx_path) else {
-                continue;
-            };
-            let Ok(index) = PackIndex::parse(&idx_bytes, format) else {
-                continue;
-            };
-            if let Some(entry) = index.find(&oid) {
-                let lookup = PackLookup::from_path(pack_path, entry.offset);
-                return Ok(Some(self.copy(store, oid, lookup)));
-            }
-        }
-        Ok(None)
+    ) -> Option<Location> {
+        let source = &self.sources[scan.exclude].lookup;
+        let found = source
+            .registry
+            .packs
+            .get(scan.next..)?
+            .iter()
+            .enumerate()
+            .find_map(|(index, pack)| {
+                if Arc::ptr_eq(pack, source.pack()) {
+                    return None;
+                }
+                let found = source.registry.indexed_lookup_at(scan.next + index, &oid)?;
+                Some((index, found))
+            });
+        let (index, lookup) = found?;
+        scan.next += index + 1;
+        Some(self.copy(store, oid, lookup))
     }
 
-    /// Redundant copies of `oid` outside source `exclude`: other packs of
-    /// `store`, then its alternates.
-    fn redundant_stage(&self, store: usize, exclude: usize, error: GitError) -> Stage {
-        let packs = std::fs::read_dir(self.store(store).objects_dir.join("pack"))
-            .ok()
-            .map(|entries| PackScan {
-                entries,
-                exclude: self
-                    .sources
-                    .get(exclude)
-                    .map(|source| source.lookup.pack_path().to_path_buf()),
-            });
+    fn redundant_stage(exclude: usize, oid: ObjectId, error: GitError) -> Stage {
         Stage::Redundant {
-            packs,
+            packs: PackScan { next: 0, exclude },
             alternates: None,
-            error,
+            errors: AlternateErrors::after(oid, Some(error)),
+        }
+    }
+
+    /// A lookup's final outcome once every source was tried: the loose
+    /// retry, else the first remembered failure, else a plain miss.
+    fn conclude(
+        oid: ObjectId,
+        errors: &mut AlternateErrors,
+        retry: Result<Option<Arc<EncodedObject>>>,
+    ) -> Result<Next> {
+        let errors = std::mem::replace(errors, AlternateErrors::after(oid, None));
+        match errors.conclude(retry)? {
+            Some(object) => Ok(Next::Resolved(object)),
+            None => Err(GitError::object_not_found_in(
+                oid,
+                MissingObjectContext::Read,
+            )),
         }
     }
 
@@ -296,7 +263,11 @@ impl<'a> Reader<'a> {
         if let Some(object) = implied_empty_tree_object(db.format, &oid) {
             return Ok(Start::Resolved(object));
         }
-        if let Some(lookup) = db.find_pack_containing(&oid)? {
+        let lookup = match self.sources.iter().find(|source| source.store == store) {
+            Some(source) => source.lookup.registry.find(&oid)?,
+            None => db.find_pack_containing(&oid)?,
+        };
+        if let Some(lookup) = lookup {
             // A warm decoded-object hit needs no pack source at all.
             if let Some(object) = self.cached(store, &oid) {
                 return Ok(Start::Resolved(object));
@@ -315,13 +286,14 @@ impl<'a> Reader<'a> {
     fn finish_copy(
         &self,
         store: usize,
+        pack: &PinnedPack,
         oid: ObjectId,
         object: Arc<EncodedObject>,
     ) -> Result<Arc<EncodedObject>> {
         let db = self.store(store);
-        // Trust the index's offset mapping unless paranoid read verification
-        // is enabled; re-hashing dominated bulk reads.
-        if verify_reads_enabled() {
+        // A standalone MIDX has no per-pack checksum. Verify the OID before
+        // publishing a decoded result from a pack without its own index.
+        if pack.index().is_none() || verify_reads_enabled() {
             let actual = object.object_id(db.format)?;
             if actual != oid {
                 return Err(GitError::InvalidObject(format!(
@@ -330,13 +302,12 @@ impl<'a> Reader<'a> {
             }
         }
         if let Ok(mut cache) = db.decoded.lock() {
-            cache.put(oid, Arc::clone(&object));
+            cache.put((db.decoded_scope, oid), Arc::clone(&object));
         }
         Ok(object)
     }
 
-    /// No usable pack copy: loose storage, a re-selected pack, then the
-    /// alternates.
+    /// No packed copy: try loose storage, then the alternates.
     fn without_pack_copy(&mut self, store: usize, oid: ObjectId) -> Result<Start> {
         let db = self.store(store);
         let loose_error = match db.loose.read_object(&oid) {
@@ -347,15 +318,9 @@ impl<'a> Reader<'a> {
         if let Some(object) = self.cached(store, &oid) {
             return Ok(Start::Resolved(object));
         }
-        if let Some(lookup) = self.store(store).find_pack_containing(&oid)? {
-            return Ok(Start::Attempt(
-                self.copy(store, oid, lookup),
-                Stage::Reselected,
-            ));
-        }
         let mut stage = Stage::Alternates {
             remaining: self.alternate_locations(store, oid),
-            loose_error,
+            errors: AlternateErrors::after(oid, loose_error),
         };
         Ok(match self.advance(store, oid, &mut stage)? {
             Next::Resolved(object) => Start::Resolved(object),
@@ -366,13 +331,8 @@ impl<'a> Reader<'a> {
     /// The next copy to try in `stage`, or its final outcome.
     fn advance(&mut self, store: usize, oid: ObjectId, stage: &mut Stage) -> Result<Next> {
         match stage {
-            Stage::Primary { .. } | Stage::Reselected => {
-                Err(invariant("single-copy stage advanced"))
-            }
-            Stage::Alternates {
-                remaining,
-                loose_error,
-            } => {
+            Stage::Primary { .. } => Err(invariant("single-copy stage advanced")),
+            Stage::Alternates { remaining, errors } => {
                 if let Some(location) = remaining.pop_front() {
                     return Ok(Next::Attempt(location));
                 }
@@ -380,34 +340,26 @@ impl<'a> Reader<'a> {
                 // object loose after the loose cache was built.
                 let loose = &self.store(store).loose;
                 loose.invalidate_cache();
-                match loose.read_object(&oid) {
-                    Ok(object) => return Ok(Next::Resolved(object)),
-                    Err(GitError::NotFound(_)) => {}
-                    Err(error) => return Err(error),
-                }
-                Err(loose_error.take().unwrap_or_else(|| {
-                    GitError::object_not_found_in(oid, MissingObjectContext::Read)
-                }))
+                let retry = match loose.read_object(&oid) {
+                    Ok(object) => Ok(Some(object)),
+                    Err(GitError::NotFound(_)) => Ok(None),
+                    Err(error) => Err(error),
+                };
+                Self::conclude(oid, errors, retry)
             }
             Stage::Redundant {
                 packs,
                 alternates,
-                error,
+                errors,
             } => {
-                if let Some(scan) = packs {
-                    match self.next_pack_copy(store, oid, scan)? {
-                        Some(location) => return Ok(Next::Attempt(location)),
-                        None => *packs = None,
-                    }
+                if let Some(location) = self.next_pack_copy(store, oid, packs) {
+                    return Ok(Next::Attempt(location));
                 }
                 let alternates =
                     alternates.get_or_insert_with(|| self.alternate_locations(store, oid));
                 match alternates.pop_front() {
                     Some(location) => Ok(Next::Attempt(location)),
-                    None => Err(std::mem::replace(
-                        error,
-                        GitError::object_not_found_in(oid, MissingObjectContext::Read),
-                    )),
+                    None => Self::conclude(oid, errors, Ok(None)),
                 }
             }
         }
@@ -418,22 +370,13 @@ impl<'a> Reader<'a> {
         source: usize,
         offset: u64,
     ) -> Result<DeltaChainStep<Location, Entry, Arc<EncodedObject>>> {
-        if let Some(cache) = &self.sources[source].cache
-            && let Some(object) = PackDeltaCacheAdapter(cache).get(offset)
-        {
+        let state = &self.sources[source];
+        let pack = state.lookup.pack();
+        if let Some(object) = pack.get(offset) {
             return Ok(DeltaChainStep::Resolved(object));
         }
-        if self.sources[source].bytes.is_none() {
-            let state = &self.sources[source];
-            let bytes = state.lookup.pack_bytes(self.store(state.store))?;
-            self.sources[source].bytes = Some(bytes);
-        }
-        let state = &self.sources[source];
         let store = state.store;
-        let Some(bytes) = &state.bytes else {
-            return Err(invariant("pack source without bytes"));
-        };
-        let entry = read_pack_entry_at(bytes, offset, self.store(store).format)?;
+        let entry = pack.decoder()?.read_entry_at(offset)?;
         let base = match entry.base() {
             None => {
                 return Ok(DeltaChainStep::Base(Entry::Packed {
@@ -446,11 +389,9 @@ impl<'a> Reader<'a> {
             Some(&DeltaBase::Offset(base)) => {
                 // In bulk reads the base is usually decoded already: apply the
                 // delta now rather than queueing a frame for a cache hit.
-                if let Some(cache) = &state.cache
-                    && let Some(base_object) = PackDeltaCacheAdapter(cache).get(base)
-                {
+                if let Some(base_object) = pack.get(base) {
                     let object = entry.resolve(Some(&base_object))?;
-                    PackDeltaCacheAdapter(cache).insert(offset, Arc::clone(&object));
+                    pack.insert(offset, Arc::clone(&object));
                     return Ok(DeltaChainStep::Resolved(object));
                 }
                 Location::Entry(source, base)
@@ -474,15 +415,6 @@ impl<'a> Reader<'a> {
     fn recover_lookup(&mut self, lookup: &mut Lookup, error: GitError) -> Result<Next> {
         let (store, oid) = (lookup.store, lookup.oid);
         match &mut lookup.stage {
-            Stage::Primary { .. } if matches!(error, GitError::NotFound(_)) => {
-                Ok(match self.without_pack_copy(store, oid)? {
-                    Start::Resolved(object) => Next::Resolved(object),
-                    Start::Attempt(location, stage) => {
-                        lookup.stage = stage;
-                        Next::Attempt(location)
-                    }
-                })
-            }
             // A corrupt packed copy is not fatal while another good copy
             // exists: loose, other packs, then alternates.
             Stage::Primary { source } => {
@@ -490,12 +422,15 @@ impl<'a> Reader<'a> {
                 if let Ok(object) = self.store(store).loose.read_object(&oid) {
                     return Ok(Next::Resolved(object));
                 }
-                lookup.stage = self.redundant_stage(store, source, error);
+                lookup.stage = Self::redundant_stage(source, oid, error);
                 self.advance(store, oid, &mut lookup.stage)
             }
-            Stage::Reselected => Err(error),
-            Stage::Alternates { .. } if !matches!(error, GitError::NotFound(_)) => Err(error),
-            stage => self.advance(store, oid, stage),
+            // A broken alternate must not hide a healthy later one; its error
+            // is still returned when no remaining source has the object.
+            Stage::Alternates { errors, .. } | Stage::Redundant { errors, .. } => {
+                errors.record(error);
+                self.advance(store, oid, &mut lookup.stage)
+            }
         }
     }
 
@@ -520,7 +455,7 @@ impl<'a> Reader<'a> {
             return Ok(object);
         }
         let object = resolve_delta_chain(self, Location::Entry(source, offset))?;
-        self.finish_copy(store, oid, object)
+        self.finish_copy(store, self.sources[source].lookup.pack(), oid, object)
     }
 
     /// An OFS base failed to decode in its own pack: find the base object's
@@ -534,7 +469,10 @@ impl<'a> Reader<'a> {
     ) -> Result<DeltaChainBase<Location, Arc<EncodedObject>>> {
         let store = self.sources[source].store;
         let db = self.store(store);
-        let Some(oid) = db.pack_oid_at_offset(&self.sources[source].lookup, base_offset)? else {
+        let Some(oid) = self.sources[source]
+            .lookup
+            .oid_at_offset(db.format, base_offset)?
+        else {
             return Err(error);
         };
         if let Some(object) = self.cached(store, &oid) {
@@ -546,7 +484,7 @@ impl<'a> Reader<'a> {
         let lookup = Lookup {
             store,
             oid,
-            stage: self.redundant_stage(store, source, error),
+            stage: Self::redundant_stage(source, oid, error),
         };
         self.queued.push(Some(lookup));
         Ok(DeltaChainBase::Location(Location::Queued(
@@ -616,7 +554,7 @@ impl DeltaChainResolver for Reader<'_> {
                     return Ok(DeltaChainStep::Resolved(object));
                 }
                 Ok(DeltaChainStep::Pending(
-                    Entry::Copy { store, oid },
+                    Entry::Copy { source, oid },
                     DeltaChainBase::Location(Location::Entry(source, offset)),
                 ))
             }
@@ -637,14 +575,16 @@ impl DeltaChainResolver for Reader<'_> {
                 ..
             } => {
                 let object = entry.resolve(base.as_deref())?;
-                if let Some(cache) = &self.sources[source].cache {
-                    PackDeltaCacheAdapter(cache).insert(offset, Arc::clone(&object));
-                }
+                self.sources[source]
+                    .lookup
+                    .pack()
+                    .insert(offset, Arc::clone(&object));
                 Ok(object)
             }
-            Entry::Copy { store, oid } => {
+            Entry::Copy { source, oid } => {
                 let object = base.ok_or_else(|| invariant("packed copy without an entry"))?;
-                self.finish_copy(store, oid, object)
+                let source = &self.sources[source];
+                self.finish_copy(source.store, source.lookup.pack(), oid, object)
             }
             Entry::Lookup(_) => base.ok_or_else(|| invariant("object lookup without a copy")),
         }
@@ -685,5 +625,72 @@ impl DeltaChainResolver for Reader<'_> {
 
     fn cycle_error(&self) -> GitError {
         GitError::InvalidFormat("pack delta cycle detected".into())
+    }
+}
+
+#[cfg(test)]
+mod pinned_pack_tests {
+    use super::*;
+    use sley_core::ObjectFormat;
+    use sley_object::ObjectType;
+    use sley_pack::{PackFile, PackWriteOptions};
+    use std::{fs, thread};
+
+    #[test]
+    fn pinned_read_survives_same_path_rename_between_entries() {
+        let format = ObjectFormat::Sha1;
+        let root = crate::unique_temp_path(&std::env::temp_dir());
+        let db = FileObjectDatabase::new(root.join("objects"), format);
+        let base = EncodedObject::new(ObjectType::Blob, vec![b'a'; 16_384]);
+        let mut target = base.clone();
+        target.body[8_192..8_256].fill(b'b');
+        let oid = target.object_id(format).expect("target id");
+        let pack = PackFile::write_packed_with_options(
+            &[base, target.clone()],
+            format,
+            &PackWriteOptions::new().with_reorder(false),
+        )
+        .expect("write OFS delta");
+        assert_eq!(pack.delta_count, 1);
+        let installed = db.install_pack(&pack).expect("install original pack");
+        let other = EncodedObject::new(ObjectType::Blob, vec![b'x'; target.body.len()]);
+        let switch = PackFile::write_undeltified_sha1(&[other]).expect("write other pack");
+        db.install_pack(&switch).expect("install other pack");
+        let staged = root.join("staged.pack");
+        fs::write(&staged, &switch.pack).expect("stage replacement");
+
+        let mut reader = Reader::new(&db);
+        let lookup = db
+            .find_pack_containing(&oid)
+            .expect("locate target")
+            .expect("target lookup");
+        let Location::Entry(source, offset) = reader.source(LOCAL, lookup) else {
+            panic!("expected a packed entry");
+        };
+        let DeltaChainStep::Pending(entry, DeltaChainBase::Location(base)) = reader
+            .enter_packed(source, offset)
+            .expect("start reading target")
+        else {
+            panic!("expected an OFS base to read");
+        };
+        let switch_lookup = db
+            .find_pack_containing(&switch.entries[0].oid)
+            .expect("locate second source")
+            .expect("second source lookup");
+        let switch = reader.source(LOCAL, switch_lookup);
+        resolve_delta_chain(&mut reader, switch).expect("read from a second pack mid-walk");
+        thread::scope(|scope| {
+            scope
+                .spawn(|| fs::rename(&staged, &installed.pack_path).expect("replace original path"))
+                .join()
+                .expect("concurrent rename");
+        });
+        let base =
+            resolve_delta_chain(&mut reader, base).expect("read base from original descriptor");
+        let object = reader.finish(entry, Some(base)).expect("apply delta");
+        assert_eq!(*object, target);
+        drop(reader);
+        drop(db);
+        fs::remove_dir_all(root).expect("remove fixture");
     }
 }

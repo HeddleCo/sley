@@ -4328,6 +4328,96 @@ mod tests {
         fs::remove_dir_all(root).expect("remove test repositories");
     }
 
+    /// A served repository whose first alternate cannot bind its pack and
+    /// whose second alternate holds the wanted commit (ruling c-7411775224).
+    fn repository_behind_a_broken_alternate(name: &str) -> (std::path::PathBuf, ObjectId) {
+        let root = unique_local_test_dir(name);
+        let format = ObjectFormat::Sha1;
+        let broken = FileObjectDatabase::new(root.join("broken/objects"), format);
+        let unrelated = sley_pack::PackFile::write_undeltified(
+            &[&EncodedObject::new(
+                ObjectType::Blob,
+                b"unrelated\n".to_vec(),
+            )],
+            format,
+        )
+        .expect("write unrelated pack");
+        let installed = broken
+            .install_pack(&unrelated)
+            .expect("install broken pack");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&installed.index_path)
+            .and_then(|index| index.set_len(4))
+            .expect("truncate the broken alternate's index");
+        let healthy = FileObjectDatabase::new(root.join("healthy/objects"), format);
+        let tree = write_test_object(&healthy, &test_tree(&[]));
+        let commit = write_test_object(&healthy, &test_commit(tree, &[], b"tip\n"));
+
+        let git_dir = root.join("served.git");
+        fs::create_dir_all(git_dir.join("objects/info")).expect("served objects");
+        fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").expect("served HEAD");
+        fs::write(
+            git_dir.join("objects/info/alternates"),
+            format!(
+                "{}\n{}\n",
+                broken.objects_dir().display(),
+                healthy.objects_dir().display()
+            ),
+        )
+        .expect("configure ordered alternates");
+        (root, commit)
+    }
+
+    #[test]
+    fn upload_pack_v0_serves_a_want_from_past_a_broken_alternate() {
+        let (root, commit) = repository_behind_a_broken_alternate("v0-broken-alternate");
+        let git_dir = root.join("served.git");
+        let format = ObjectFormat::Sha1;
+        let features = upload_pack_features(&crate::RemotePolicy::default(), &git_dir, format)
+            .expect("features");
+        let mut response = Vec::new();
+        write_upload_pack_from_local_repository(
+            &git_dir,
+            format,
+            &features,
+            UploadPackRequest {
+                wants: vec![commit],
+                ..UploadPackRequest::default()
+            },
+            HashSet::new(),
+            false,
+            &mut response,
+        )
+        .expect("a want held by the second alternate is served");
+        assert!(
+            response.windows(4).any(|window| window == b"PACK"),
+            "response carries a pack"
+        );
+        fs::remove_dir_all(root).expect("remove test repositories");
+    }
+
+    #[test]
+    fn upload_pack_v2_serves_a_want_from_past_a_broken_alternate() {
+        let (root, commit) = repository_behind_a_broken_alternate("v2-broken-alternate");
+        let sections = local_fetch_v2_sections(
+            &crate::RemotePolicy::default(),
+            &root.join("served.git"),
+            ObjectFormat::Sha1,
+            &ProtocolV2FetchRequest {
+                wants: vec![commit],
+                done: true,
+                ..ProtocolV2FetchRequest::default()
+            },
+        )
+        .expect("a want held by the second alternate is served");
+        assert!(matches!(
+            sections.last(),
+            Some(ProtocolV2FetchResponseSection::Packfile(_))
+        ));
+        fs::remove_dir_all(root).expect("remove test repositories");
+    }
+
     fn unique_local_test_dir(name: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)

@@ -680,7 +680,18 @@ fn repack_d_keeps_repository_complete() {
 fn commit_base_files(repo: &Path) {
     write_file(repo, "f.txt", "hello\n");
     git_ok(repo, &["add", "."]);
-    git_ok(repo, &["commit", "-qm", "base"]);
+    // The setup must wait for Git to release maintenance.lock before a test
+    // writes its own lock at that path.
+    git_ok(
+        repo,
+        &[
+            "-c",
+            "maintenance.autoDetach=false",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    );
 }
 
 fn backdate_mtime(path: &Path, hours_ago: i64) {

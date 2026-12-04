@@ -18,7 +18,11 @@ sley-core.workspace = true
 sley-formats.workspace = true
 sley-mmap.workspace = true
 sley-object.workspace = true
-sley-pack = { path = "../sley-pack", version = "0.13.1", default-features = false } # inline: default-features override cant use workspace inherit
+sley-pack = { path = "../sley-pack", version = "0.13.2", default-features = false } # inline: default-features override cant use workspace inherit
+
+[target.'cfg(unix)'.dependencies]
+# O_NONBLOCK for pack-directory opens, so a FIFO is never waited on.
+libc = "0.2.189"
 
 [features]
 default = ["zlib-rs"]
@@ -29,8 +33,8 @@ zlib-rs = ["flate2/zlib-rs", "sley-pack/zlib-rs"]
 pure-rust = ["flate2/rust_backend", "sley-pack/pure-rust"]
 # Forward the hardware-accelerated SHA-1 backend (see sley-core).
 fast-sha1 = ["sley-core/fast-sha1", "sley-pack/fast-sha1"]
-# Memory-map pack files instead of reading them into the heap when opening them
-# for object reads. Fetch indexing always maps its completed staging file.
+# Memory-map pack and multi-pack indexes. Pack payload reads use file windows.
+# Fetch indexing always maps its completed staging file.
 mmap = []
 fetch-profile = ["sley-core/fetch-profile", "sley-pack/fetch-profile"]
 

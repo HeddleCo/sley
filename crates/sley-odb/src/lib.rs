@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod alternates;
 mod gc;
 mod install;
 mod loose;
@@ -47,8 +48,8 @@ pub struct ReusablePackCandidate {
     /// In-memory pack bytes supplied by generic readers.
     pub pack: Arc<[u8]>,
     /// File-backed pack source supplied by filesystem readers. When present,
-    /// reachable-pack reuse validates and streams this path through the ODB's
-    /// mmap-capable loader instead of copying the complete pack into the heap.
+    /// reachable-pack reuse loads it into a store snapshot before validation.
+    /// Installed ODB readers share the pinned packs from their own snapshot.
     pub pack_path: Option<PathBuf>,
     pub entries: Vec<PackIndexEntry>,
     pub pack_checksum: ObjectId,
@@ -81,6 +82,12 @@ pub trait ObjectReader {
         _object_ids: &HashSet<ObjectId>,
     ) -> Result<Vec<ReusablePackCandidate>> {
         Ok(Vec::new())
+    }
+
+    /// Expose installed packs to the transfer writer through their store snapshot.
+    #[doc(hidden)]
+    fn as_file_object_database(&self) -> Option<&FileObjectDatabase> {
+        None
     }
 
     /// Return the immediate on-disk delta base for `oid`, when the reader can
@@ -443,6 +450,69 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn file_database_pack_walk_does_not_retain_payload_mappings() {
+        let root = temp_root("sley-odb-pack-walk");
+        let pack_dir = root.join("objects/pack");
+        fs::create_dir_all(&pack_dir).expect("create pack directory");
+        let format = ObjectFormat::Sha1;
+        // Distinct, incompressible blobs larger than the reader's input window.
+        let mut state = 0x1234_5678_u32;
+        let objects: Vec<_> = (0..8)
+            .map(|_| {
+                let body: Vec<_> = (0..128 * 1024)
+                    .flat_map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 17;
+                        state ^= state << 5;
+                        state.to_le_bytes()
+                    })
+                    .collect();
+                EncodedObject::new(ObjectType::Blob, body)
+            })
+            .collect();
+        let pack = PackFile::write_undeltified_sha1(&objects).expect("write pack");
+        let pack_path = pack_dir.join(format!("pack-{}.pack", pack.checksum));
+        let pack_len = pack.pack.len();
+        assert!(
+            pack_len > 4 * 1024 * 1024,
+            "fixture should span many windows"
+        );
+        fs::write(&pack_path, pack.pack).expect("install pack");
+        fs::write(pack_path.with_extension("idx"), pack.index).expect("install index");
+
+        let db = FileObjectDatabase::new(root.join("objects"), format);
+        for object in &objects {
+            let oid = object.object_id(format).expect("hash blob");
+            assert_eq!(
+                db.read_object_header(&oid).expect("read packed header"),
+                Some((ObjectType::Blob, object.body.len() as u64))
+            );
+            assert_eq!(read_object_for_assert(&db, &oid), *object);
+        }
+
+        // Count virtual mappings of this exact pack while the walked ODB is
+        // still alive. Residency and the kernel page cache cannot skew this.
+        let maps = fs::read_to_string("/proc/self/maps").expect("read this test's own mappings");
+        let payload_bytes: usize = maps
+            .lines()
+            .filter(|line| line.ends_with(pack_path.to_str().expect("UTF-8 fixture path")))
+            .map(|line| {
+                let range = line.split_whitespace().next().expect("mapping range");
+                let (start, end) = range.split_once('-').expect("mapping bounds");
+                usize::from_str_radix(end, 16).expect("mapping end")
+                    - usize::from_str_radix(start, 16).expect("mapping start")
+            })
+            .sum();
+        drop(db);
+        fs::remove_dir_all(root).expect("remove fixture");
+        assert_eq!(
+            payload_bytes, 0,
+            "live ODB retained {payload_bytes} mapped payload bytes after walking a {pack_len}-byte pack"
+        );
+    }
+
+    #[test]
     fn file_database_loose_cache_observes_same_process_write_after_miss() {
         let root = temp_root("sley-file-odb-loose-cache-write");
         let git_dir = root.join(".git");
@@ -780,7 +850,7 @@ mod tests {
             .expect("test operation should succeed")
             .expect("the object is packed");
         let mut pack_bytes = fs::read(selected.pack_path()).expect("test operation should succeed");
-        let entry = usize::try_from(selected.offset).expect("test operation should succeed");
+        let entry = usize::try_from(selected.offset()).expect("test operation should succeed");
         pack_bytes[entry + 4] ^= 0xff;
         fs::write(selected.pack_path(), &pack_bytes).expect("test operation should succeed");
         db.refresh_read_cache();
@@ -1330,7 +1400,8 @@ mod tests {
             .write_object(object.clone())
             .expect("test operation should succeed");
         fs::create_dir_all(&db.pack_dir).expect("test operation should succeed");
-        fs::write(&db.midx_path, b"MIDX").expect("test operation should succeed");
+        fs::write(db.pack_dir.join("multi-pack-index"), b"MIDX")
+            .expect("test operation should succeed");
 
         assert_eq!(
             db.read_object_header(&oid)
@@ -2970,10 +3041,9 @@ mod tests {
     }
 
     #[test]
-    fn file_database_pack_registry_loads_indexes_lazily_and_refreshes_after_count_change() {
+    fn file_database_pack_registry_refreshes_after_pack_is_added() {
         let root = temp_root("sley-file-odb-pack-registry-refresh");
         let git_dir = root.join(".git");
-        let pack_dir = git_dir.join("objects").join("pack");
         fs::create_dir_all(git_dir.join("objects")).expect("test operation should succeed");
         let db = FileObjectDatabase::from_git_dir(&git_dir, ObjectFormat::Sha1);
 
@@ -2986,43 +3056,14 @@ mod tests {
         db.install_pack(&first_pack)
             .expect("test operation should succeed");
 
-        let first_registry = db
-            .cached_pack_registry(&pack_dir, false)
-            .expect("test operation should succeed");
-        assert_eq!(first_registry.fingerprint.idx_count, 1);
-        assert_eq!(first_registry.fingerprint.pack_count, 1);
+        let first_registry = db.pack_snapshot(false).expect("first snapshot");
         assert_eq!(first_registry.packs.len(), 1);
-        assert!(first_registry.packs[0].index.read().is_none());
-        assert!(
-            first_registry.packs[0]
-                .data
-                .lock()
-                .expect("test operation should succeed")
-                .is_none()
-        );
 
-        // Existence checks use the parsed index directly and do not load pack
-        // bytes; a full read fills the registry-owned pack data handle.
         assert!(
             db.contains(&first_oid)
                 .expect("test operation should succeed")
         );
-        assert!(first_registry.packs[0].index.read().is_some());
-        assert!(
-            first_registry.packs[0]
-                .data
-                .lock()
-                .expect("test operation should succeed")
-                .is_none()
-        );
         assert_eq!(read_object_for_assert(&db, &first_oid), first);
-        assert!(
-            first_registry.packs[0]
-                .data
-                .lock()
-                .expect("test operation should succeed")
-                .is_some()
-        );
 
         let second = EncodedObject::new(ObjectType::Blob, b"registry second\n".to_vec());
         let second_oid = second
@@ -3033,12 +3074,8 @@ mod tests {
         db.install_pack(&second_pack)
             .expect("test operation should succeed");
 
-        let refreshed = db
-            .cached_pack_registry(&pack_dir, true)
-            .expect("test operation should succeed");
+        let refreshed = db.pack_snapshot(true).expect("refreshed snapshot");
         assert!(!Arc::ptr_eq(&first_registry, &refreshed));
-        assert_eq!(refreshed.fingerprint.idx_count, 2);
-        assert_eq!(refreshed.fingerprint.pack_count, 2);
         assert_eq!(refreshed.packs.len(), 2);
         assert_eq!(read_object_for_assert(&db, &second_oid), second);
 
