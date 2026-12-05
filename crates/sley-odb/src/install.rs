@@ -5,8 +5,8 @@ use sley_core::{
 use sley_formats::{Bundle, BundleReference};
 use sley_object::{EncodedObject, ObjectType};
 use sley_pack::{
-    PackFile, PackIndex, PackIndexBuild, PackIndexProgress, PackInput, PackWrite, PackWriteOptions,
-    fix_thin_pack,
+    PackFile, PackIndex, PackIndexBuild, PackIndexProgress, PackInput, PackScan, PackScanBase,
+    PackWrite, PackWriteOptions, ScanLimits, fix_thin_pack,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -1014,8 +1014,10 @@ impl FileObjectDatabase {
     /// Unlike [`Self::install_raw_pack_from_reader_with_options`], this does not re-inflate
     /// every pack entry to rebuild the index. It validates the generated pack
     /// trailer and generated index against the writer's object ids, CRCs, and
-    /// offsets, then writes those bytes directly. Use the raw installer for
-    /// arbitrary pack bytes received from an untrusted transport.
+    /// offsets, then writes those bytes directly. A thin pack (one with a
+    /// ref-delta whose base is outside it) is completed from this database
+    /// first, so the stored pack is always self-contained. Use the raw
+    /// installer for arbitrary pack bytes received from an untrusted transport.
     pub fn install_written_pack(&self, pack: &PackWrite) -> Result<PackInstallResult> {
         self.install_written_pack_with_options(pack, RawPackInstallOptions::default())
     }
@@ -1036,6 +1038,14 @@ impl FileObjectDatabase {
             return Err(GitError::InvalidFormat(
                 "pack write index does not match generated entries".into(),
             ));
+        }
+        // Header-only scan: no entry is inflated for a self-contained pack.
+        let thin = PackScan::from_slice(&pack.pack, &parsed_index, ScanLimits::default())
+            .map_err(|err| GitError::InvalidFormat(err.to_string()))?
+            .entries()
+            .any(|entry| matches!(entry.base, Some(PackScanBase::External(_))));
+        if thin {
+            return self.install_pack_with_external_bases(&pack.pack, options);
         }
         self.install_generated_pack_unchecked(pack, options)
     }
@@ -1115,23 +1125,36 @@ impl FileObjectDatabase {
     {
         let mut pack = Vec::new();
         reader.read_to_end(&mut pack)?;
-        let fixed = fix_thin_pack(&pack, self.format, |oid| match self.read_object(oid) {
-            Ok(object) => Ok(Some((*object).clone())),
-            Err(GitError::NotFound(_)) => Ok(None),
-            Err(err) => Err(err),
+        self.install_pack_with_external_bases(&pack, RawPackInstallOptions::default())
+    }
+
+    /// The one thin-pack completion step: append every external ref-delta base
+    /// from this database with [`fix_thin_pack`], then store the completed
+    /// pack. Bases are read without replace refs, because a ref-delta names
+    /// the stored object, and `fix_thin_pack` checks each base's object id.
+    fn install_pack_with_external_bases(
+        &self,
+        pack: &[u8],
+        options: RawPackInstallOptions,
+    ) -> Result<PackInstallResult> {
+        let fixed = fix_thin_pack(pack, self.format, |oid| {
+            match self.read_object_without_replacement(oid) {
+                Ok(object) => Ok(Some((*object).clone())),
+                Err(GitError::NotFound(_)) => Ok(None),
+                Err(err) => Err(err),
+            }
         })?;
-        let pack = fixed.pack;
         let built = fixed.index;
         let pack_dir = self.objects_dir.join("pack");
         fs::create_dir_all(&pack_dir)?;
         let temp_pack_path = unique_temp_path(&pack_dir).with_extension("pack");
-        fs::write(&temp_pack_path, &pack)?;
+        fs::write(&temp_pack_path, &fixed.pack)?;
         let result = self.install_pack_file_from_temp(
             &temp_pack_path,
             built.pack_checksum,
             &built.index,
             built.entries.iter().map(|entry| entry.oid).collect(),
-            RawPackInstallOptions::default(),
+            options,
         );
         if result.is_err() {
             let _ = fs::remove_file(&temp_pack_path);

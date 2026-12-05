@@ -1834,6 +1834,8 @@ pub struct ReachablePackInstallOutcome {
 
 /// Build and install a filtered transfer pack, optionally considering objects
 /// from the client's negotiated have closure as external thin-pack bases.
+/// A thin transfer is completed by the destination before it is stored, so the
+/// installed pack never depends on objects outside it.
 /// Candidate selection is bounded per object type and deterministic so a large
 /// client repository cannot turn delta planning into an unbounded comparison.
 #[allow(clippy::too_many_arguments)]
@@ -1885,8 +1887,13 @@ where
     // ultimately explodes the transfer into loose objects.
     let unpack_loose = unpack_limit.is_some_and(|limit| objects.len() < limit);
     let inputs = pack_inputs(&objects);
-    let (thin_bases, preferred_thin_bases) =
-        select_reachable_pack_thin_bases(source, &objects, thin_base_candidates.object_ids)?;
+    let (thin_bases, preferred_thin_bases) = select_reachable_pack_thin_bases(
+        source,
+        destination,
+        &objects,
+        thin_base_candidates.object_ids,
+    )?;
+    let may_be_thin = !thin_bases.is_empty();
     let pack_dir = destination.objects_dir.join("pack");
     fs::create_dir_all(&pack_dir)?;
     let temp_pack_path = unique_temp_path(&pack_dir);
@@ -1916,6 +1923,22 @@ where
             fs::remove_file(&temp_pack_path)?;
             return Ok((None, delta_count));
         }
+        if may_be_thin {
+            // The wire pack may hold ref-deltas against client-owned bases.
+            // Install it through the written-pack path, which completes a thin
+            // pack from the destination before storing it.
+            let pack = PackWrite {
+                pack: fs::read(&temp_pack_path)?,
+                index: summary.index,
+                checksum: summary.checksum,
+                entries: summary.entries,
+                delta_count,
+            };
+            fs::remove_file(&temp_pack_path)?;
+            return destination
+                .install_written_pack_with_options(&pack, options)
+                .map(|install| (Some(install), delta_count));
+        }
         destination
             .install_pack_file_from_temp(
                 &temp_pack_path,
@@ -1942,6 +1965,7 @@ where
 /// have closure. Base bodies are decoded once per distinct reusable base.
 fn select_reachable_pack_thin_bases<R: ObjectReader>(
     source: &R,
+    destination: &FileObjectDatabase,
     objects: &[ReachablePackObject],
     candidate_ids: Option<&HashSet<ObjectId>>,
 ) -> Result<(
@@ -1965,6 +1989,12 @@ fn select_reachable_pack_thin_bases<R: ObjectReader>(
             continue;
         }
         if let std::collections::hash_map::Entry::Vacant(slot) = bases.entry(base_oid) {
+            // The have closure is computed on the source side. A shallow or
+            // partial client need not store every object in it, and the
+            // destination can only complete a thin pack from bases it holds.
+            if !destination.contains(&base_oid)? {
+                continue;
+            }
             slot.insert((*source.read_object(&base_oid)?).clone());
         }
         preferred.insert(entry.oid, base_oid);
@@ -2083,16 +2113,80 @@ mod thin_base_tests {
                 "thin delta should use the buried client-owned base"
             );
 
+            // The destination completed the thin transfer: the installed pack
+            // carries the client-owned base and resolves on its own.
+            assert!(
+                index.entries.iter().any(|entry| entry.oid == base_oid),
+                "installed pack must carry its ref-delta base"
+            );
+            let parsed = PackFile::parse(&pack, format).expect("installed pack is self-contained");
+            assert_eq!(parsed.entries.len(), 2);
+            fs::remove_file(
+                destination
+                    .loose()
+                    .object_path(&base_oid)
+                    .expect("loose base path"),
+            )
+            .expect("remove the client's loose base");
             destination.refresh_read_cache();
             assert_eq!(
                 destination
                     .read_object(&target_oid)
-                    .expect("read target through external pack base")
+                    .expect("read target from the completed pack alone")
                     .as_ref(),
                 &target
             );
             fs::remove_dir_all(root).expect("remove test repository");
         }
+    }
+
+    #[test]
+    fn reachable_transfer_skips_candidate_base_the_destination_lacks() {
+        // A shallow or partial client's have closure, computed on the source,
+        // can name a base the client never stored. The transfer must not plan
+        // a ref-delta against it, or the destination could not complete it.
+        let format = ObjectFormat::Sha1;
+        let root = unique_temp_path(&env::temp_dir());
+        let source = FileObjectDatabase::new(root.join("source/objects"), format);
+        let destination = FileObjectDatabase::new(root.join("destination/objects"), format);
+        let base = EncodedObject::new(ObjectType::Blob, vec![b'a'; 16_384]);
+        let mut target_body = base.body.clone();
+        target_body[8_192..8_256].fill(b'b');
+        let target = EncodedObject::new(ObjectType::Blob, target_body);
+        let base_oid = base.object_id(format).expect("base oid");
+        let target_oid = target.object_id(format).expect("target oid");
+        let source_pack = PackFile::write_packed_with_options(
+            &[base, target],
+            format,
+            &PackWriteOptions::new().with_reorder(false),
+        )
+        .expect("write source pack");
+        source
+            .install_pack(&source_pack)
+            .expect("install source pack");
+        let candidates = HashSet::from([base_oid]);
+
+        let result = build_and_install_reachable_pack_filtered_with_thin_bases(
+            &source,
+            &destination,
+            format,
+            [target_oid],
+            &HashSet::new(),
+            RawPackInstallOptions::default(),
+            None,
+            Some(1),
+            ReachablePackMissingPolicy::RequireComplete,
+            ReachablePackThinBaseCandidates::from_object_ids(&candidates),
+        )
+        .expect("transfer without a usable client base")
+        .install
+        .expect("installed pack");
+
+        let pack = fs::read(&result.pack_path).expect("read transfer pack");
+        let parsed = PackFile::parse(&pack, format).expect("installed pack is self-contained");
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(result.object_ids, vec![target_oid]);
+        fs::remove_dir_all(root).expect("remove test repository");
     }
 }
 

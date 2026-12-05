@@ -1915,6 +1915,36 @@ mod tests {
     }
 
     #[test]
+    fn written_thin_pack_is_completed_before_install() {
+        let root = temp_root("sley-file-odb-install-written-thin");
+        let git_dir = root.join(".git");
+        fs::create_dir_all(git_dir.join("objects")).expect("create object database");
+        let format = ObjectFormat::Sha1;
+        let db = FileObjectDatabase::from_git_dir(&git_dir, format);
+        let base = EncodedObject::new(ObjectType::Blob, vec![b'a'; 4096]);
+        let base_oid = db.write_object(base.clone()).expect("write external base");
+        let mut target = base.clone();
+        target.body[2048] = b'b';
+        let thin = PackFile::write_thin(
+            std::slice::from_ref(&target),
+            format,
+            HashMap::from([(base_oid, base)]),
+        )
+        .expect("write thin pack");
+        assert_eq!(thin.delta_count, 1);
+
+        let installed = db
+            .install_written_pack(&thin)
+            .expect("install written pack");
+        let installed_bytes = fs::read(&installed.pack_path).expect("read installed pack");
+        let parsed = PackFile::parse(&installed_bytes, format)
+            .expect("installed pack must resolve without the database");
+        assert_eq!(parsed.entries.len(), 2);
+        assert!(installed.object_ids.contains(&base_oid));
+        fs::remove_dir_all(root).expect("remove thin install fixture");
+    }
+
+    #[test]
     fn incoming_pack_quarantine_discards_rejected_and_promotes_accepted_objects() {
         let root = temp_root("sley-incoming-pack-quarantine");
         let git_dir = root.join("repo.git");
