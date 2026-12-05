@@ -3351,7 +3351,7 @@ fn prettify_pruned_ref(remote: &str, refname: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -3526,7 +3526,7 @@ mod tests {
         );
     }
 
-    fn default_options() -> FetchOptions {
+    pub(crate) fn default_options() -> FetchOptions {
         FetchOptions {
             policy: Default::default(),
             quiet: true,

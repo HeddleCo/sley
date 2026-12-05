@@ -2590,6 +2590,7 @@ mod tests {
     struct GitHttpBackendClient {
         executable: std::path::PathBuf,
         project_root: std::path::PathBuf,
+        server_config: Option<std::path::PathBuf>,
         posted: Mutex<Vec<Vec<u8>>>,
     }
 
@@ -2617,6 +2618,11 @@ mod tests {
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
+            if let Some(config) = &self.server_config {
+                command
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", config);
+            }
             if let Some(content_type) = content_type {
                 command.env("CONTENT_TYPE", content_type);
             }
@@ -2831,6 +2837,7 @@ mod tests {
         let client = GitHttpBackendClient {
             executable,
             project_root: repository.root.clone(),
+            server_config: None,
             posted: Mutex::new(Vec::new()),
         };
         let remote = parse_remote_url("http://example.test/repo.git").expect("remote");
@@ -2914,6 +2921,10 @@ mod tests {
             delayed_rounds.len()
         );
     }
+
+    #[cfg(unix)]
+    #[path = "thin_pack_tests.rs"]
+    mod thin_pack_tests;
 
     #[test]
     fn protocol_v2_fetch_command_request_includes_agent_object_format_and_deepen() {

@@ -2021,17 +2021,48 @@ mod tests {
 
         let pack_dir = git_dir.join("objects/pack");
         let left: Vec<_> = fs::read_dir(&pack_dir)
-            .map(|entries| {
-                entries
-                    .map(|entry| entry.expect("pack dir entry").file_name())
-                    .collect()
-            })
-            .unwrap_or_default();
+            .expect("read pack directory after failed install")
+            .map(|entry| entry.expect("pack dir entry").file_name())
+            .collect();
         assert!(
             left.is_empty(),
             "failed install left files behind: {left:?}"
         );
         fs::remove_dir_all(root).expect("remove thin install fixture");
+    }
+
+    #[test]
+    fn streamed_thin_pack_with_missing_base_leaves_no_promisor_pack() {
+        use crate::install::install_probe::{self, Probe};
+        let root = temp_root("sley-streamed-thin-missing-base");
+        let format = ObjectFormat::Sha1;
+        let source = FileObjectDatabase::from_git_dir(root.join("source.git"), format);
+        let thin = thin_written_pack(&source, format);
+        let git_dir = root.join("destination.git");
+        let destination =
+            FileObjectDatabase::from_git_dir(&git_dir, format).with_promisor_remote_present(true);
+
+        let (installed, probe) = install_probe::observe(Probe::default(), || {
+            destination.install_raw_pack_from_reader_with_progress(
+                &mut thin.pack.as_slice(),
+                RawPackInstallOptions {
+                    promisor: true,
+                    ..Default::default()
+                },
+                |_| {},
+            )
+        });
+        let error = installed.expect_err("cannot complete a pack without its delta base");
+        assert!(error.to_string().contains("unresolved"), "{error}");
+        assert_eq!(
+            fs::read_dir(git_dir.join("objects/pack"))
+                .expect("read pack directory after refusal")
+                .count(),
+            0,
+            "refusal leaves no pack, index, promisor sidecar or staging file"
+        );
+        fs::remove_dir_all(root).expect("remove thin install fixture");
+        assert_eq!(probe.thin_inputs, vec![thin.pack]);
     }
 
     #[test]
