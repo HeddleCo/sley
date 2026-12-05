@@ -3,7 +3,8 @@ use crate::fetch::tests::default_options;
 use crate::{FetchOptions, FetchRequest, FetchServices, FetchSource};
 use sley_formats::Bundle;
 use sley_fsck::{FsckConfigKind, FsckPolicy};
-use sley_odb::{ObjectWriter, install_bundle_pack};
+use sley_odb::ObjectWriter;
+use sley_protocol::{PktLineFrame, write_pkt_line_frame, write_pkt_line_payload};
 use std::fmt::Write;
 use std::fs;
 use std::net::TcpListener;
@@ -269,6 +270,10 @@ fn oracle(cwd: &Path) -> Command {
     git.current_dir(cwd)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "A U Thor")
+        .env("GIT_AUTHOR_EMAIL", "author@example.com")
+        .env("GIT_COMMITTER_NAME", "C O Mitter")
+        .env("GIT_COMMITTER_EMAIL", "committer@example.com")
         .env("GIT_NO_LAZY_FETCH", "1");
     git
 }
@@ -406,31 +411,149 @@ fn network_thin_pack_git_daemon_v2() {
 }
 
 #[test]
-fn network_thin_pack_range_bundle() {
+fn network_thin_pack_bundle_uri_prerequisites() {
     let fixture = ThinFetchFixture::new(ClientKind::Full);
-    let path = fixture.root.path().join("range.bundle");
+    let seed = fixture.root.path().join("seed");
+    let base = rev_parse(&seed, "main~1");
+    run_git(oracle(&seed), &["branch", "bundle-base", "main~1"]);
     run_git(
-        oracle(&fixture.root.path().join("seed")),
-        &[
-            "bundle",
-            "create",
-            path.to_str().expect("bundle path"),
-            "main~1..main",
-        ],
+        oracle(&seed),
+        &["bundle", "create", "base.bundle", "bundle-base"],
     );
-    let bundle = Bundle::parse_standalone(&fs::read(path).expect("read range bundle"))
-        .expect("parse bundle");
-    fixture.assert_external_base(&bundle.pack);
+    run_git(
+        oracle(&seed),
+        &["bundle", "create", "range.bundle", "main~1..main"],
+    );
+    let range = fs::read(seed.join("range.bundle")).expect("read range bundle");
+    let range_bundle = Bundle::parse_standalone(&range).expect("parse range bundle");
+    assert_eq!(range_bundle.prerequisites[0].oid, base);
+    fixture.assert_external_base(&range_bundle.pack);
 
-    let db = FileObjectDatabase::from_git_dir(fixture.client.join(".git"), FORMAT);
-    let result =
-        install_bundle_pack(&bundle, &db, &db).expect("install the completed range bundle");
-    assert_eq!(result.references[0].oid, fixture.tip);
     run_git(
-        oracle(&fixture.client),
-        &["update-ref", TRACKING, &fixture.tip.to_hex()],
+        oracle(fixture.root.path()),
+        &["init", "-q", "--bare", "bundles.git"],
     );
-    fixture.assert_installed(false);
+    let destination = fixture.root.path().join("bundles.git");
+    let db = FileObjectDatabase::from_git_dir(&destination, FORMAT);
+    assert!(
+        !db.contains(&base)
+            .expect("prerequisite lookup before prefetch")
+    );
+    assert!(
+        !db.contains(&fixture.base_blob)
+            .expect("delta base lookup before prefetch")
+    );
+    let client = BundleUriClient {
+        bundles: [
+            (RANGE_BUNDLE_URI, range),
+            (
+                BASE_BUNDLE_URI,
+                fs::read(seed.join("base.bundle")).expect("read base bundle"),
+            ),
+        ],
+        downloads: Mutex::new(Vec::new()),
+    };
+    let remote = parse_remote_url("http://example.test/repo.git").expect("HTTP remote");
+    let handshake = TransportHandshake {
+        protocol: ProtocolVersion::V2,
+        capabilities: vec![Capability {
+            name: "bundle-uri".into(),
+            value: None,
+        }],
+    };
+    let list = crate::http_remote_bundle_uri_list(
+        &client,
+        &remote,
+        &handshake,
+        &mut crate::NoCredentials,
+        None,
+    )
+    .expect("discover advertised bundles");
+    crate::prefetch_advertised_bundle_uris_with_client(&client, &destination, FORMAT, &list)
+        .expect("prefetch the advertised bundles");
+
+    assert_eq!(
+        *client.downloads.lock().expect("bundle downloads"),
+        [RANGE_BUNDLE_URI, BASE_BUNDLE_URI]
+    );
+    assert_eq!(
+        rev_parse(&destination, "refs/bundles/heads/bundle-base"),
+        base
+    );
+    let range_ref = "refs/bundles/heads/main";
+    assert_eq!(rev_parse(&destination, range_ref), fixture.tip);
+    let indexes: Vec<_> = fs::read_dir(destination.join("objects/pack"))
+        .expect("read installed bundle packs")
+        .map(|entry| entry.expect("pack directory entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "idx"))
+        .collect();
+    assert_eq!(indexes.len(), 2);
+    for index in indexes {
+        run_git(
+            oracle(&destination),
+            &["verify-pack", index.to_str().expect("index path")],
+        );
+    }
+    run_git(oracle(&destination), &["fsck", "--full"]);
+    eprintln!("range downloaded first; base and range refs installed; git fsck --full exit 0");
+}
+
+const RANGE_BUNDLE_URI: &str = "http://example.test/range.bundle";
+const BASE_BUNDLE_URI: &str = "http://example.test/base.bundle";
+
+struct BundleUriClient {
+    bundles: [(&'static str, Vec<u8>); 2],
+    downloads: Mutex<Vec<&'static str>>,
+}
+
+impl HttpClient for BundleUriClient {
+    fn get(&self, url: &str, _headers: &[(&str, &str)]) -> Result<HttpResponse> {
+        let (uri, bundle) = self
+            .bundles
+            .iter()
+            .find(|(uri, _)| *uri == url)
+            .unwrap_or_else(|| panic!("unexpected bundle request: {url}"));
+        self.downloads.lock().expect("bundle downloads").push(uri);
+        Ok(HttpResponse {
+            status: 200,
+            content_type: None,
+            content_length: Some(bundle.len() as u64),
+            content_range: None,
+            body: Box::new(std::io::Cursor::new(bundle.clone())),
+        })
+    }
+
+    fn post(
+        &self,
+        url: &str,
+        _content_type: &str,
+        _headers: &[(&str, &str)],
+        mut body: &[u8],
+    ) -> Result<HttpResponse> {
+        assert_eq!(url, "http://example.test/repo.git/git-upload-pack");
+        let request = read_protocol_v2_command_request(&mut body)?;
+        assert_eq!(request.command, "bundle-uri");
+        let mut response = Vec::new();
+        for line in [
+            "bundle.version=1".to_owned(),
+            "bundle.mode=all".to_owned(),
+            "bundle.heuristic=creationToken".to_owned(),
+            format!("bundle.base.uri={BASE_BUNDLE_URI}"),
+            "bundle.base.creationtoken=1".to_owned(),
+            format!("bundle.range.uri={RANGE_BUNDLE_URI}"),
+            "bundle.range.creationtoken=2".to_owned(),
+        ] {
+            write_pkt_line_payload(&mut response, line.as_bytes())?;
+        }
+        write_pkt_line_frame(&mut response, &PktLineFrame::Flush)?;
+        Ok(HttpResponse {
+            status: 200,
+            content_type: Some("application/x-git-upload-pack-result".into()),
+            content_length: Some(response.len() as u64),
+            content_range: None,
+            body: Box::new(std::io::Cursor::new(response)),
+        })
+    }
 }
 
 #[test]
