@@ -229,21 +229,19 @@ fn load_alias_stack(cli_session: &crate::session::CliSession) -> Result<sley_con
         Err(GitError::NotFound(_)) => None,
         Err(err) => return Err(crate::report_config_setup_error(err)),
     };
-    let common_git_dir = snapshot
-        .as_ref()
-        .map(|snapshot| snapshot.common_dir.clone());
+    let git_dir = snapshot.as_ref().map(|snapshot| snapshot.git_dir.clone());
     let branch = snapshot
         .as_ref()
         .and_then(|snapshot| snapshot.branch.clone());
-    let context = ConfigIncludeContext::new(common_git_dir.clone(), branch);
+    let context = ConfigIncludeContext::new(git_dir, branch);
     let mut stack = sley_config::ConfigStack::new();
     for (path, scope) in sley_config::default_config_layer_paths() {
         stack.push_file(&path, scope, true, &context)?;
     }
-    if let Some(common) = common_git_dir.as_ref() {
+    if let Some(snapshot) = snapshot.as_ref() {
         // Prefer a cwd-relative origin name (`.git/config`) so the missing-
         // value fatal matches git's `bad config line N in file .git/config`.
-        let local = alias_config_display_path(cwd, common.join("config"));
+        let local = alias_config_display_path(cwd, snapshot.common_dir.join("config"));
         stack.push_file(&local, sley_config::ConfigScope::Local, true, &context)?;
     }
     let parameters = injected_config_parameters()?;
