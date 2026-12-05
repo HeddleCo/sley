@@ -5,8 +5,8 @@ use sley_core::{
 use sley_formats::{Bundle, BundleReference};
 use sley_object::{EncodedObject, ObjectType};
 use sley_pack::{
-    PackFile, PackIndex, PackIndexBuild, PackIndexProgress, PackInput, PackWrite, PackWriteOptions,
-    fix_thin_pack,
+    PackFile, PackIndex, PackIndexBuild, PackIndexProgress, PackInput, PackScan, PackScanBase,
+    PackWrite, PackWriteOptions, ScanLimits, fix_thin_pack,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -1014,8 +1014,10 @@ impl FileObjectDatabase {
     /// Unlike [`Self::install_raw_pack_from_reader_with_options`], this does not re-inflate
     /// every pack entry to rebuild the index. It validates the generated pack
     /// trailer and generated index against the writer's object ids, CRCs, and
-    /// offsets, then writes those bytes directly. Use the raw installer for
-    /// arbitrary pack bytes received from an untrusted transport.
+    /// offsets, then writes those bytes directly. A thin pack (one with a
+    /// ref-delta whose base is outside it) is completed from this database
+    /// first, so the stored pack is always self-contained. Use the raw
+    /// installer for arbitrary pack bytes received from an untrusted transport.
     pub fn install_written_pack(&self, pack: &PackWrite) -> Result<PackInstallResult> {
         self.install_written_pack_with_options(pack, RawPackInstallOptions::default())
     }
@@ -1037,6 +1039,14 @@ impl FileObjectDatabase {
                 "pack write index does not match generated entries".into(),
             ));
         }
+        // Header-only scan: no entry is inflated for a self-contained pack.
+        let thin = PackScan::from_slice(&pack.pack, &parsed_index, ScanLimits::default())
+            .map_err(|err| GitError::InvalidFormat(err.to_string()))?
+            .entries()
+            .any(|entry| matches!(entry.base, Some(PackScanBase::External(_))));
+        if thin {
+            return self.install_pack_with_external_bases(&pack.pack, options);
+        }
         self.install_generated_pack_unchecked(pack, options)
     }
 
@@ -1045,14 +1055,34 @@ impl FileObjectDatabase {
         pack: &PackWrite,
         options: RawPackInstallOptions,
     ) -> Result<PackInstallResult> {
+        self.install_pack_bytes(
+            &pack.pack,
+            &pack.index,
+            pack.checksum,
+            pack.entries.iter().map(|entry| entry.oid).collect(),
+            options,
+        )
+    }
+
+    /// Store an in-memory pack and its index under their final names. Each
+    /// component is written to staging, synced, then renamed by
+    /// [`write_pack_component`], which removes its staging file on any error.
+    fn install_pack_bytes(
+        &self,
+        pack: &[u8],
+        index: &[u8],
+        pack_checksum: ObjectId,
+        object_ids: Vec<ObjectId>,
+        options: RawPackInstallOptions,
+    ) -> Result<PackInstallResult> {
         let pack_dir = self.objects_dir.join("pack");
         fs::create_dir_all(&pack_dir)?;
-        let pack_name = format!("pack-{}", pack.checksum.to_hex());
+        let pack_name = format!("pack-{}", pack_checksum.to_hex());
         let pack_path = pack_dir.join(format!("{pack_name}.pack"));
         let index_path = pack_dir.join(format!("{pack_name}.idx"));
         if !pack_path.exists() || !index_path.exists() {
-            write_pack_component(&pack_path, &pack.pack)?;
-            write_pack_component(&index_path, &pack.index)?;
+            write_pack_component(&pack_path, pack)?;
+            write_pack_component(&index_path, index)?;
         }
         let promisor_path = write_promisor_pack_sidecar(&pack_dir, &pack_name, options.promisor)?;
         Ok(PackInstallResult {
@@ -1060,7 +1090,7 @@ impl FileObjectDatabase {
             pack_path,
             index_path,
             promisor_path,
-            object_ids: pack.entries.iter().map(|entry| entry.oid).collect(),
+            object_ids,
         })
     }
 
@@ -1115,28 +1145,35 @@ impl FileObjectDatabase {
     {
         let mut pack = Vec::new();
         reader.read_to_end(&mut pack)?;
-        let fixed = fix_thin_pack(&pack, self.format, |oid| match self.read_object(oid) {
-            Ok(object) => Ok(Some((*object).clone())),
-            Err(GitError::NotFound(_)) => Ok(None),
-            Err(err) => Err(err),
+        self.install_pack_with_external_bases(&pack, RawPackInstallOptions::default())
+    }
+
+    /// The one thin-pack completion step: append every external ref-delta base
+    /// from this database with [`fix_thin_pack`], then store the completed
+    /// pack. Bases are read without replace refs, because a ref-delta names
+    /// the stored object, and `fix_thin_pack` checks each base's object id.
+    fn install_pack_with_external_bases(
+        &self,
+        pack: &[u8],
+        options: RawPackInstallOptions,
+    ) -> Result<PackInstallResult> {
+        #[cfg(test)]
+        install_probe::with(|probe| probe.thin_inputs.push(pack.to_vec()));
+        let fixed = fix_thin_pack(pack, self.format, |oid| {
+            match self.read_object_without_replacement(oid) {
+                Ok(object) => Ok(Some((*object).clone())),
+                Err(GitError::NotFound(_)) => Ok(None),
+                Err(err) => Err(err),
+            }
         })?;
-        let pack = fixed.pack;
         let built = fixed.index;
-        let pack_dir = self.objects_dir.join("pack");
-        fs::create_dir_all(&pack_dir)?;
-        let temp_pack_path = unique_temp_path(&pack_dir).with_extension("pack");
-        fs::write(&temp_pack_path, &pack)?;
-        let result = self.install_pack_file_from_temp(
-            &temp_pack_path,
-            built.pack_checksum,
+        self.install_pack_bytes(
+            &fixed.pack,
             &built.index,
+            built.pack_checksum,
             built.entries.iter().map(|entry| entry.oid).collect(),
-            RawPackInstallOptions::default(),
-        );
-        if result.is_err() {
-            let _ = fs::remove_file(&temp_pack_path);
-        }
-        result
+            options,
+        )
     }
 
     pub fn begin_raw_pack_install(
@@ -1640,8 +1677,12 @@ pub(crate) fn write_pack_component(path: &Path, bytes: &[u8]) -> Result<()> {
             let _profile_span = sley_core::fetch_profile::Span::enter(
                 sley_core::fetch_profile::Stage::ObjectStoreWrite,
             );
+            #[cfg(test)]
+            install_probe::partial_write_failure(path, &mut file, bytes)?;
             file.write_all(bytes)?;
             file.sync_all()?;
+            #[cfg(test)]
+            install_probe::record(install_probe::Event::Synced(temp_path.clone()));
             #[cfg(feature = "fetch-profile")]
             {
                 sley_core::fetch_profile::add_count(
@@ -1656,7 +1697,14 @@ pub(crate) fn write_pack_component(path: &Path, bytes: &[u8]) -> Result<()> {
             }
         }
         match fs::rename(&temp_path, path) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                #[cfg(test)]
+                install_probe::record(install_probe::Event::Renamed {
+                    from: temp_path.clone(),
+                    to: path.to_path_buf(),
+                });
+                Ok(())
+            }
             Err(_) if path.exists() => {
                 let _ = fs::remove_file(&temp_path);
                 Ok(())
@@ -1668,6 +1716,71 @@ pub(crate) fn write_pack_component(path: &Path, bytes: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&temp_path);
     }
     write_result
+}
+
+/// Test-only observation of pack installation on the calling thread: which
+/// staging files were synced and renamed, the thin transfer handed to
+/// completion, and an injected partial write of a `.pack` component.
+#[cfg(test)]
+pub(crate) mod install_probe {
+    use sley_core::{GitError, Result};
+    use std::cell::RefCell;
+    use std::fs::File;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum Event {
+        Synced(PathBuf),
+        Renamed { from: PathBuf, to: PathBuf },
+    }
+
+    #[derive(Debug, Default)]
+    pub(crate) struct Probe {
+        pub(crate) events: Vec<Event>,
+        pub(crate) thin_inputs: Vec<Vec<u8>>,
+        /// Write this many bytes of the next `.pack` component, then fail.
+        pub(crate) fail_pack_write_after: Option<usize>,
+    }
+
+    thread_local! {
+        static PROBE: RefCell<Option<Probe>> = const { RefCell::new(None) };
+    }
+
+    /// Run `f` with `probe` installed on this thread and return what it saw.
+    pub(crate) fn observe<T>(probe: Probe, f: impl FnOnce() -> T) -> (T, Probe) {
+        PROBE.with(|slot| *slot.borrow_mut() = Some(probe));
+        let value = f();
+        let probe = PROBE
+            .with(|slot| slot.borrow_mut().take())
+            .unwrap_or_default();
+        (value, probe)
+    }
+
+    pub(crate) fn with(f: impl FnOnce(&mut Probe)) {
+        PROBE.with(|slot| {
+            if let Some(probe) = slot.borrow_mut().as_mut() {
+                f(probe);
+            }
+        });
+    }
+
+    pub(crate) fn record(event: Event) {
+        with(|probe| probe.events.push(event));
+    }
+
+    pub(crate) fn partial_write_failure(path: &Path, file: &mut File, bytes: &[u8]) -> Result<()> {
+        if path.extension().is_none_or(|ext| ext != "pack") {
+            return Ok(());
+        }
+        let mut fail_after = None;
+        with(|probe| fail_after = probe.fail_pack_write_after.take());
+        let Some(len) = fail_after else {
+            return Ok(());
+        };
+        file.write_all(&bytes[..len.min(bytes.len())])?;
+        Err(GitError::Command("injected pack write failure".into()))
+    }
 }
 
 /// Write a mutable pack sidecar through a completed temporary file, replacing

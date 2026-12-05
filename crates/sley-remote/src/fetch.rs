@@ -3826,6 +3826,132 @@ mod tests {
         assert!(fetch_head.contains("origin"));
     }
 
+    #[test]
+    fn local_bitmap_fetch_installs_self_contained_pack() {
+        let root = tempfile::tempdir().expect("create test directory");
+        let remote = root.path().join("remote");
+        let local = root.path().join("local");
+        let oracle = std::env::var_os("SLEY_TEST_GIT").unwrap_or_else(|| "git".into());
+        let git = |dir: &Path, args: &[&str]| {
+            std::process::Command::new(&oracle)
+                .current_dir(dir)
+                .env_remove("GIT_CONFIG")
+                .env_remove("GIT_CONFIG_PARAMETERS")
+                .env(
+                    "GIT_CONFIG_GLOBAL",
+                    if cfg!(windows) { "NUL" } else { "/dev/null" },
+                )
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_COUNT", "0")
+                .args([
+                    "-c",
+                    "user.name=Test User",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(args)
+                .output()
+                .expect("run oracle git")
+        };
+        let require_success = |args: &[&str], output: &std::process::Output| {
+            assert!(
+                output.status.success(),
+                "git {args:?} exited {}\n{}{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let run = |dir: &Path, args: &[&str]| {
+            let output = git(dir, args);
+            require_success(args, &output);
+            String::from_utf8(output.stdout).expect("git stdout")
+        };
+
+        run(
+            root.path(),
+            &["init", "--object-format=sha1", "-b", "main", "remote"],
+        );
+        let base_body: String = (0..4096)
+            .map(|line| format!("test line {line:04}\n"))
+            .collect();
+        fs::write(remote.join("blob"), &base_body).expect("write base blob");
+        run(&remote, &["add", "blob"]);
+        run(&remote, &["commit", "-m", "base"]);
+        run(root.path(), &["clone", "--no-hardlinks", "remote", "local"]);
+        let base_oid = run(&remote, &["rev-parse", "HEAD:blob"]);
+        let target_body = &base_body[..base_body.len() / 2];
+        fs::write(remote.join("blob"), target_body).expect("write target blob");
+        run(&remote, &["commit", "-am", "target"]);
+        run(&remote, &["repack", "-adb"]);
+
+        let git_dir = remote.join(".git");
+        assert!(
+            fs::read_dir(git_dir.join("objects/pack"))
+                .expect("list source packs")
+                .any(|entry| entry
+                    .expect("source pack entry")
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == "bitmap"))
+        );
+        let target_oid = run(&remote, &["rev-parse", "HEAD:blob"]);
+        let format = ObjectFormat::Sha1;
+        let base_oid = ObjectId::from_hex(format, base_oid.trim()).expect("base oid");
+        let target_oid = ObjectId::from_hex(format, target_oid.trim()).expect("target oid");
+        let remote_db = FileObjectDatabase::from_git_dir(&git_dir, format);
+        assert_eq!(
+            remote_db
+                .reusable_delta_base(&target_oid)
+                .expect("source delta metadata"),
+            Some(base_oid)
+        );
+
+        let local_git_dir = local.join(".git");
+        fetch(
+            FetchRequest {
+                git_dir: &local_git_dir,
+                format,
+                config: &GitConfig::parse(b"[fetch]\n\tunpackLimit = 0\n").expect("fetch config"),
+                remote_name: "origin",
+                source: &FetchSource::Local {
+                    git_dir: git_dir.clone(),
+                    common_git_dir: git_dir,
+                },
+                refspecs: &["refs/heads/main:refs/remotes/origin/main".into()],
+                options: &default_options(),
+                validation: None,
+            },
+            FetchServices {
+                credentials: &mut NoCredentials,
+                progress: &mut SilentProgress,
+                ref_hook: None,
+                cancel: sley_core::CancelFlag::never(),
+            },
+        )
+        .expect("fetch from bitmap source");
+
+        let pack_dir = local_git_dir.join("objects/pack");
+        let indexes: Vec<_> = fs::read_dir(pack_dir)
+            .expect("list client packs")
+            .map(|entry| entry.expect("client pack entry").path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "idx"))
+            .collect();
+        assert_eq!(indexes.len(), 1, "one fetch pack");
+        let index = indexes[0].to_str().expect("UTF-8 index path");
+        let fsck = git(&local, &["fsck", "--no-dangling"]);
+        let verify = git(&local, &["verify-pack", "-v", index]);
+        assert!(
+            fsck.status.success() && verify.status.success(),
+            "git fsck exited {}\n{}git verify-pack exited {}\n{}{}",
+            fsck.status,
+            String::from_utf8_lossy(&fsck.stderr),
+            verify.status,
+            String::from_utf8_lossy(&verify.stdout),
+            String::from_utf8_lossy(&verify.stderr)
+        );
+    }
+
     /// An [`HttpClient`] test double that records how many times it was dialed and
     /// serves a fixed smart-HTTP `info/refs` advertisement. Standing in for a
     /// host's SSRF-guarding client, it proves the fetch/clone HTTP path routes the
