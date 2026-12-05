@@ -1212,7 +1212,7 @@ mod tests {
         );
     }
 
-    fn crossed_entry_header(kind: u8, mut size: usize, out: &mut Vec<u8>) {
+    fn pack_entry_header(kind: u8, mut size: usize, out: &mut Vec<u8>) {
         let mut byte = (kind << 4) | (size & 0x0f) as u8;
         size >>= 4;
         while size != 0 {
@@ -1253,13 +1253,13 @@ mod tests {
             let start = pack.len();
             match delta {
                 None => {
-                    crossed_entry_header(3, *size, &mut pack);
+                    pack_entry_header(3, *size, &mut pack);
                     pack.extend_from_slice(&[0xff; 12]);
                 }
                 Some((base, body)) => {
                     let mut instructions = vec![*size as u8, body.len() as u8, body.len() as u8];
                     instructions.extend_from_slice(body);
-                    crossed_entry_header(6, instructions.len(), &mut pack);
+                    pack_entry_header(6, instructions.len(), &mut pack);
                     pack.extend(crossed_ofs_distance(offset - offsets[*base]));
                     let mut zlib = ZlibEncoder::new(Vec::new(), Compression::default());
                     zlib.write_all(&instructions)
@@ -1351,7 +1351,7 @@ mod tests {
             pack.extend_from_slice(&1u32.to_be_bytes());
             let offset = pack.len() as u64;
             let instructions = b"\x10\x10\x10good loose copy\n";
-            crossed_entry_header(6, instructions.len(), &mut pack);
+            pack_entry_header(6, instructions.len(), &mut pack);
             pack.extend(crossed_ofs_distance(0));
             let mut zlib = ZlibEncoder::new(Vec::new(), Compression::default());
             zlib.write_all(instructions)
@@ -1944,8 +1944,132 @@ mod tests {
         fs::remove_dir_all(root).expect("remove thin install fixture");
     }
 
-    /// A thin written pack, its external base already stored in `db`.
-    fn thin_written_pack(db: &FileObjectDatabase, format: ObjectFormat) -> sley_pack::PackWrite {
+    #[test]
+    fn streamed_thin_pack_completes_with_synthesized_empty_tree() {
+        use std::process::{Command, Stdio};
+
+        let root = temp_root("sley-streamed-thin-empty-tree");
+        fs::create_dir(&root).expect("create thin-pack fixture");
+        let git = |repo: &Path| {
+            let mut command = Command::new("git");
+            command
+                .current_dir(&root)
+                .arg("--git-dir")
+                .arg(repo)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null");
+            command
+        };
+        let format = ObjectFormat::Sha1;
+        let empty_tree_oid = ObjectId::from_hex(format, "4b825dc642cb6eb9a060e54bf8d69288fbee4904")
+            .expect("canonical empty-tree OID");
+        let blob = EncodedObject::new(ObjectType::Blob, b"test\n".to_vec());
+        let mut tree_body = b"100644 a\0".to_vec();
+        tree_body.extend_from_slice(blob.object_id(format).expect("blob OID").as_bytes());
+        let target = EncodedObject::new(ObjectType::Tree, tree_body);
+        // A zero-byte base, the target length, and one literal insert of the tree.
+        let size = u8::try_from(target.body.len()).expect("small tree");
+        let mut delta = vec![0, size, size];
+        delta.extend_from_slice(&target.body);
+
+        let mut thin = b"PACK".to_vec();
+        thin.extend_from_slice(&2u32.to_be_bytes());
+        thin.extend_from_slice(&2u32.to_be_bytes());
+        pack_entry_header(7, delta.len(), &mut thin); // REF_DELTA
+        thin.extend_from_slice(empty_tree_oid.as_bytes());
+        let mut zlib = ZlibEncoder::new(&mut thin, Compression::default());
+        zlib.write_all(&delta).expect("compress tree delta");
+        zlib.finish().expect("finish tree delta");
+        pack_entry_header(3, blob.body.len(), &mut thin); // OBJ_BLOB
+        let mut zlib = ZlibEncoder::new(&mut thin, Compression::default());
+        zlib.write_all(&blob.body)
+            .expect("compress referenced blob");
+        zlib.finish().expect("finish referenced blob");
+        let checksum = sley_core::digest_bytes(format, &thin).expect("thin pack checksum");
+        thin.extend_from_slice(checksum.as_bytes());
+        assert!(PackFile::parse(&thin, format).is_err());
+
+        let sley_repo = Path::new("sley.git");
+        let git_repo = Path::new("oracle.git");
+        for repo in [sley_repo, git_repo] {
+            assert!(
+                git(repo)
+                    .args([
+                        "init",
+                        "--bare",
+                        "-q",
+                        "--object-format=sha1",
+                        "--template="
+                    ])
+                    .status()
+                    .expect("initialize empty repository")
+                    .success()
+            );
+        }
+        let db = FileObjectDatabase::from_git_dir(root.join(sley_repo), format);
+        assert!(
+            !db.loose()
+                .object_path(&empty_tree_oid)
+                .expect("empty-tree loose path")
+                .exists()
+        );
+        assert_eq!(
+            fs::read_dir(root.join(sley_repo).join("objects/pack"))
+                .expect("initial pack directory")
+                .count(),
+            0
+        );
+
+        let installed = db
+            .install_raw_pack_from_reader_with_progress(
+                &mut thin.as_slice(),
+                RawPackInstallOptions::default(),
+                |_| {},
+            )
+            .expect("complete REF_DELTA with synthesized empty tree");
+        let packed = PackFile::parse(&fs::read(installed.pack_path).expect("read pack"), format)
+            .expect("completed pack resolves by itself");
+        let [tree, _, base] = packed.entries.as_slice() else {
+            panic!("expected two input objects and one appended base");
+        };
+        assert_eq!(tree.object, target);
+        assert_eq!(base.object, EncodedObject::new(ObjectType::Tree, vec![]));
+        assert_eq!(
+            base.object.object_id(format).expect("rehash base"),
+            empty_tree_oid
+        );
+        eprintln!("Sley completed the pack and the appended tree rehashed to {empty_tree_oid}");
+
+        let thin_path = root.join("thin.pack");
+        fs::write(&thin_path, thin).expect("save identical input for Git");
+        let oracle = git(git_repo)
+            .args(["index-pack", "--stdin", "--fix-thin"])
+            .stdin(Stdio::from(
+                fs::File::open(thin_path).expect("open thin pack"),
+            ))
+            .output()
+            .expect("run Git index-pack oracle");
+        assert!(oracle.status.success(), "{oracle:?}");
+        eprintln!(
+            "git index-pack --stdin --fix-thin: {}",
+            String::from_utf8_lossy(&oracle.stdout).trim_end()
+        );
+        for repo in [sley_repo, git_repo] {
+            let fsck = git(repo)
+                .args(["fsck", "--full"])
+                .output()
+                .expect("git fsck");
+            assert!(fsck.status.success(), "{fsck:?}");
+            eprintln!("git --git-dir {} fsck --full: exit 0", repo.display());
+        }
+        fs::remove_dir_all(root).expect("remove empty-tree fixture");
+    }
+
+    /// A thin written pack and its external base OID. The base is stored in `db`.
+    fn thin_written_pack(
+        db: &FileObjectDatabase,
+        format: ObjectFormat,
+    ) -> (sley_pack::PackWrite, ObjectId) {
         let base = EncodedObject::new(ObjectType::Blob, vec![b'a'; 4096]);
         let base_oid = db.write_object(base.clone()).expect("write external base");
         let mut target = base.clone();
@@ -1957,7 +2081,7 @@ mod tests {
         )
         .expect("write thin pack");
         assert_eq!(thin.delta_count, 1);
-        thin
+        (thin, base_oid)
     }
 
     #[test]
@@ -1967,7 +2091,7 @@ mod tests {
         let git_dir = root.join(".git");
         let format = ObjectFormat::Sha1;
         let db = FileObjectDatabase::from_git_dir(&git_dir, format);
-        let thin = thin_written_pack(&db, format);
+        let (thin, _) = thin_written_pack(&db, format);
 
         let (installed, probe) =
             install_probe::observe(Probe::default(), || db.install_written_pack(&thin));
@@ -2006,7 +2130,7 @@ mod tests {
         let git_dir = root.join(".git");
         let format = ObjectFormat::Sha1;
         let db = FileObjectDatabase::from_git_dir(&git_dir, format);
-        let thin = thin_written_pack(&db, format);
+        let (thin, _) = thin_written_pack(&db, format);
 
         let probe = Probe {
             fail_pack_write_after: Some(64),
@@ -2021,17 +2145,83 @@ mod tests {
 
         let pack_dir = git_dir.join("objects/pack");
         let left: Vec<_> = fs::read_dir(&pack_dir)
-            .map(|entries| {
-                entries
-                    .map(|entry| entry.expect("pack dir entry").file_name())
-                    .collect()
-            })
-            .unwrap_or_default();
+            .expect("read pack directory after failed install")
+            .map(|entry| entry.expect("pack dir entry").file_name())
+            .collect();
         assert!(
             left.is_empty(),
             "failed install left files behind: {left:?}"
         );
         fs::remove_dir_all(root).expect("remove thin install fixture");
+    }
+
+    #[test]
+    fn streamed_thin_pack_with_promised_missing_base_leaves_no_promisor_pack() {
+        use crate::install::install_probe::{self, Probe};
+        let root = temp_root("sley-streamed-thin-missing-base");
+        let format = ObjectFormat::Sha1;
+        let source = FileObjectDatabase::from_git_dir(root.join("source.git"), format);
+        let (thin, base_oid) = thin_written_pack(&source, format);
+        let git_dir = root.join("destination.git");
+        let alternate = root.join("promisor-objects");
+        let tree = Tree {
+            entries: vec![TreeEntry {
+                mode: 0o100644,
+                name: BString::from("promised"),
+                oid: base_oid,
+            }],
+        };
+        let promise = PackFile::write_undeltified(
+            &[EncodedObject::new(ObjectType::Tree, tree.write())],
+            format,
+        )
+        .expect("pack the tree that references the absent blob");
+        FileObjectDatabase::new(&alternate, format)
+            .install_pack_with_options(
+                &promise,
+                RawPackInstallOptions {
+                    promisor: true,
+                    ..Default::default()
+                },
+            )
+            .expect("seed the alternate with a promisor pack");
+        let info_dir = git_dir.join("objects/info");
+        fs::create_dir_all(&info_dir).expect("create destination object metadata directory");
+        fs::write(
+            info_dir.join("alternates"),
+            format!("{}\n", alternate.display()),
+        )
+        .expect("register the promisor alternate");
+        let destination =
+            FileObjectDatabase::from_git_dir(&git_dir, format).with_promisor_remote_present(true);
+        assert!(destination.is_promised_object(&base_oid));
+        assert!(!destination.contains(&base_oid).expect("base lookup"));
+
+        let (installed, probe) = install_probe::observe(Probe::default(), || {
+            destination.install_raw_pack_from_reader_with_progress(
+                &mut thin.pack.as_slice(),
+                RawPackInstallOptions {
+                    promisor: true,
+                    ..Default::default()
+                },
+                |_| {},
+            )
+        });
+        let error = installed.expect_err("cannot complete a pack without its delta base");
+        assert!(error.to_string().contains("unresolved"), "{error}");
+        assert_eq!(
+            fs::read_dir(git_dir.join("objects/pack"))
+                .expect("read pack directory after refusal")
+                .count(),
+            0,
+            "refusal leaves no pack, index, promisor sidecar or staging file"
+        );
+        fs::remove_dir_all(root).expect("remove thin install fixture");
+        eprintln!("promised base {base_oid}: {error}; destination pack directory is empty");
+        assert!(
+            probe.thin_inputs == [thin.pack],
+            "refusal and empty pack directory must follow a thin-completion attempt"
+        );
     }
 
     #[test]

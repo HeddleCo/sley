@@ -770,7 +770,11 @@ where
 {
     verify_bundle_prerequisites(bundle, prerequisite_reader)?;
     let mut reader = bundle.pack.as_slice();
-    let install = destination.install_raw_pack_from_reader(&mut reader)?;
+    let install = destination.install_raw_pack_from_reader_with_progress(
+        &mut reader,
+        RawPackInstallOptions::default(),
+        |_| {},
+    )?;
     Ok(BundleUnbundleResult {
         written_objects: install.object_ids,
         references: bundle.references.clone(),
@@ -1045,7 +1049,7 @@ impl FileObjectDatabase {
             .entries()
             .any(|entry| matches!(entry.base, Some(PackScanBase::External(_))));
         if thin {
-            return self.install_pack_with_external_bases(&pack.pack, options);
+            return self.install_pack_with_external_bases(&pack.pack, options, CancelFlag::never());
         }
         self.install_generated_pack_unchecked(pack, options)
     }
@@ -1145,7 +1149,11 @@ impl FileObjectDatabase {
     {
         let mut pack = Vec::new();
         reader.read_to_end(&mut pack)?;
-        self.install_pack_with_external_bases(&pack, RawPackInstallOptions::default())
+        self.install_pack_with_external_bases(
+            &pack,
+            RawPackInstallOptions::default(),
+            CancelFlag::never(),
+        )
     }
 
     /// The one thin-pack completion step: append every external ref-delta base
@@ -1156,16 +1164,20 @@ impl FileObjectDatabase {
         &self,
         pack: &[u8],
         options: RawPackInstallOptions,
+        cancel: CancelFlag<'_>,
     ) -> Result<PackInstallResult> {
+        cancel.check()?;
         #[cfg(test)]
         install_probe::with(|probe| probe.thin_inputs.push(pack.to_vec()));
         let fixed = fix_thin_pack(pack, self.format, |oid| {
+            cancel.check()?;
             match self.read_object_without_replacement(oid) {
                 Ok(object) => Ok(Some((*object).clone())),
                 Err(GitError::NotFound(_)) => Ok(None),
                 Err(err) => Err(err),
             }
         })?;
+        cancel.check()?;
         let built = fixed.index;
         self.install_pack_bytes(
             &fixed.pack,
@@ -1227,6 +1239,7 @@ impl FileObjectDatabase {
         })
     }
 
+    /// Install a self-contained pack stream.
     pub fn install_raw_pack_from_reader_with_options<R>(
         &self,
         reader: &mut R,
@@ -1235,17 +1248,11 @@ impl FileObjectDatabase {
     where
         R: Read,
     {
-        self.install_raw_pack_from_reader_with_progress(reader, options, |_| {})
+        self.install_raw_pack_stream(reader, options, CancelFlag::never(), |_| {}, false)
     }
 
-    /// [`install_raw_pack_from_reader_with_options`] that reports receipt and
-    /// indexing progress. The callback advances while the bounded spool drains
-    /// `reader`, then while the immutable mapped pack is indexed.
-    ///
-    /// Delegates to [`Self::install_raw_pack_from_reader_with_progress_and_cancel`]
-    /// with a never-cancel flag.
-    ///
-    /// [`install_raw_pack_from_reader_with_options`]: FileObjectDatabase::install_raw_pack_from_reader_with_options
+    /// Install a fetch or bundle pack while reporting receipt and indexing
+    /// progress. External ref-delta bases can be read from this database.
     pub fn install_raw_pack_from_reader_with_progress<R, F>(
         &self,
         reader: &mut R,
@@ -1264,18 +1271,31 @@ impl FileObjectDatabase {
         )
     }
 
-    /// Install a raw pack stream with cooperative cancellation and progress.
-    ///
-    /// Polls `cancel` between parallel indexing jobs and while receiving into
-    /// the bounded spool, so a trip during either stage aborts promptly.
-    /// On any failure — including [`GitError::Cancelled`] — the temporary pack
-    /// staging file under `objects/pack` is removed.
+    /// Install a fetch or bundle pack with cooperative cancellation and progress.
+    /// Thin packs are completed from existing objects before publication.
+    /// Polls `cancel` during receipt and parallel indexing, and around thin-pack
+    /// completion. The temporary input pack is removed on failure.
     pub fn install_raw_pack_from_reader_with_progress_and_cancel<R, F>(
         &self,
         reader: &mut R,
         options: RawPackInstallOptions,
         cancel: CancelFlag<'_>,
         progress: F,
+    ) -> Result<PackInstallResult>
+    where
+        R: Read,
+        F: FnMut(PackInstallProgress),
+    {
+        self.install_raw_pack_stream(reader, options, cancel, progress, true)
+    }
+
+    fn install_raw_pack_stream<R, F>(
+        &self,
+        reader: &mut R,
+        options: RawPackInstallOptions,
+        cancel: CancelFlag<'_>,
+        mut progress: F,
+        complete_thin: bool,
     ) -> Result<PackInstallResult>
     where
         R: Read,
@@ -1293,16 +1313,19 @@ impl FileObjectDatabase {
                 .write(true)
                 .create_new(true)
                 .open(&temp_pack_path)?;
-            let mut progress = progress;
             let receive =
                 receive_pack_to_file(reader, file, options.max_input_size, cancel, &mut progress)
                     .map_err(map_install_cancel_error)?;
             let built = {
                 let mapped = sley_mmap::MappedFile::open_pack(&temp_pack_path)?;
-                PackIndex::write_v2_for_pack_with_options(
+                let mut needs_external_bases = false;
+                let built = PackIndex::write_v2_for_pack_with_options(
                     mapped.as_bytes(),
                     self.format,
-                    |_| Ok(None),
+                    |_| {
+                        needs_external_bases = true;
+                        Ok(None)
+                    },
                     sley_pack::PackIndexOptions::default(),
                     cancel,
                     |indexed: PackIndexProgress| {
@@ -1312,7 +1335,15 @@ impl FileObjectDatabase {
                             total_objects: indexed.total_objects,
                         });
                     },
-                )?
+                );
+                if built.is_err() && complete_thin && needs_external_bases {
+                    let installed =
+                        self.install_pack_with_external_bases(mapped.as_bytes(), options, cancel);
+                    drop(mapped);
+                    let _ = fs::remove_file(&temp_pack_path);
+                    return installed;
+                }
+                built?
             };
 
             self.install_pack_file_from_temp(
