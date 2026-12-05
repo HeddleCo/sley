@@ -1944,6 +1944,96 @@ mod tests {
         fs::remove_dir_all(root).expect("remove thin install fixture");
     }
 
+    /// A thin written pack, its external base already stored in `db`.
+    fn thin_written_pack(db: &FileObjectDatabase, format: ObjectFormat) -> sley_pack::PackWrite {
+        let base = EncodedObject::new(ObjectType::Blob, vec![b'a'; 4096]);
+        let base_oid = db.write_object(base.clone()).expect("write external base");
+        let mut target = base.clone();
+        target.body[2048] = b'b';
+        let thin = PackFile::write_thin(
+            std::slice::from_ref(&target),
+            format,
+            HashMap::from([(base_oid, base)]),
+        )
+        .expect("write thin pack");
+        assert_eq!(thin.delta_count, 1);
+        thin
+    }
+
+    #[test]
+    fn completed_thin_pack_is_synced_in_staging_before_rename() {
+        use crate::install::install_probe::{self, Event, Probe};
+        let root = temp_root("sley-file-odb-thin-durable");
+        let git_dir = root.join(".git");
+        let format = ObjectFormat::Sha1;
+        let db = FileObjectDatabase::from_git_dir(&git_dir, format);
+        let thin = thin_written_pack(&db, format);
+
+        let (installed, probe) =
+            install_probe::observe(Probe::default(), || db.install_written_pack(&thin));
+        let installed = installed.expect("install written thin pack");
+
+        let staging = probe
+            .events
+            .iter()
+            .find_map(|event| match event {
+                Event::Renamed { from, to } if *to == installed.pack_path => Some(from.clone()),
+                _ => None,
+            })
+            .expect("completed pack must reach its final name by a staging rename");
+        let synced = probe
+            .events
+            .iter()
+            .position(|event| *event == Event::Synced(staging.clone()))
+            .expect("completed pack staging file must be synced");
+        let renamed = probe
+            .events
+            .iter()
+            .position(|event| matches!(event, Event::Renamed { from, .. } if *from == staging))
+            .expect("staging rename recorded");
+        assert!(
+            synced < renamed,
+            "sync must precede rename: {:?}",
+            probe.events
+        );
+        fs::remove_dir_all(root).expect("remove thin install fixture");
+    }
+
+    #[test]
+    fn completed_thin_pack_partial_write_leaves_no_staging_file() {
+        use crate::install::install_probe::{self, Probe};
+        let root = temp_root("sley-file-odb-thin-write-error");
+        let git_dir = root.join(".git");
+        let format = ObjectFormat::Sha1;
+        let db = FileObjectDatabase::from_git_dir(&git_dir, format);
+        let thin = thin_written_pack(&db, format);
+
+        let probe = Probe {
+            fail_pack_write_after: Some(64),
+            ..Probe::default()
+        };
+        let (installed, _) = install_probe::observe(probe, || db.install_written_pack(&thin));
+        let error = installed.expect_err("injected pack write failure must fail the install");
+        assert!(
+            error.to_string().contains("injected pack write failure"),
+            "{error}"
+        );
+
+        let pack_dir = git_dir.join("objects/pack");
+        let left: Vec<_> = fs::read_dir(&pack_dir)
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.expect("pack dir entry").file_name())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            left.is_empty(),
+            "failed install left files behind: {left:?}"
+        );
+        fs::remove_dir_all(root).expect("remove thin install fixture");
+    }
+
     #[test]
     fn incoming_pack_quarantine_discards_rejected_and_promotes_accepted_objects() {
         let root = temp_root("sley-incoming-pack-quarantine");
