@@ -14,6 +14,9 @@ use std::sync::{
     atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering},
 };
 
+#[cfg(test)]
+mod tests;
+
 /// Limits checked before reserving entry metadata, delta streams or bodies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolveLimits {
@@ -23,15 +26,15 @@ pub struct ResolveLimits {
     pub max_objects: usize,
     /// Maximum body or inflated delta stream size; defaults to 512 MiB.
     pub max_object_bytes: u64,
-    /// Bounds logical results, inflated streams and decoded work (including
-    /// replay), each independently across all workers; defaults to 16 GiB.
-    /// Compressed work is additionally capped at input length plus this limit.
+    /// Shared decoded-byte budget for discovery, resolution and replay; defaults to 16 GiB.
+    /// Compressed input processed during resolution is also bounded by input length plus this limit.
     pub max_total_decoded: u64,
     /// Shared budget for fan-out bases awaiting siblings; defaults to 64 MiB. Zero disables caching.
     pub max_live_base_bytes: usize,
     /// Shared transient workspace ceiling; defaults to 1 GiB. Workers wait for space.
     pub max_in_flight_bytes: usize,
-    /// Discovery inflations plus every resolve/replay inflate or apply; defaults to 100M.
+    /// Discovery, resolve and replay inflations, delta applies and batches of depth
+    /// settling work; defaults to 100M.
     pub max_resolve_ops: u64,
 }
 impl Default for ResolveLimits {
@@ -74,6 +77,7 @@ pub struct ResolveMetrics {
     in_flight: AtomicUsize,
     peak_in_flight: AtomicUsize,
     ops: AtomicU64,
+    decoded: AtomicU64,
     metadata: AtomicUsize,
     live: AtomicUsize,
     peak_live: AtomicUsize,
@@ -98,6 +102,15 @@ impl ResolveMetrics {
     }
     pub fn resolve_ops(&self) -> u64 {
         self.ops.load(AtomicOrdering::Acquire)
+    }
+    /// Bytes charged so far, including discovery, inflate, apply and any replay.
+    /// Callers parsing the visited bodies can carry this total into their parse budget.
+    pub fn decoded_bytes(&self) -> u64 {
+        self.decoded.load(AtomicOrdering::Acquire)
+    }
+
+    pub(super) fn charge_decoded(&self, size: u64, limit: u64) -> Result<()> {
+        charge_bytes(&self.decoded, size, limit)
     }
 }
 fn resolve_op<E>(metrics: &ResolveMetrics, limit: u64) -> std::result::Result<(), ResolveError<E>> {
@@ -137,6 +150,16 @@ pub struct ResolvedObject<'a> {
 pub enum ResolveError<E> {
     Pack(GitError),
     Visitor(E),
+    /// A REF delta names a base that was unavailable.
+    MissingBase {
+        oid: ObjectId,
+    },
+    /// A delta exceeds the depth limit even along a shortest resolution path.
+    DeltaDepth {
+        offset: u64,
+        depth: usize,
+        limit: usize,
+    },
     /// A worker or coordinator panicked; distinct from cooperative cancellation.
     Panic,
     /// Map to IMPORT_BUDGET_EXCEEDED{resolve_ops}; the attempted op did not run.
@@ -150,6 +173,15 @@ impl<E: fmt::Display> fmt::Display for ResolveError<E> {
         match self {
             Self::Pack(e) => e.fmt(f),
             Self::Visitor(e) => write!(f, "pack visitor: {e}"),
+            Self::MissingBase { oid } => write!(f, "unresolved REF delta base {oid}"),
+            Self::DeltaDepth {
+                offset,
+                depth,
+                limit,
+            } => write!(
+                f,
+                "pack delta chain at offset {offset} has observed depth {depth}, which exceeds maximum depth (configured limit {limit})"
+            ),
             Self::Panic => write!(f, "pack resolver callback panicked"),
             Self::ResolveOps { limit, attempted } => write!(
                 f,
@@ -163,7 +195,7 @@ impl<E: std::error::Error + 'static> std::error::Error for ResolveError<E> {
         Some(match self {
             Self::Pack(e) => e,
             Self::Visitor(e) => e,
-            Self::ResolveOps { .. } | Self::Panic => return None,
+            _ => return None,
         })
     }
 }
@@ -180,20 +212,28 @@ pub(crate) fn into_git_error<E>(e: ResolveError<E>, visit: impl FnOnce(E) -> Git
         ResolveError::ResolveOps { limit, attempted } => {
             budget(ResourceLimitKind::ResolveOps, limit, attempted)
         }
+        ResolveError::MissingBase { .. } => invalid("unresolved, cyclic, or external delta base"),
+        ResolveError::DeltaDepth {
+            offset,
+            depth,
+            limit,
+        } => GitError::InvalidFormat(format!(
+            "pack delta chain at offset {offset} has observed depth {depth}, which exceeds maximum \
+             depth (configured limit {limit}); raise PackReadLimits::max_delta_depth or run `git repack \
+             --depth={limit}`"
+        )),
     }
 }
 /// Resolve a self-contained pack, visiting each entry exactly once on workers.
 ///
-/// A thin pack is an error. On any error the supplied cancel source is set.
+/// A thin pack returns [`ResolveError::MissingBase`]. Cancellation is controlled by the caller.
 /// `threads == 0` selects one worker. Index bytes are independent of worker count.
 /// Depth-limit acceptance uses the shallowest duplicate OID; pack offset breaks
 /// ties. Visitor depth/base offsets describe the actual resolution path. Depth
 /// refusals wait for shallower duplicates before any over-limit delta is applied.
 /// Delta stream sizes are bounded as well as result sizes; the decoded budget
-/// separately bounds discovery, inflated streams and whole/delta result work,
-/// including replay. A worker keeps each next DFS base inside its reserved
-/// workspace, so a chain never replays; only siblings of a fan-out base that the
-/// live gate could not hold replay, at most `max_delta_depth` ancestors each.
+/// is shared across discovery output, every inflate and every delta apply,
+/// including replay. Charge any caller-side parsing to the remaining budget.
 ///
 /// SHA-1 IDs use ordinary SHA-1, without collision detection. Admission callers
 /// must run sha1dc over `type + " " + decimal_length + NUL + body` in `visit`,
@@ -208,14 +248,12 @@ pub(crate) fn into_git_error<E>(e: ResolveError<E>, visit: impl FnOnce(E) -> Git
 /// across ALL threads. RSS additionally includes the borrowed input, O(object
 /// count, capped by `max_objects`) metadata/index, allocator slack, per-worker
 /// zlib/thread scratch, O(threads * depth) scheduling nodes, and
-/// callback-owned output (discovery uses a fixed 64 KiB scratch buffer). Actual
-/// worker count also fits the gate to bound idle allocator arenas. Each worker
-/// reserves a complete worst-case workspace
-/// (base + instructions + result) before decoding, so waiting cannot deadlock
-/// while holding transient buffers. The gate must fit `2 * largest result body +
-/// largest delta stream` (sufficiently, `3 * max_object_bytes`); otherwise a typed
-/// `ResourceLimitKind::ResolveInFlight` error refuses the pack before decoding.
-/// [`resolve_pack_with_metrics`] exposes the shared reservation/operation counters.
+/// callback-owned output (discovery uses a fixed 64 KiB scratch buffer). Each
+/// workspace covers the actual base, instructions and result used at each step.
+/// A worker releases its transient buffers before waiting for a larger
+/// reservation and replays its base if needed. A step that cannot fit on its
+/// own returns `ResourceLimitKind::ResolveInFlight`.
+/// [`resolve_pack_with_metrics`] exposes the shared reservation and work counters.
 pub fn resolve_pack<V, E>(
     pack: &[u8],
     format: ObjectFormat,
@@ -238,7 +276,7 @@ where
         &ResolveMetrics::default(),
     )
 }
-/// [`resolve_pack`] with observable workspace and operation accounting.
+/// [`resolve_pack`] with observable workspace, decoded-byte and operation accounting.
 pub fn resolve_pack_with_metrics<V, E>(
     pack: &[u8],
     format: ObjectFormat,
@@ -252,7 +290,7 @@ where
     V: Fn(&ResolvedObject<'_>) -> std::result::Result<(), E> + Sync,
     E: Send,
 {
-    let result = resolve_with_base(
+    resolve_with_base(
         pack,
         format,
         threads,
@@ -262,13 +300,8 @@ where
         &mut |_| Ok(None),
         &mut |_| {},
         metrics,
-    );
-    if result.is_err()
-        && let Some(source) = cancel.source()
-    {
-        source.cancel();
-    }
-    result
+        false,
+    )
 }
 
 #[derive(Debug)]
@@ -297,20 +330,19 @@ fn size_check(size: u64, limits: ResolveLimits) -> Result<usize> {
     }
     Ok(size as usize)
 }
-fn charge(total: &mut u64, size: u64, limit: u64) -> Result<()> {
-    if limit == u64::MAX {
-        return Ok(());
-    }
-    let attempted = total.saturating_add(size);
-    if attempted > limit {
-        return Err(budget(
-            ResourceLimitKind::ResolveTotalDecoded,
-            limit,
-            attempted,
-        ));
-    }
-    *total = attempted;
-    Ok(())
+fn charge_bytes(total: &AtomicU64, size: u64, limit: u64) -> Result<()> {
+    total
+        .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |used| {
+            used.checked_add(size).filter(|next| *next <= limit)
+        })
+        .map(|_| ())
+        .map_err(|used| {
+            budget(
+                ResourceLimitKind::ResolveTotalDecoded,
+                limit,
+                used.saturating_add(size),
+            )
+        })
 }
 fn allocation<T>(v: &Vec<T>) -> usize {
     v.capacity() * std::mem::size_of::<T>()
@@ -328,14 +360,12 @@ fn measure(
     pack: &[u8],
     d: &mut Descriptor,
     limits: ResolveLimits,
-    total: &mut u64,
     cancel: CancelFlag<'_>,
     scratch: &mut [u8],
     z: &mut Decompress,
 ) -> Result<()> {
     let mut checked = d.base.is_none();
     if checked {
-        charge(total, d.header.size, limits.max_total_decoded)?;
         d.result_size = d.header.size;
     }
     z.reset(true);
@@ -344,10 +374,11 @@ fn measure(
     loop {
         cancel.check()?;
         let before = (z.total_in(), z.total_out());
+        let output = (scratch.len() as u64).min((d.header.size - before.1).saturating_add(1));
         let status = z
             .decompress(
                 &pack[d.data + before.0 as usize..],
-                scratch,
+                &mut scratch[..output as usize],
                 FlushDecompress::None,
             )
             .map_err(|_| invalid("invalid pack zlib stream"))?;
@@ -369,7 +400,6 @@ fn measure(
             {
                 let size = decoded_delta_result_size(&prefix[..prefix_len])?;
                 size_check(size, limits)?;
-                charge(total, size, limits.max_total_decoded)?;
                 d.result_size = size;
                 checked = true;
             }
@@ -394,6 +424,7 @@ fn discover<E>(
     cancel: CancelFlag<'_>,
     metrics: &ResolveMetrics,
     threads: usize,
+    trusted: bool,
 ) -> std::result::Result<(ObjectId, Vec<Descriptor>), ResolveError<E>> {
     cancel.check()?;
     if pack.len() < 12 + format.raw_len() || &pack[..4] != b"PACK" {
@@ -428,7 +459,7 @@ fn discover<E>(
     }
     #[cfg(feature = "fetch-profile")]
     let _span = sley_core::fetch_profile::Span::enter(sley_core::fetch_profile::Stage::Inflate);
-    if limits.is_unlimited() {
+    if trusted {
         if count != 0 {
             parse_entry_header(&pack[..end], &mut 12)?;
         }
@@ -442,13 +473,13 @@ fn discover<E>(
     let mut scratch = reserve(64 * 1024)?;
     scratch.resize(64 * 1024, 0);
     let mut z = Decompress::new(true);
-    let (mut offset, mut work, mut total) = (12, 0, 0);
+    let mut offset = 12;
     for _ in 0..count {
         cancel.check()?;
         let mut cursor = offset;
         let header = parse_entry_header(&pack[..end], &mut cursor)?;
         size_check(header.size, limits)?;
-        charge(&mut work, header.size, limits.max_total_decoded)?;
+        metrics.charge_decoded(header.size, limits.max_total_decoded)?;
         let base = parse_entry_base(
             &pack[..end],
             &mut cursor,
@@ -465,15 +496,7 @@ fn discover<E>(
             result_size: 0,
         };
         resolve_op(metrics, limits.max_resolve_ops)?;
-        measure(
-            &pack[..end],
-            &mut d,
-            limits,
-            &mut total,
-            cancel,
-            &mut scratch,
-            &mut z,
-        )?;
+        measure(&pack[..end], &mut d, limits, cancel, &mut scratch, &mut z)?;
         offset = d.end;
         if entries.len() == entries.capacity() {
             let extra = entries.len().max(1).min(count - entries.len());
@@ -547,7 +570,6 @@ fn discover_trusted(
                                 pack,
                                 &mut d,
                                 ResolveLimits::unlimited(),
-                                &mut 0,
                                 cancel,
                                 &mut scratch,
                                 &mut z,
@@ -596,8 +618,6 @@ struct State<E> {
     refs: Vec<(ObjectId, Vec<u32>, Option<u32>)>,
     output: Vec<Option<Output>>,
     error: Option<ResolveError<E>>,
-    /// Compressed input, inflated streams and decoded results charged so far.
-    work: [u64; 3],
     deferred: Vec<u32>,
 }
 impl<E> State<E> {
@@ -630,7 +650,9 @@ struct Engine<'a, 'c, V, E> {
     visit: &'a V,
     state: Mutex<State<E>>,
     metrics: &'a ResolveMetrics,
-    workspace: usize,
+    trusted: bool,
+    encoded: AtomicU64,
+    worker_limit: usize,
     metadata_base: usize,
     flight_wait: Mutex<()>,
     flight_wake: Condvar,
@@ -647,16 +669,24 @@ impl Drop for Retained<'_> {
         self.live.fetch_sub(size, AtomicOrdering::AcqRel);
     }
 }
-// This lease is declared before any worker buffers and drops after all of them.
 struct Flight<'a> {
     used: &'a AtomicUsize,
     wake: &'a Condvar,
     bytes: usize,
 }
+impl Flight<'_> {
+    fn shrink(&mut self, bytes: usize) {
+        let released = self.bytes - bytes;
+        if released != 0 {
+            self.used.fetch_sub(released, AtomicOrdering::AcqRel);
+            self.bytes = bytes;
+            self.wake.notify_all();
+        }
+    }
+}
 impl Drop for Flight<'_> {
     fn drop(&mut self) {
-        self.used.fetch_sub(self.bytes, AtomicOrdering::AcqRel);
-        self.wake.notify_all();
+        self.shrink(0);
     }
 }
 struct Node<'a> {
@@ -697,6 +727,9 @@ enum Base<'a> {
     Owned(Vec<u8>),
     External(&'a [u8]),
 }
+// Drop the body before releasing its workspace.
+type LeasedBase<'a> = (Base<'a>, Flight<'a>);
+type WorkItem<'a, B> = (Arc<Node<'a>>, B);
 impl AsRef<[u8]> for Base<'_> {
     fn as_ref(&self) -> &[u8] {
         match self {
@@ -745,21 +778,8 @@ where
         }
         self.stop.cancel();
     }
-    // Every decode, replay included, spends the shared work budgets. Empty
-    // DEFLATE blocks cost CPU without output, so compressed input is charged too.
-    fn work(&self, compressed: u64, inflated: u64, decoded: u64) -> Result<()> {
-        if self.limits.is_unlimited() {
-            return Ok(());
-        }
-        self.check()?;
-        let limit = self.limits.max_total_decoded;
-        let [c, i, d] = &mut self.state()?.work;
-        charge(c, compressed, limit.saturating_add(self.pack.len() as u64))?;
-        charge(i, inflated, limit)?;
-        charge(d, decoded, limit)
-    }
     fn operation(&self) -> Result<()> {
-        if self.limits.is_unlimited() {
+        if self.trusted {
             return Ok(());
         }
         if let Err(error) = resolve_op(self.metrics, self.limits.max_resolve_ops) {
@@ -768,14 +788,64 @@ where
         }
         Ok(())
     }
-    fn flight(&self) -> Result<Flight<'_>> {
-        let bytes = self.workspace;
-        if bytes > self.limits.max_in_flight_bytes {
-            return Err(budget(
+    fn workspace(&self, parent: Option<&Node<'_>>, index: usize) -> Result<usize> {
+        if self.trusted {
+            return Ok(0);
+        }
+        let d = &self.entries[index];
+        let bytes = match parent {
+            Some(p) => {
+                let base = p.index.map_or_else(
+                    || p.external.map_or(0, |body| body.len() as u64),
+                    |i| self.entries[i as usize].result_size,
+                );
+                base.checked_add(d.header.size)
+                    .and_then(|size| size.checked_add(d.result_size))
+            }
+            None => Some(d.header.size),
+        };
+        let limit = self.limits.max_in_flight_bytes as u64;
+        if let Some(bytes) = bytes.filter(|&bytes| bytes <= limit) {
+            Ok(bytes as usize)
+        } else {
+            Err(budget(
                 ResourceLimitKind::ResolveInFlight,
-                self.limits.max_in_flight_bytes as u64,
-                bytes as u64,
-            ));
+                limit,
+                bytes.unwrap_or(u64::MAX),
+            ))
+        }
+    }
+    fn try_grow(&self, flight: &mut Flight<'_>, bytes: usize) -> bool {
+        if bytes <= flight.bytes {
+            return true;
+        }
+        let extra = bytes - flight.bytes;
+        if let Ok(used) = self.metrics.in_flight.try_update(
+            AtomicOrdering::AcqRel,
+            AtomicOrdering::Acquire,
+            |used| {
+                used.checked_add(extra)
+                    .filter(|next| *next <= self.limits.max_in_flight_bytes)
+            },
+        ) {
+            flight.bytes = bytes;
+            self.metrics
+                .peak_in_flight
+                .fetch_max(used + extra, AtomicOrdering::AcqRel);
+            true
+        } else {
+            false
+        }
+    }
+    fn flight(&self, bytes: usize) -> Result<Flight<'_>> {
+        self.check()?;
+        let mut flight = Flight {
+            used: &self.metrics.in_flight,
+            wake: &self.flight_wake,
+            bytes: 0,
+        };
+        if self.try_grow(&mut flight, bytes) {
+            return Ok(flight);
         }
         let mut wait = self
             .flight_wait
@@ -783,22 +853,8 @@ where
             .map_err(|_| invalid("pack gate poisoned"))?;
         loop {
             self.check()?;
-            if let Ok(used) = self.metrics.in_flight.try_update(
-                AtomicOrdering::AcqRel,
-                AtomicOrdering::Acquire,
-                |used| {
-                    used.checked_add(bytes)
-                        .filter(|next| *next <= self.limits.max_in_flight_bytes)
-                },
-            ) {
-                self.metrics
-                    .peak_in_flight
-                    .fetch_max(used + bytes, AtomicOrdering::AcqRel);
-                return Ok(Flight {
-                    used: &self.metrics.in_flight,
-                    wake: &self.flight_wake,
-                    bytes,
-                });
+            if self.try_grow(&mut flight, bytes) {
+                return Ok(flight);
             }
             // Timed waits also poll cancellation and tolerate a missed notification.
             wait = self
@@ -818,8 +874,18 @@ where
         self.operation()?;
         let d = &self.entries[index];
         let size = size_check(d.header.size, self.limits)?;
-        let decoded = if d.base.is_none() { d.header.size } else { 0 };
-        self.work((d.end - d.data) as u64, d.header.size, decoded)?;
+        if !self.trusted {
+            // Empty DEFLATE blocks cost CPU even when they produce no decoded bytes.
+            let limit = self.limits.max_total_decoded;
+            if limit != u64::MAX {
+                charge_bytes(
+                    &self.encoded,
+                    (d.end - d.data) as u64,
+                    limit.saturating_add(self.pack.len() as u64),
+                )?;
+            }
+            self.metrics.charge_decoded(d.header.size, limit)?;
+        }
         parallel_index::inflate_exact(&self.pack[d.data..d.end], size, self.stop_flag())
             .map(|pair| pair.0)
     }
@@ -832,7 +898,10 @@ where
         self.operation()?;
         let plan = plan_pack_delta(base, delta)?;
         let size = size_check(plan.result_size, self.limits)?;
-        self.work(0, 0, plan.result_size)?;
+        if !self.trusted {
+            self.metrics
+                .charge_decoded(plan.result_size, self.limits.max_total_decoded)?;
+        }
         let mut body = reserve(size)?;
         apply_pack_delta_exact(base, delta, plan, &mut body, self.stop_flag())?;
         if body.len() as u64 != self.entries[index].result_size {
@@ -872,43 +941,58 @@ where
                 .map_err(|_| invalid("pack body poisoned"))? = Some(Arc::clone(&retained));
             Ok(Base::Retained(retained))
         } else {
-            // The next DFS base belongs to this worker's existing workspace.
+            // The next DFS base belongs to this worker's workspace.
             Ok(Base::Owned(body))
         }
     }
-    fn replay<'a>(&'a self, node: &Arc<Node<'a>>) -> Result<Base<'a>> {
+    fn replay<'a>(
+        &'a self,
+        node: &Arc<Node<'a>>,
+        mut bytes: usize,
+    ) -> Result<(Flight<'a>, Base<'a>)> {
         let mut chain = Vec::new();
         let mut current = Arc::clone(node);
-        let mut body = loop {
+        let cached = loop {
+            self.check()?;
             let retained = current
                 .body
                 .lock()
                 .map_err(|_| invalid("pack body poisoned"))?
                 .clone();
             if let Some(body) = retained {
-                break Base::Retained(body);
+                break Some(Base::Retained(body));
             }
-            if let Some(parent) = &current.parent {
-                let parent = Arc::clone(parent);
-                chain.push(current);
-                current = parent;
-            } else {
-                break match current.index {
-                    Some(index) => Base::Owned(self.inflate(index as usize, true)?),
-                    None => Base::External(
-                        current
-                            .external
-                            .ok_or_else(|| invalid("missing external base"))?,
-                    ),
-                };
-            }
+            let Some(parent) = &current.parent else {
+                break None;
+            };
+            let index = current
+                .index
+                .ok_or_else(|| invalid("missing replay entry"))? as usize;
+            bytes = bytes.max(self.workspace(Some(parent), index)?);
+            let parent = Arc::clone(parent);
+            chain.push(index);
+            current = parent;
         };
-        for node in chain.into_iter().rev() {
-            let index = node.index.ok_or_else(|| invalid("missing replay entry"))? as usize;
+        if cached.is_none()
+            && let Some(index) = current.index
+        {
+            bytes = bytes.max(self.workspace(None, index as usize)?);
+        }
+        let flight = self.flight(bytes)?;
+        let mut body = match (cached, current.index) {
+            (Some(body), _) => body,
+            (None, Some(index)) => Base::Owned(self.inflate(index as usize, true)?),
+            (None, None) => Base::External(
+                current
+                    .external
+                    .ok_or_else(|| invalid("missing external base"))?,
+            ),
+        };
+        for index in chain.into_iter().rev() {
             let delta = self.inflate(index, true)?;
             body = Base::Owned(self.apply(index, body.as_ref(), &delta, true)?);
         }
-        Ok(body)
+        Ok((flight, body))
     }
     fn publish<'a>(
         &'a self,
@@ -928,15 +1012,17 @@ where
             self.format,
             self.stop_flag(),
         )?;
-        (self.visit)(&ResolvedObject {
+        if let Err(error) = (self.visit)(&ResolvedObject {
             oid,
             object_type,
             body,
             offset: d.offset as u64,
             depth,
             delta,
-        })
-        .map_err(ResolveError::Visitor)?;
+        }) {
+            self.fail(ResolveError::Visitor(error));
+            return Err(GitError::Cancelled.into());
+        }
         self.check()?;
         let mut state = self.state()?;
         let mut children = std::mem::take(&mut state.children[index]);
@@ -970,6 +1056,7 @@ where
         let state = self.state()?;
         let (mut chain, mut at, mut parent) = (Vec::new(), index, None);
         while let Some(base) = &self.entries[at as usize].base {
+            self.check()?;
             at = match *base {
                 DeltaBase::Offset(offset) => {
                     self.entries
@@ -999,6 +1086,7 @@ where
             chain.push(at);
         }
         for i in chain.into_iter().rev() {
+            self.check()?;
             let (oid, ty, _, depth) =
                 state.output[i as usize].ok_or_else(|| invalid("unresolved REF candidate"))?;
             parent = Some(Arc::new(self.node(
@@ -1048,25 +1136,25 @@ where
         &'a self,
         root: Root<'a>,
         completed: &AtomicUsize,
-    ) -> std::result::Result<(Arc<Node<'a>>, Base<'a>), ResolveError<E>> {
+    ) -> std::result::Result<WorkItem<'a, Option<LeasedBase<'a>>>, ResolveError<E>> {
         match root {
             Root::Entry(index) => {
+                let flight = self.flight(self.workspace(None, index)?)?;
                 let body = self.inflate(index, false)?;
                 let ty = parallel_index::object_type_for_kind(self.entries[index].header.kind)?;
                 let mut node = self.publish(index, &body, ty, None, None, completed)?;
                 let body = self.retain(&mut node, body)?;
-                Ok((Arc::new(node), body))
+                Ok((Arc::new(node), Some((body, flight))))
             }
-            Root::Retry(index, external) => {
-                let node = self.retry(index, external)?;
-                let body = self.replay(&node)?;
-                Ok((node, body))
-            }
+            Root::Retry(index, external) => Ok((self.retry(index, external)?, None)),
             Root::External(oid, object) => {
                 let children = self.state()?.take_refs(&oid);
                 let (ty, body) = (object.object_type, &object.body);
                 let node = self.node(None, oid, ty, 0, None, children, Some(body));
-                Ok((Arc::new(node), Base::External(body)))
+                Ok((
+                    Arc::new(node),
+                    Some((Base::External(body), self.flight(0)?)),
+                ))
             }
         }
     }
@@ -1074,14 +1162,29 @@ where
         &'a self,
         parent: Arc<Node<'a>>,
         index: usize,
-        base: Base<'a>,
+        local: Option<LeasedBase<'a>>,
         completed: &AtomicUsize,
-    ) -> std::result::Result<Option<(Arc<Node<'a>>, Base<'a>)>, ResolveError<E>> {
+    ) -> std::result::Result<Option<WorkItem<'a, LeasedBase<'a>>>, ResolveError<E>> {
         if parent.depth as usize >= self.limits.max_delta_depth.min(u16::MAX as usize) {
             self.state()?.deferred.push(index as u32);
+            drop(local);
             parent.release()?;
             return Ok(None);
         }
+        let bytes = self.workspace(Some(&parent), index)?;
+        // Declare the lease first so errors also release it after the body.
+        let (mut flight, base) = match local {
+            Some((base, mut flight)) => {
+                if self.try_grow(&mut flight, bytes) {
+                    (flight, base)
+                } else {
+                    // Release the old workspace before waiting for a full replay lease.
+                    drop((base, flight));
+                    self.replay(&parent, bytes)?
+                }
+            }
+            None => self.replay(&parent, bytes)?,
+        };
         let delta = self.inflate(index, false)?;
         let body = self.apply(index, base.as_ref(), &delta, false)?;
         drop(base);
@@ -1095,7 +1198,9 @@ where
         let ty = parent.object_type;
         let mut node = self.publish(index, &body, ty, Some(parent), Some(info), completed)?;
         let body = self.retain(&mut node, body)?;
-        Ok(Some((Arc::new(node), body)))
+        drop(delta);
+        flight.shrink(if self.trusted { 0 } else { body.as_ref().len() });
+        Ok(Some((Arc::new(node), (body, flight))))
     }
     // Shortest depth of an entry through its base; None while that base is unpublished.
     fn depth(
@@ -1123,7 +1228,8 @@ where
         threads: usize,
         progress: &mut P,
         count: &mut u64,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), ResolveError<E>> {
+        const BATCH: usize = 64;
         let limit = self.limits.max_delta_depth.min(u16::MAX as usize);
         loop {
             let mut state = self.state()?;
@@ -1135,6 +1241,12 @@ where
             let mut changed = true;
             while std::mem::take(&mut changed) {
                 for i in 0..self.entries.len() {
+                    if i % BATCH == 0 {
+                        self.check()?;
+                        if !self.trusted {
+                            resolve_op(self.metrics, self.limits.max_resolve_ops)?;
+                        }
+                    }
                     if let Some((oid, ty, crc, old)) = state.output[i]
                         && let Some(depth) = self.depth(&state, i, external)
                         && depth < old
@@ -1146,24 +1258,34 @@ where
                 }
             }
             let mut roots = std::mem::take(&mut state.deferred);
-            let (first, mut rejected) = (roots[0], reserve(self.entries.len())?);
-            roots.retain(|&i| {
-                let ready = self
+            let (first, mut rejected) = (roots[0], reserve(roots.len())?);
+            let mut ready = 0;
+            for pos in 0..roots.len() {
+                if pos % BATCH == 0 {
+                    self.check()?;
+                    if !self.trusted {
+                        resolve_op(self.metrics, self.limits.max_resolve_ops)?;
+                    }
+                }
+                let i = roots[pos];
+                if self
                     .depth(&state, i as usize, external)
-                    .is_some_and(|d| d as usize <= limit);
-                if !ready {
+                    .is_some_and(|d| d as usize <= limit)
+                {
+                    roots[ready] = i;
+                    ready += 1;
+                } else {
                     rejected.push(i);
                 }
-                ready
-            });
+            }
+            roots.truncate(ready);
             state.deferred = rejected;
             if roots.is_empty() {
-                let limits = PackReadLimits {
-                    max_delta_depth: limit,
-                    ..PackReadLimits::default()
-                };
-                let offset = self.entries[first as usize].offset;
-                return parallel_index::check_delta_depth(offset, limit + 1, limits);
+                return Err(ResolveError::DeltaDepth {
+                    offset: self.entries[first as usize].offset as u64,
+                    depth: limit + 1,
+                    limit,
+                });
             }
             drop(state);
             self.run(&roots, true, external, threads, progress, count);
@@ -1179,19 +1301,14 @@ where
         count: &mut u64,
     ) {
         let cursor = AtomicUsize::new(0);
-        // Also limit actual threads: otherwise serial admissions can leave a
-        // separate allocator arena full of freed buffers on every idle worker.
-        let slots = self
-            .limits
-            .max_in_flight_bytes
-            .checked_div(self.workspace)
-            .unwrap_or(usize::MAX)
-            .max(1);
         let root_count = roots.len() + if settled { 0 } else { external.len() };
         if root_count == 0 {
             return;
         }
-        let workers = threads.max(1).min(self.entries.len()).min(slots);
+        let workers = threads
+            .max(1)
+            .min(self.entries.len())
+            .min(self.worker_limit);
         let queues: Vec<Mutex<VecDeque<Arc<Node<'a>>>>> =
             (0..workers).map(|_| Mutex::new(VecDeque::new())).collect();
         // Seed unclaimed roots too: no worker can observe zero between a root
@@ -1220,20 +1337,7 @@ where
                 let handle = std::thread::Builder::new().spawn_scoped(
                     scope,
                     sley_core::diagnostics::inherit(move || {
-                        // First local, last drop: includes buffers and all worker Arc clones.
-                        let _flight;
                         let _unwind = UnwindStop(|| self.fail(ResolveError::Panic));
-                        _flight = if self.limits.is_unlimited() {
-                            None
-                        } else {
-                            match self.flight() {
-                                Ok(lease) => Some(lease),
-                                Err(error) => {
-                                    self.fail(error.into());
-                                    return;
-                                }
-                            }
-                        };
                         let work = || -> std::result::Result<(), ResolveError<E>> {
                             let pop = |i: usize, steal: bool| -> Result<Option<Arc<Node<'a>>>> {
                                 let mut queue = queues[i]
@@ -1270,7 +1374,7 @@ where
                                         };
                                         let (node, body) = self.root(root, completed)?;
                                         if node.pending.load(AtomicOrdering::Relaxed) != 0 {
-                                            local = Some((node, Some(body)));
+                                            local = Some((node, body));
                                         } else {
                                             outstanding.fetch_sub(1, AtomicOrdering::AcqRel);
                                         }
@@ -1304,12 +1408,8 @@ where
                                             .map_err(|_| invalid("pack queue poisoned"))?
                                             .push_back(Arc::clone(&node));
                                     }
-                                    let base = match body {
-                                        Some(body) => body,
-                                        None => self.replay(&node)?,
-                                    };
                                     if let Some((child, body)) =
-                                        self.child(node, index as usize, base, completed)?
+                                        self.child(node, index as usize, body, completed)?
                                         && child.pending.load(AtomicOrdering::Relaxed) != 0
                                     {
                                         local = Some((child, Some(body)));
@@ -1384,6 +1484,7 @@ pub(crate) fn resolve_with_base<V, E, F, P>(
     external: &mut F,
     progress: &mut P,
     metrics: &ResolveMetrics,
+    allow_speculation: bool,
 ) -> std::result::Result<PackIndexBuild, ResolveError<E>>
 where
     V: Fn(&ResolvedObject<'_>) -> std::result::Result<(), E> + Sync,
@@ -1391,25 +1492,8 @@ where
     F: FnMut(&ObjectId) -> Result<Option<EncodedObject>>,
     P: FnMut(PackIndexProgress),
 {
-    let (checksum, entries) = discover(pack, format, limits, cancel, metrics, threads)?;
-    let overflow = || {
-        budget(
-            ResourceLimitKind::ResolveInFlight,
-            limits.max_in_flight_bytes as u64,
-            u64::MAX,
-        )
-    };
-    let max_body = entries.iter().map(|d| d.result_size).max().unwrap_or(0);
-    let mut workspace = max_body;
-    for d in entries.iter().filter(|d| d.base.is_some()) {
-        workspace = workspace.max(
-            max_body
-                .checked_add(d.result_size)
-                .and_then(|size| size.checked_add(d.header.size))
-                .ok_or_else(overflow)?,
-        );
-    }
-    let workspace = usize::try_from(workspace).map_err(|_| overflow())?;
+    let trusted = allow_speculation && limits.is_unlimited();
+    let (checksum, entries) = discover(pack, format, limits, cancel, metrics, threads, trusted)?;
     let mut children: Vec<Vec<u32>> = reserve(entries.len())?;
     children.resize_with(entries.len(), Vec::new);
     let mut refs = reserve(
@@ -1419,7 +1503,9 @@ where
             .count(),
     )?;
     let mut roots = Vec::new();
+    let mut smallest_body = usize::MAX;
     for (index, d) in entries.iter().enumerate() {
+        smallest_body = smallest_body.min(d.result_size as usize);
         match d.base {
             None => roots.push(index as u32),
             Some(DeltaBase::Ref(oid)) => refs.push((oid, index as u32)),
@@ -1485,11 +1571,17 @@ where
             refs,
             output,
             error: None,
-            work: [0; 3],
             deferred: reserve(entries.len())?,
         }),
         metrics,
-        workspace,
+        trusted,
+        encoded: AtomicU64::new(0),
+        // Bound allocator arenas when even the smallest result is large.
+        worker_limit: limits
+            .max_in_flight_bytes
+            .checked_div(smallest_body)
+            .unwrap_or(usize::MAX)
+            .max(1),
         metadata_base: metadata,
         flight_wait: Mutex::new(()),
         flight_wake: Condvar::new(),
@@ -1536,6 +1628,9 @@ where
         }
     }
     if count != entries.len() as u64 {
+        if let Some((oid, _, _)) = engine.state()?.refs.iter().find(|r| !r.1.is_empty()) {
+            return Err(ResolveError::MissingBase { oid: *oid });
+        }
         return Err(invalid("unresolved, cyclic, or external delta base").into());
     }
     cancel.check()?;

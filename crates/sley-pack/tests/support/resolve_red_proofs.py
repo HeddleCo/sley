@@ -28,26 +28,18 @@ def region(s, begin, end, mutate):
     a = s.index(begin); b = s.index(end, a)
     return s[:a] + mutate(s[a:b]) + s[b:]
 def gate_off(s):
-    return s.replace('.min(self.entries.len()).min(slots)', '.min(self.entries.len())').replace('.filter(|next| *next <= self.limits.max_in_flight_bytes)', '.filter(|_| true)')
+    return s.replace('.filter(|next| *next <= self.limits.max_in_flight_bytes)', '')
 add('deprecated-atomic', 'real_packs_match_original_indexes_and_visit_once_with_reproducible_instructions', rp, lambda s: region(s, '    fn retain<', '    fn replay<', lambda b: b.replace('.try_update(', '.fetch_update(')))
 add('trusted-default-policy', 'trusted_legacy_defaults_remain_unlimited_and_explicit_caps_apply', pp, lambda s: s.replace('resolve_limits: ResolveLimits::unlimited()', 'resolve_limits: ResolveLimits::default()'))
-for name, start, end in [('legacy-index-route', 'pub(crate) fn build_parallel_index', 'pub(crate) fn parse_parallel_pack'), ('legacy-parse-route', 'pub(crate) fn parse_parallel_pack', 'pub(crate) fn check_delta_depth')]:
-    add(name, 'trusted_legacy_defaults_remain_unlimited_and_explicit_caps_apply', pp, lambda s, a=start, b=end: region(s, a, b, lambda block: block.replace('options.resolve_limits(),', 'ResolveLimits { max_total_decoded: 128, ..ResolveLimits::default() },')))
+small_limit = 'ResolveLimits { max_total_decoded: 128, ..ResolveLimits::default() }'
+add('legacy-index-route', 'trusted_legacy_defaults_remain_unlimited_and_explicit_caps_apply', pp, lambda s: s.replace('options.resolve_limits(),', small_limit + ','))
+add('legacy-parse-route', 'trusted_legacy_defaults_remain_unlimited_and_explicit_caps_apply', pp, lambda s: s.replace('let limits = options.resolve_limits();', 'let limits = ' + small_limit + ';'))
 add('shared-flight-gates', 'in_flight_gate_serializes_sixteen_roots_and_bounds_peak_memory', rp, gate_off)
-def per_item_leases(s):
-    # Round 7 replaces per-root leases with one worker-entry lease. Revert that
-    # policy together with the worker cap to reproduce the old arena fan-out.
-    s = s.replace('.min(self.entries.len()).min(slots)', '.min(self.entries.len())')
-    a=s.index('                        _flight = if self.limits.is_unlimited()'); b=s.index('                        let work =',a)
-    s=s[:a] + "                        _flight = None::<Flight<'_>>;\n" + s[b:]
-    lease='let _item_flight = if self.limits.is_unlimited() { None } else { Some(self.flight()?) };'
-    s=s.replace('                                        let root = if i < roots.len()', lease+'\n                                        let root = if i < roots.len()')
-    return s.replace('                                if let Some((node, body)) = item {', '                                if let Some((node, body)) = item {\n                                    '+lease)
-add('worker-arena-bound', 'in_flight_gate_serializes_sixteen_roots_and_bounds_peak_memory', rp, per_item_leases)
-add('flight-lease-lifetime', 'in_flight_gate_serializes_sixteen_roots_and_bounds_peak_memory', rp, lambda s: s.replace('                        let work =', '                        drop(_flight);\n                        let work ='))
-add('flight-error-release', 'flight_reservations_release_after_errors_and_waiters_observe_cancel', rp, lambda s: s.replace('self.used.fetch_sub(self.bytes, AtomicOrdering::AcqRel);', 'self.used.fetch_sub(0, AtomicOrdering::AcqRel);'))
-add('delta-stream-workspace', 'flight_reservations_release_after_errors_and_waiters_observe_cancel', rp, lambda s: s.replace('.and_then(|size| size.checked_add(d.header.size))', '.and_then(Some)'))
-add('replay-base-workspace', 'flight_reservations_release_after_errors_and_waiters_observe_cancel', rp, lambda s: s.replace('max_body\n                .checked_add(d.result_size)', 'Some(d.result_size)'))
+add('worker-arena-bound', 'in_flight_gate_serializes_sixteen_roots_and_bounds_peak_memory', rp, lambda s: s.replace('.min(self.worker_limit)', ''))
+add('flight-lease-lifetime', 'in_flight_gate_serializes_sixteen_roots_and_bounds_peak_memory', rp, lambda s: s.replace('let flight = self.flight(self.workspace(None, index)?)?;', 'let mut flight = self.flight(self.workspace(None, index)?)?; flight.shrink(0);'))
+add('flight-error-release', 'flight_reservations_release_after_errors_and_waiters_observe_cancel', rp, lambda s: s.replace('self.shrink(0);', ''))
+add('delta-stream-workspace', 'flight_reservations_release_after_errors_and_waiters_observe_cancel', rp, lambda s: s.replace('base.checked_add(d.header.size)', 'Some(base)'))
+add('replay-base-workspace', 'flight_reservations_release_after_errors_and_waiters_observe_cancel', rp, lambda s: s.replace('base.checked_add(d.header.size)', 'Some(d.header.size)'))
 add('resolve-op-ceiling', 'million_tiny_leaves_stop_at_resolve_op_budget', rp, lambda s: s.replace('.filter(|next| *next <= limit)', '.filter(|_| true)'))
 add('discovery-op-charge', 'resolve_ops_counts_discovery_inflate_apply_and_replay', rp, lambda s: s.replace('        resolve_op(metrics, limits.max_resolve_ops)?;', ''))
 add('inflate-op-charge', 'resolve_ops_counts_discovery_inflate_apply_and_replay', rp, lambda s: region(s, '    fn inflate(&self,', '    fn apply(&self,', lambda b: b.replace('        self.operation()?;', '')))
@@ -58,7 +50,7 @@ def thin(s):
     s = s[:a] + s[b:]
     return s.replace('let (oid, object_type, crc32, _) = entry.ok_or_else(|| invalid("unresolved pack entry"))?;', 'let Some((oid, object_type, crc32, _)) = entry else { continue };')
 add('thin-completion', 'thin_pack_is_an_unresolved_base_error', rp, thin)
-add('caller-verifier-error', 'caller_admission_rejection_is_preserved_without_returning_a_build', rp, lambda s: s.replace('.map_err(ResolveError::Visitor)?;', '.ok();'))
+add('caller-verifier-error', 'caller_admission_rejection_is_preserved_without_returning_a_build', rp, lambda s: s.replace('self.fail(ResolveError::Visitor(error));\n            return Err(GitError::Cancelled.into());', 'drop(error);'))
 # Round 5: the same byte-derived bound on both policies, with the existing
 # 64K count cap retained so the physical-input assertion must detect the defect.
 add('physical-preallocation-bound', 'lying_maximum_object_count_over_one_kib_has_bounded_allocation', lp, lambda s: s.replace('.min(entry_bytes / MIN_PACK_ENTRY_BYTES as usize)', ''))
@@ -87,29 +79,28 @@ def progress_off(s):
     return s[:a] + s[b:]
 add('small-pack-progress', 'trusted_small_packs_keep_intermediate_progress', rp, progress_off)
 
-add('untrusted-speculation', 'embedded_zlib_members_have_linear_discovery_cpu_cost', rp, lambda s: region(s, 'fn discover<E>(', '// Only an explicitly unlimited', lambda b: b.replace('if limits.is_unlimited() {', 'if true {')))
+add('untrusted-speculation', 'embedded_zlib_members_have_linear_discovery_cpu_cost', rp, lambda s: region(s, 'fn discover<E>(', '// Only an explicitly unlimited', lambda b: b.replace('if trusted {', 'if true {')))
 
-add('workspace-overflow-typing', 'workspace_arithmetic_overflow_stays_a_typed_budget_error', rp, lambda s: region(s, '    let overflow = ||', '    let max_body =', lambda b: '    let overflow = || invalid("pack workspace size overflow");\n'))
+add('workspace-overflow-typing', 'workspace_arithmetic_overflow_stays_a_typed_budget_error', rp, lambda s: region(s, '    fn workspace(', '    fn try_grow(', lambda b: b.replace('budget(\n                ResourceLimitKind::ResolveInFlight,\n                limit,\n                bytes.unwrap_or(u64::MAX),\n            )', 'invalid("workspace overflow")')))
 
 add('subtree-stealing', 'one_hot_family_is_stolen_by_multiple_workers', rp, lambda s: s.replace('item = pop((worker + other) % workers, true)?\n                                            .map(|node| (node, None));', 'let _ = other; item = None;'))
 add('panic-unwind-stop', 'panicking_visitor_stops_idle_workers_before_watchdog', rp, lambda s: s.replace('let _unwind = UnwindStop(|| self.fail(ResolveError::Panic));', 'let _unwind = ();'))
 def release_before_base(s):
-    s=region(s, '    fn child<', '    // Shortest depth', lambda b: b.replace('        parent.release()?;\n',''))
-    return s.replace('                                    let base = match body {', '                                    node.release()?;\n                                    let base = match body {')
+    return region(s, '    fn child<', '    // Shortest depth', lambda b: b.replace('        parent.release()?;\n', '').replace('        let bytes = self.workspace(', '        parent.release()?;\n        let bytes = self.workspace('))
 add('dependent-release-order', 'last_dependent_releases_base_before_visiting_child', rp, release_before_base)
 
 # Original hostile-input contracts retained by the scheduler change.
 add('shared-live-gate', 'live_base_bound_is_shared_and_replay_stays_within_peak_memory', rp, lambda s: s.replace('.filter(|sum| *sum <= self.limits.max_live_base_bytes)', '.filter(|_| true)'))
 for name,test in [('declared-body-bomb','declared_size_bomb_is_refused_before_allocation'), ('declared-result-bomb','delta_result_bomb_and_running_budgets_are_checked_before_visits')]:
-    add(name,test,rp,lambda s: region(s,'fn size_check(', 'fn charge(',lambda b:b.replace('if size > limit {','if false {')))
+    add(name,test,rp,lambda s: region(s,'fn size_check(', 'fn charge_bytes(',lambda b:b.replace('if size > limit {','if false {')))
 add('depth-before-apply','depth_51_is_refused_before_visiting_the_deep_object',rp,lambda s:s.replace('if parent.depth as usize >= self.limits.max_delta_depth.min(u16::MAX as usize) {','if false {'))
 add('truncated-discovery','truncation_and_trailing_bytes_are_errors',rp,lambda s:s.replace('return Err(invalid("truncated pack zlib stream"));','d.end = d.data + z.total_in() as usize; return Ok(());'))
 def cancel_off(s):
     s=s.replace('        self.cancel.check()?;\n        self.stop_flag().check()', '        self.stop_flag().check()')
     return s.replace('                if let Err(error) = self.cancel.check() {\n                    self.fail(error.into());\n                }','')
-add('cancel-polls','cancel_mid_pass_and_visitor_error_set_cancel_and_preserve_first_error',rp,cancel_off)
-add('replayed-result-work','replayed_delta_result_budget_is_shared_across_workers',rp,lambda s:s.replace('self.work(0, 0, plan.result_size)?;', 'self.work(0, 0, 0)?;'))
-add('compressed-replay-work','low_output_deflate_replay_spends_encoded_work_budget',rp,lambda s:s.replace('self.work((d.end - d.data) as u64, d.header.size, decoded)?;', 'self.work(0, d.header.size, decoded)?;'))
+add('cancel-polls','caller_cancellation_and_visitor_failure_preserve_first_error',rp,cancel_off)
+add('replayed-result-work','replayed_delta_result_budget_is_shared_across_workers',rp,lambda s:s.replace('.charge_decoded(plan.result_size, self.limits.max_total_decoded)?;', '.charge_decoded(0, self.limits.max_total_decoded)?;'))
+add('compressed-replay-work','low_output_deflate_replay_spends_encoded_work_budget',rp,lambda s:s.replace('(d.end - d.data) as u64,', '0,'))
 
 add('iterative-parent-cleanup', 'custom_deep_limit_releases_parent_chain_without_recursive_drop', rp, lambda s: region(s, '// Custom depth limits may exceed', "impl Node<'_> {", lambda _: ''))
 
@@ -123,8 +114,8 @@ add('resource-kind-nonexhaustive', 'ResourceLimitKind', cp, lambda s: s.replace(
 def uncharged_replay(s):
     def skip(b):
         b=b.replace('        self.operation()?;', '        if !_replay { self.operation()?; }')
-        b=b.replace('        self.work((d.end - d.data) as u64, d.header.size, decoded)?;', '        if !_replay { self.work((d.end - d.data) as u64, d.header.size, decoded)?; }')
-        return b.replace('        self.work(0, 0, plan.result_size)?;', '        if !_replay { self.work(0, 0, plan.result_size)?; }')
+        b=b.replace('        if !self.trusted {', '        if !self.trusted && !_replay {')
+        return b
     return region(s, '    fn inflate(&self,', '    fn retain<', skip)
 for test in ['replay_work_cannot_exceed_the_shared_decoded_budget', 'low_output_deflate_replay_spends_encoded_work_budget', 'replayed_delta_result_budget_is_shared_across_workers', 'million_tiny_leaves_stop_at_resolve_op_budget', 'duplicate_ref_base_sibling_amplification_spends_the_shared_budget']:
     add('D1-' + test, test, rp, uncharged_replay)
@@ -135,7 +126,7 @@ def first_duplicate(s):
     return region(s, '    fn prefer(', '\n}\nstruct Engine', lambda _: '    fn prefer(&mut self, oid: &ObjectId, index: usize, _depth: u16) {\n        if let Some(slot) = self.ref_slot(oid) && self.refs[slot].2.is_none() { self.refs[slot].2 = Some(index as u32); }\n    }')
 add('shallowest-duplicate', 'shallowest_duplicate_wins_even_when_the_deep_copy_publishes_first', rp, first_duplicate)
 add('profile-excludes-replays', 'trusted_index_restores_inflate_and_delta_profile_spans', rp, lambda s: s.replace('        if !_replay {\n            sley_core::fetch_profile::add_count(', '        if true {\n            sley_core::fetch_profile::add_count('), 'fetch-profile')
-add('chain-local-workspace', 'chain_acceptance_is_independent_of_retention_and_scheduling', rp, lambda s: s.replace('                                        Some(body) => body,', '                                        Some(body) => { drop(body); self.replay(&node)? },'))
+add('chain-local-workspace', 'chain_acceptance_is_independent_of_retention_and_scheduling', rp, lambda s: s.replace('if self.try_grow(&mut flight, bytes) {\n                    (flight, base)', 'if false {\n                    (flight, base)'))
 
 def release_after_visit(s):
     return region(s, '    fn child<', '    // Shortest depth', lambda b: b.replace('        parent.release()?;\n','').replace('        let body = self.retain(&mut node, body)?;', '        if let Some(parent) = &node.parent { parent.release()?; }\n        let body = self.retain(&mut node, body)?;'))

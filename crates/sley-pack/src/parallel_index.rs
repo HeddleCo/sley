@@ -78,6 +78,7 @@ where
         external,
         progress,
         &ResolveMetrics::default(),
+        true,
     )
     .map_err(|e| resolved::into_git_error(e, |never| match never {}))
 }
@@ -93,13 +94,16 @@ where
     F: FnMut(&ObjectId) -> Result<Option<EncodedObject>>,
 {
     let objects = std::sync::Mutex::new(Vec::new());
+    let limits = options.resolve_limits();
+    let metrics = ResolveMetrics::default();
     let built = resolved::resolve_with_base(
         pack,
         format,
         options.threads(),
-        options.resolve_limits(),
+        limits,
         cancel,
         &|object: &ResolvedObject<'_>| {
+            metrics.charge_decoded(object.body.len() as u64, limits.max_total_decoded)?;
             objects
                 .lock()
                 .map_err(|_| GitError::InvalidObject("pack visitor poisoned".into()))?
@@ -112,7 +116,8 @@ where
         },
         external,
         &mut |_| {},
-        &ResolveMetrics::default(),
+        &metrics,
+        true,
     )
     .map_err(|e| resolved::into_git_error(e, |e| e))?;
     let mut objects = objects
@@ -143,18 +148,6 @@ where
         entries,
         checksum: built.pack_checksum,
     })
-}
-
-pub(crate) fn check_delta_depth(offset: usize, depth: usize, limits: PackReadLimits) -> Result<()> {
-    if depth <= limits.max_delta_depth {
-        return Ok(());
-    }
-    Err(GitError::InvalidFormat(format!(
-        "pack delta chain at offset {offset} has observed depth {depth}, which exceeds maximum \
-         depth (configured limit {}); raise PackReadLimits::max_delta_depth or run `git repack \
-         --depth={}`",
-        limits.max_delta_depth, limits.max_delta_depth
-    )))
 }
 
 pub(crate) fn inflate_exact(

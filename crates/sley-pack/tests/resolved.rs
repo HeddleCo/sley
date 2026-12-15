@@ -39,9 +39,12 @@ fn compressed(body: &[u8], out: &mut Vec<u8>) {
     z.write_all(body).expect("compress vector");
     out.extend(z.finish().expect("finish vector"));
 }
-fn finish(mut pack: Vec<u8>, count: u32) -> Vec<u8> {
+fn finish(pack: Vec<u8>, count: u32) -> Vec<u8> {
+    finish_as(pack, count, ObjectFormat::Sha1)
+}
+fn finish_as(mut pack: Vec<u8>, count: u32, format: ObjectFormat) -> Vec<u8> {
     pack[8..12].copy_from_slice(&count.to_be_bytes());
-    let checksum = digest_bytes(ObjectFormat::Sha1, &pack).expect("checksum vector");
+    let checksum = digest_bytes(format, &pack).expect("checksum vector");
     pack.extend_from_slice(checksum.as_bytes());
     pack
 }
@@ -133,6 +136,7 @@ fn pack_message(error: ResolveError<()>) -> String {
         ResolveError::ResolveOps { limit, attempted } => {
             format!("resolve_ops budget {limit} exceeded at operation {attempted}")
         }
+        ResolveError::MissingBase { oid } => format!("unresolved REF delta base {oid}"),
         _ => panic!("unexpected resolve error"),
     }
 }
@@ -470,7 +474,7 @@ fn delta_result_bomb_and_running_budgets_are_checked_before_visits() {
         ),
         (
             ResolveLimits {
-                max_total_decoded: 95,
+                max_total_decoded: 45,
                 ..ResolveLimits::default()
             },
             "max_total_decoded",
@@ -510,7 +514,17 @@ fn depth_51_is_refused_before_visiting_the_deep_object() {
         },
     )
     .expect_err("depth-51 refused");
-    assert!(pack_message(e).contains("observed depth 51"));
+    assert!(
+        matches!(
+            e,
+            ResolveError::DeltaDepth {
+                depth: 51,
+                limit: 50,
+                ..
+            }
+        ),
+        "expected typed depth refusal, got {e:?}"
+    );
     assert_eq!(count.load(Ordering::Relaxed), 51);
     assert!(
         resolve_pack(
@@ -535,7 +549,18 @@ fn thin_pack_is_an_unresolved_base_error() {
     p.extend_from_slice(&[42; 20]);
     compressed(&d, &mut p);
     let p = finish(p, 1);
-    assert!(error(&p, ResolveLimits::default()).contains("unresolved"));
+    let thin = resolve_pack(
+        &p,
+        ObjectFormat::Sha1,
+        1,
+        ResolveLimits::default(),
+        CancelFlag::never(),
+        &|_| Ok::<_, ()>(()),
+    );
+    assert!(
+        matches!(thin, Err(ResolveError::MissingBase { oid }) if oid.as_bytes() == [42; 20]),
+        "expected typed missing SHA-1 base, got {thin:?}"
+    );
 
     let mut late = pack_start();
     header(3, 4, &mut late);
@@ -560,7 +585,7 @@ fn thin_pack_is_an_unresolved_base_error() {
         },
     );
     assert!(
-        matches!(result, Err(ResolveError::Pack(_))),
+        matches!(result, Err(ResolveError::MissingBase { oid }) if oid.as_bytes() == [77; 20]),
         "an unresolved suffix must not return an index"
     );
     assert_eq!(
@@ -617,8 +642,154 @@ fn truncation_and_trailing_bytes_are_errors() {
     let trailing = finish(trailing, 3);
     assert!(error(&trailing, ResolveLimits::default()).contains("trailing"));
 }
+fn invalid_pack_reason(p: &[u8], format: ObjectFormat, expected: &str) {
+    let result = resolve_pack(
+        p,
+        format,
+        1,
+        ResolveLimits::default(),
+        CancelFlag::never(),
+        &|_| Ok::<_, ()>(()),
+    );
+    assert!(
+        matches!(&result, Err(ResolveError::Pack(
+            GitError::InvalidFormat(message) | GitError::InvalidObject(message)
+        )) if message.contains(expected)),
+        "expected {expected:?}, got {result:?}"
+    );
+}
+
 #[test]
-fn cancel_mid_pass_and_visitor_error_set_cancel_and_preserve_first_error() {
+fn mismatched_delta_base_size_is_rejected() {
+    for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+        let mut p = pack_start();
+        header(3, 1, &mut p);
+        compressed(b"x", &mut p);
+        let distance = p.len() - 12;
+        // The literal applies successfully if the base-size guard is absent.
+        let d = [2, 1, 1, b'y'];
+        header(6, d.len() as u64, &mut p);
+        ofs(distance, &mut p);
+        compressed(&d, &mut p);
+        invalid_pack_reason(&finish_as(p, 2, format), format, "delta base size mismatch");
+    }
+}
+
+#[test]
+fn corrupt_adler32_is_rejected() {
+    for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+        let mut p = pack_start();
+        header(3, 1, &mut p);
+        compressed(b"x", &mut p);
+        *p.last_mut().expect("Adler-32 byte") ^= 1;
+        invalid_pack_reason(&finish_as(p, 1, format), format, "invalid pack zlib stream");
+    }
+}
+
+#[test]
+fn corrupt_pack_trailer_is_rejected() {
+    for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+        let mut p = pack_start();
+        header(3, 1, &mut p);
+        compressed(b"x", &mut p);
+        let mut p = finish_as(p, 1, format);
+        *p.last_mut().expect("pack trailer byte") ^= 1;
+        invalid_pack_reason(&p, format, "pack checksum mismatch");
+    }
+}
+
+#[test]
+fn unsupported_pack_version_is_rejected() {
+    let mut p = pack_start();
+    p[7] = 4;
+    header(3, 1, &mut p);
+    compressed(b"x", &mut p);
+    invalid_pack_reason(
+        &finish(p, 1),
+        ObjectFormat::Sha1,
+        "unsupported pack version",
+    );
+}
+
+#[test]
+fn reserved_pack_object_types_are_rejected() {
+    for kind in [0, 5] {
+        let mut p = pack_start();
+        header(kind, 1, &mut p);
+        compressed(b"x", &mut p);
+        invalid_pack_reason(
+            &finish(p, 1),
+            ObjectFormat::Sha1,
+            &format!("invalid pack object type {kind}"),
+        );
+    }
+}
+
+#[test]
+fn sha256_thin_pack_preserves_full_missing_base_oid() {
+    let format = ObjectFormat::Sha256;
+    let mut p = pack_start();
+    let d = [1, 1, 1, b'x'];
+    header(7, d.len() as u64, &mut p);
+    let mut expected = [42; 32];
+    expected[31] = 77;
+    p.extend_from_slice(&expected);
+    compressed(&d, &mut p);
+    let result = resolve_pack(
+        &finish_as(p, 1, format),
+        format,
+        1,
+        ResolveLimits::default(),
+        CancelFlag::never(),
+        &|_| Ok::<_, ()>(()),
+    );
+    assert!(
+        matches!(result, Err(ResolveError::MissingBase { oid }) if oid.as_bytes() == expected),
+        "expected typed missing SHA-256 base, got {result:?}"
+    );
+}
+
+#[test]
+fn settling_charges_each_relaxation_batch_and_deferred_scan() {
+    const ROOTS: usize = 128;
+    const WORK_BEFORE_SETTLE: u64 = 2 * ROOTS as u64 + 4;
+    let mut p = chains(ROOTS, 0, 1, false);
+    p.truncate(p.len() - 20);
+    let parent = append_delta(&mut p, 12, 1, 1);
+    let deferred = append_delta(&mut p, parent, 1, 2);
+    let p = finish(p, ROOTS as u32 + 2);
+    for max_resolve_ops in WORK_BEFORE_SETTLE..=WORK_BEFORE_SETTLE + 4 {
+        let metrics = ResolveMetrics::default();
+        let result = resolve_pack_with_metrics(
+            &p,
+            ObjectFormat::Sha1,
+            1,
+            ResolveLimits {
+                max_delta_depth: 1,
+                max_resolve_ops,
+                ..ResolveLimits::default()
+            },
+            CancelFlag::never(),
+            &|_| Ok::<_, ()>(()),
+            &metrics,
+        );
+        if max_resolve_ops == WORK_BEFORE_SETTLE + 4 {
+            assert!(
+                matches!(result, Err(ResolveError::DeltaDepth { offset, depth: 2, limit: 1 }) if offset == deferred as u64),
+                "expected a depth refusal after settling, got {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(ResolveError::ResolveOps { limit, attempted }) if limit == max_resolve_ops && attempted == max_resolve_ops + 1),
+                "settling exceeded the op budget {max_resolve_ops}, got {result:?}"
+            );
+        }
+        assert_eq!(metrics.resolve_ops(), max_resolve_ops);
+    }
+}
+
+#[test]
+fn caller_cancellation_and_visitor_failure_preserve_first_error() {
     let p = chains(16, 2, 32, false);
     let source = AtomicCancel::new();
     let count = AtomicUsize::new(0);
@@ -650,7 +821,11 @@ fn cancel_mid_pass_and_visitor_error_set_cancel_and_preserve_first_error() {
     )
     .expect_err("visitor error");
     assert!(matches!(e, ResolveError::Visitor(Stop(7))));
-    assert!(source.is_cancelled());
+    assert!(
+        !source.is_cancelled(),
+        "visitor error set the caller's cancel flag"
+    );
+    source.cancel();
     let e = resolve_pack(
         &p,
         ObjectFormat::Sha1,
@@ -876,7 +1051,7 @@ fn replay_work_cannot_exceed_the_shared_decoded_budget() {
         ObjectFormat::Sha1,
         1,
         ResolveLimits {
-            max_total_decoded: (2 * SIZE + 1024) as u64,
+            max_total_decoded: (3 * SIZE + 1024) as u64,
             max_live_base_bytes: 0,
             ..ResolveLimits::default()
         },
@@ -907,7 +1082,7 @@ fn replayed_delta_result_budget_is_shared_across_workers() {
         ObjectFormat::Sha1,
         16,
         ResolveLimits {
-            max_total_decoded: (160 * SIZE) as u64,
+            max_total_decoded: (180 * SIZE) as u64,
             max_live_base_bytes: 0,
             ..ResolveLimits::default()
         },
@@ -1102,7 +1277,7 @@ fn caller_admission_rejection_is_preserved_without_returning_a_build() {
         result,
         Err(ResolveError::Visitor(AdmissionRejected))
     ));
-    assert!(cancel.is_cancelled());
+    assert!(!cancel.is_cancelled());
     assert_eq!(calls.load(Ordering::Relaxed), 1);
 }
 
@@ -1452,7 +1627,16 @@ fn in_flight_gate_serializes_sixteen_roots_and_bounds_peak_memory() {
 
 #[test]
 fn flight_reservations_release_after_errors_and_waiters_observe_cancel() {
-    let p = chains(16, 2, 32768, false);
+    let mut p = chains(16, 2, 32768, false);
+    p.truncate(p.len() - 20);
+    let mut d = Vec::new();
+    varint(32768, &mut d);
+    varint(0, &mut d);
+    let distance = p.len() - 12;
+    header(6, d.len() as u64, &mut p);
+    ofs(distance, &mut p);
+    compressed(&d, &mut p);
+    let p = finish(p, 49);
     for visitor_error in [false, true] {
         let metrics = ResolveMetrics::default();
         let cancel = AtomicCancel::new();
@@ -1462,14 +1646,13 @@ fn flight_reservations_release_after_errors_and_waiters_observe_cancel() {
             ObjectFormat::Sha1,
             16,
             ResolveLimits {
-                max_in_flight_bytes: 3 * 32768,
+                max_in_flight_bytes: 32768,
                 ..ResolveLimits::default()
             },
             CancelFlag::new(&cancel),
             &|_| {
                 calls.fetch_add(1, Ordering::Relaxed);
                 if visitor_error {
-                    cancel.cancel();
                     Err(7)
                 } else {
                     cancel.cancel();
@@ -1487,7 +1670,7 @@ fn flight_reservations_release_after_errors_and_waiters_observe_cancel() {
             ));
         }
         assert_eq!(calls.load(Ordering::Relaxed), 1);
-        assert!(cancel.is_cancelled());
+        assert_eq!(cancel.is_cancelled(), !visitor_error);
         assert_eq!(
             metrics.in_flight_bytes(),
             0,
@@ -1496,7 +1679,7 @@ fn flight_reservations_release_after_errors_and_waiters_observe_cancel() {
     }
     let metrics = ResolveMetrics::default();
     let err = resolve_pack_with_metrics(
-        &p,
+        &chains(1, 1, 32768, false),
         ObjectFormat::Sha1,
         16,
         ResolveLimits {
@@ -1512,7 +1695,7 @@ fn flight_reservations_release_after_errors_and_waiters_observe_cancel() {
     assert_eq!(metrics.peak_in_flight_bytes(), 0);
     let calls = AtomicUsize::new(0);
     let e = resolve_pack(
-        &p,
+        &chains(1, 1, 32768, false),
         ObjectFormat::Sha1,
         16,
         ResolveLimits {
@@ -1527,10 +1710,176 @@ fn flight_reservations_release_after_errors_and_waiters_observe_cancel() {
     )
     .expect_err("two bodies alone leave no room for the delta stream");
     assert!(pack_message(e).contains("max_in_flight_bytes"));
-    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
     println!(
         "flight: visitor/cancel errors release all leases; oversized workspace refused before allocation"
     );
+}
+
+#[test]
+fn decoded_meter_counts_discovery_resolution_replay_and_parse_at_the_boundary() {
+    const SIZE: usize = 32;
+    let mut p = pack_start();
+    header(3, SIZE as u64, &mut p);
+    compressed(&[0; SIZE], &mut p);
+    let parent = append_delta(&mut p, 12, SIZE, 1);
+    append_delta(&mut p, parent, SIZE, 2);
+    append_delta(&mut p, parent, SIZE, 3);
+    let p = finish(p, 4);
+    let stream = delta(SIZE, 0).len() as u64;
+    let discovery = SIZE as u64 + 3 * stream;
+    let resolution = 4 * SIZE as u64 + 3 * stream;
+    let replay = 2 * SIZE as u64 + stream;
+    let total = discovery + resolution + replay;
+    let limits = ResolveLimits {
+        max_live_base_bytes: 0,
+        max_total_decoded: total,
+        ..ResolveLimits::default()
+    };
+    for limit in [total, total - 1] {
+        let metrics = ResolveMetrics::default();
+        let result = resolve_pack_with_metrics(
+            &p,
+            ObjectFormat::Sha1,
+            1,
+            ResolveLimits {
+                max_total_decoded: limit,
+                ..limits
+            },
+            CancelFlag::never(),
+            &|_| Ok::<_, ()>(()),
+            &metrics,
+        );
+        if limit == total {
+            assert_eq!(result.expect("exact decoded budget").objects.len(), 4);
+            assert_eq!(
+                metrics.decoded_bytes(),
+                total,
+                "shared discovery, resolution and replay"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(ResolveError::Pack(GitError::ResourceLimit {
+                    kind: sley_core::ResourceLimitKind::ResolveTotalDecoded, attempted, ..
+                })) if attempted == total),
+                "one byte over the decoded budget must fail, got {result:?}"
+            );
+            assert_eq!(metrics.decoded_bytes(), total - SIZE as u64);
+        }
+    }
+
+    let parsed_total = total + 4 * SIZE as u64;
+    let options = |limit| {
+        PackIndexOptions::default()
+            .with_threads(1)
+            .with_resolve_limits(ResolveLimits {
+                max_total_decoded: limit,
+                ..limits
+            })
+    };
+    assert_eq!(
+        PackFile::parse_with_options(&p, ObjectFormat::Sha1, options(parsed_total))
+            .expect("exact shared parse budget")
+            .entries
+            .len(),
+        4
+    );
+    let parsed = PackFile::parse_with_options(&p, ObjectFormat::Sha1, options(parsed_total - 1));
+    assert!(
+        matches!(parsed, Err(GitError::ResourceLimit {
+            kind: sley_core::ResourceLimitKind::ResolveTotalDecoded, attempted, ..
+        }) if attempted == parsed_total),
+        "one byte over the shared parse budget must fail, got {parsed:?}"
+    );
+}
+
+#[test]
+fn unrelated_large_blob_does_not_inflate_delta_workspace() {
+    use sley_core::ResourceLimitKind::ResolveInFlight;
+    const LARGE: usize = 700 * 1024;
+    const SMALL: usize = 400 * 1024;
+    let mut p = pack_start();
+    header(3, LARGE as u64, &mut p);
+    compressed(&vec![0; LARGE], &mut p);
+    let parent = p.len();
+    header(3, SMALL as u64, &mut p);
+    compressed(&vec![0; SMALL], &mut p);
+    append_delta(&mut p, parent, SMALL, 1);
+    let p = finish(p, 3);
+    let need = 2 * SMALL + delta(SMALL, 1).len();
+    for gate in [1024 * 1024, need, need - 1] {
+        let metrics = ResolveMetrics::default();
+        let result = resolve_pack_with_metrics(
+            &p,
+            ObjectFormat::Sha1,
+            2,
+            ResolveLimits {
+                max_in_flight_bytes: gate,
+                ..ResolveLimits::default()
+            },
+            CancelFlag::never(),
+            &|_| Ok::<_, ()>(()),
+            &metrics,
+        );
+        if gate >= need {
+            assert_eq!(
+                result
+                    .expect("unrelated large blob and delta both fit")
+                    .objects
+                    .len(),
+                3
+            );
+        } else {
+            assert!(
+                matches!(result, Err(ResolveError::Pack(GitError::ResourceLimit {
+                    kind: ResolveInFlight, limit, attempted
+                })) if limit == gate as u64 && attempted == need as u64),
+                "workspace must refuse the over-limit chain, got {result:?}"
+            );
+        }
+        assert!(metrics.peak_in_flight_bytes() <= gate);
+        assert_eq!(metrics.in_flight_bytes(), 0);
+    }
+}
+
+#[test]
+fn large_and_small_roots_can_hold_workspaces_concurrently() {
+    use std::{sync::mpsc::sync_channel, time::Duration};
+    let mut p = pack_start();
+    header(3, 700, &mut p);
+    compressed(&[0; 700], &mut p);
+    header(3, 16, &mut p);
+    compressed(&[0; 16], &mut p);
+    let p = finish(p, 2);
+    let metrics = ResolveMetrics::default();
+    let (big, big_started) = sync_channel(1);
+    let (small, small_started) = sync_channel(1);
+    let (big_started, small_started) = (Mutex::new(big_started), Mutex::new(small_started));
+    resolve_pack_with_metrics(
+        &p,
+        ObjectFormat::Sha1,
+        2,
+        ResolveLimits {
+            max_in_flight_bytes: 1024,
+            ..ResolveLimits::default()
+        },
+        CancelFlag::never(),
+        &|o| {
+            let (send, receive) = if o.body.len() == 700 {
+                (&big, &small_started)
+            } else {
+                (&small, &big_started)
+            };
+            send.send(()).expect("signal active visitor");
+            receive
+                .lock()
+                .expect("lock visitor signal")
+                .recv_timeout(Duration::from_secs(2))
+        },
+        &metrics,
+    )
+    .expect("large and small visitors must overlap");
+    assert_eq!(metrics.peak_in_flight_bytes(), 716);
 }
 
 #[test]
@@ -1708,7 +2057,10 @@ fn million_tiny_leaves_stop_at_resolve_op_budget() {
         assert_eq!(metrics.resolve_ops(), limit);
         assert_eq!(metrics.in_flight_bytes(), 0);
         assert_eq!(metrics.live_base_bytes(), 0);
-        assert!(cancel.is_cancelled());
+        assert!(
+            !cancel.is_cancelled(),
+            "op refusal changed caller cancellation"
+        );
         assert!(
             calls.load(Ordering::Relaxed) < 1000,
             "must stop before walking the million leaves"
@@ -1887,13 +2239,11 @@ fn trusted_errors_leave_process_interrupt_clear() {
         )
         .expect_err("untrusted pack also fails");
         assert!(
-            cancel.is_cancelled(),
-            "visitor API sets its cancellation source"
+            !cancel.is_cancelled(),
+            "pack error set the caller's cancel flag"
         );
     }
-    println!(
-        "trusted errors: checksum, depth, thin and worker failures preserve interrupt; public visitor sets cancel"
-    );
+    println!("trusted and bounded errors preserve the caller's interrupt flag");
 }
 
 #[test]
@@ -2004,13 +2354,14 @@ fn finite_limits_cannot_enter_unaccounted_trusted_discovery() {
         &|_| Ok::<_, ()>(()),
         &metrics,
     )
-    .expect("explicit trusted policy");
+    .expect("explicit unlimited visitor policy");
+    assert_eq!(metrics.resolve_ops(), 5);
     assert_eq!(
-        (metrics.resolve_ops(), metrics.peak_in_flight_bytes()),
-        (0, 0)
+        metrics.decoded_bytes(),
+        3 * 32 + 2 * delta(32, 0).len() as u64
     );
     println!(
-        "policy isolation: each finite field, threads 0/1/2/16, default/new builders and both builder orders accounted; explicit unlimited has zero accounting"
+        "policy isolation: each finite field, both builder orders and unlimited visitor accounting"
     );
 }
 
@@ -2443,7 +2794,7 @@ fn chain_acceptance_is_independent_of_retention_and_scheduling() {
     let p = chains(16, 50, 4096, false);
     let limits = ResolveLimits {
         max_live_base_bytes: 3 * 4096,
-        max_total_decoded: 2 * 16 * 51 * 4096,
+        max_total_decoded: 2 * 16 * (51 * 4096 + 50 * delta(4096, 0).len() as u64),
         max_resolve_ops: 16 * (2 + 3 * 50),
         ..ResolveLimits::default()
     };
@@ -2727,7 +3078,14 @@ fn maximum_custom_depth_does_not_saturate_and_retry_forever() {
     let _ = done.send(());
     watchdog.join().expect("watchdog joined");
     assert!(
-        matches!(result, Err(ResolveError::Pack(GitError::InvalidFormat(ref m))) if m.contains("observed depth 65536") && m.contains("65535")),
+        matches!(
+            result,
+            Err(ResolveError::DeltaDepth {
+                depth: 65536,
+                limit: 65535,
+                ..
+            })
+        ),
         "{result:?}"
     );
     assert_eq!(
