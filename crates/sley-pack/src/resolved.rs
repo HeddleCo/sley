@@ -420,7 +420,26 @@ fn charge_bytes(total: &AtomicU64, size: u64, limit: u64) -> Result<()> {
             )
         })
 }
+fn checked_metadata_sum(bytes: impl IntoIterator<Item = usize>) -> Option<usize> {
+    bytes.into_iter().try_fold(0, usize::checked_add)
+}
+fn metadata_estimate(
+    estimate: Option<usize>,
+    limits: ResolveLimits,
+    trusted: bool,
+) -> Result<usize> {
+    match estimate {
+        Some(bytes) => Ok(bytes),
+        None if trusted => Ok(usize::MAX),
+        None => Err(budget(
+            ResourceLimitKind::ResolveInFlight,
+            limits.max_in_flight_bytes as u64,
+            (usize::MAX as u64).saturating_add(1),
+        )),
+    }
+}
 fn allocation<T>(v: &Vec<T>) -> usize {
+    // Vec guarantees its allocated byte capacity fits in isize.
     v.capacity() * std::mem::size_of::<T>()
 }
 fn reserve<T>(size: usize) -> Result<Vec<T>> {
@@ -1407,15 +1426,7 @@ where
             .checked_mul(slots)
             .and_then(|slots| slots.checked_mul(slot_bytes))
             .and_then(|bytes| self.metadata_base.checked_add(bytes));
-        match estimate {
-            Some(bytes) => Ok(bytes),
-            None if self.trusted => Ok(usize::MAX),
-            None => Err(budget(
-                ResourceLimitKind::ResolveInFlight,
-                self.limits.max_in_flight_bytes as u64,
-                (usize::MAX as u64).saturating_add(1),
-            )),
-        }
+        metadata_estimate(estimate, self.limits, self.trusted)
     }
 
     fn run<'a, P: FnMut(PackIndexProgress)>(
@@ -1676,30 +1687,49 @@ where
         }
     }
     let refs = grouped;
-    let links = children.iter().map(allocation).sum::<usize>()
-        + refs.iter().map(|r| allocation(&r.1)).sum::<usize>();
-    let discovery_metadata = allocation(&entries)
-        + allocation(&roots)
-        + allocation(&children)
-        + allocation(&refs)
-        + 2 * links;
+    let estimate = |bytes| metadata_estimate(bytes, limits, trusted);
+    let links = checked_metadata_sum(
+        children
+            .iter()
+            .map(allocation)
+            .chain(refs.iter().map(|r| allocation(&r.1))),
+    );
+    let discovery_metadata = estimate(links.and_then(|links| {
+        checked_metadata_sum([
+            allocation(&entries),
+            allocation(&roots),
+            allocation(&children),
+            allocation(&refs),
+            links.checked_mul(2)?,
+        ])
+    }))?;
+    let grouping_metadata = estimate(discovery_metadata.checked_add(ref_input))?;
     metrics
         .metadata
-        .fetch_max(discovery_metadata + ref_input, AtomicOrdering::Relaxed);
+        .fetch_max(grouping_metadata, AtomicOrdering::Relaxed);
     let mut output = reserve(entries.len())?;
     output.resize_with(entries.len(), || None);
-    let buffers = allocation(&entries) + allocation(&output);
-    let metadata =
-        discovery_metadata + allocation(&output) + 2 * entries.len() * std::mem::size_of::<u32>();
-    metrics.metadata.fetch_max(
-        metadata.max(
-            buffers
-                + entries.len()
-                    * (std::mem::size_of::<PackIndexEntry>()
-                        + std::mem::size_of::<PackIndexedObject>()),
-        ),
-        AtomicOrdering::Relaxed,
-    );
+    let metadata = estimate(
+        entries
+            .len()
+            .checked_mul(2 * std::mem::size_of::<u32>())
+            .and_then(|queue_bytes| {
+                checked_metadata_sum([discovery_metadata, allocation(&output), queue_bytes])
+            }),
+    )?;
+    let index_metadata = estimate(
+        entries
+            .len()
+            .checked_mul(
+                std::mem::size_of::<PackIndexEntry>() + std::mem::size_of::<PackIndexedObject>(),
+            )
+            .and_then(|index_bytes| {
+                checked_metadata_sum([allocation(&entries), allocation(&output), index_bytes])
+            }),
+    )?;
+    metrics
+        .metadata
+        .fetch_max(metadata.max(index_metadata), AtomicOrdering::Relaxed);
     let engine = Engine {
         pack,
         entries: &entries,
@@ -1750,9 +1780,10 @@ where
             .filter(|(_, r)| !r.1.is_empty())
             .map(|(i, _)| i as u32)
             .collect();
+        let pending_metadata = estimate(metadata.checked_add(allocation(&pending)))?;
         metrics
             .metadata
-            .fetch_max(metadata + allocation(&pending), AtomicOrdering::Relaxed);
+            .fetch_max(pending_metadata, AtomicOrdering::Relaxed);
         for slot in pending {
             cancel.check()?;
             let oid = engine.state()?.refs[slot as usize].0;
@@ -1807,14 +1838,22 @@ where
     }
     drop(entries);
     let index = PackIndex::write_v2(format, &indexed, &checksum)?;
-    metrics.metadata.fetch_max(
-        allocation(&indexed)
-            + allocation(&objects)
-            + allocation(&index)
-            + indexed.len()
-                * (std::mem::size_of::<&PackIndexEntry>() + 2 * std::mem::size_of::<u64>()),
-        AtomicOrdering::Relaxed,
-    );
+    let index_metadata = estimate(
+        indexed
+            .len()
+            .checked_mul(std::mem::size_of::<&PackIndexEntry>() + 2 * std::mem::size_of::<u64>())
+            .and_then(|scratch_bytes| {
+                checked_metadata_sum([
+                    allocation(&indexed),
+                    allocation(&objects),
+                    allocation(&index),
+                    scratch_bytes,
+                ])
+            }),
+    )?;
+    metrics
+        .metadata
+        .fetch_max(index_metadata, AtomicOrdering::Relaxed);
     cancel.check()?;
     Ok(PackIndexBuild {
         index,

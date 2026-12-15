@@ -193,3 +193,21 @@ fn worker_metadata_overflow_is_refused_or_saturated() {
         usize::MAX
     );
 }
+
+#[test]
+fn metadata_base_overflow_is_refused_or_saturated() {
+    let limits = ResolveLimits::default();
+    let estimate = || checked_metadata_sum([usize::MAX - 1, 1, 1]);
+
+    assert!(matches!(
+        metadata_estimate(estimate(), limits, false),
+        Err(GitError::ResourceLimit {
+            kind: ResourceLimitKind::ResolveInFlight,
+            ..
+        })
+    ));
+    assert_eq!(
+        metadata_estimate(estimate(), limits, true).expect("trusted estimate"),
+        usize::MAX
+    );
+}
