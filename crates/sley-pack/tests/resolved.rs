@@ -11,7 +11,7 @@ use std::io::Write;
 use std::sync::Barrier;
 use std::sync::{
     Mutex,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 fn varint(mut n: u64, out: &mut Vec<u8>) {
@@ -1595,7 +1595,11 @@ fn flight_reservations_release_after_errors_and_parked_waiters_observe_cancel() 
     for visitor_error in [false, true] {
         let metrics = ResolveMetrics::default();
         let cancel = AtomicCancel::new();
-        let calls = AtomicUsize::new(0);
+        let (calls, parked, left) = (
+            AtomicUsize::new(0),
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+        );
         let result = resolve_pack_with_metrics(
             &p,
             ObjectFormat::Sha1,
@@ -1604,21 +1608,31 @@ fn flight_reservations_release_after_errors_and_parked_waiters_observe_cancel() 
             CancelFlag::new(&cancel),
             &|_| {
                 calls.fetch_add(1, Ordering::Relaxed);
-                if !wait_for(|| metrics.flight_waiters() == 1) {
-                    return Err(1);
-                }
+                parked.store(
+                    wait_for(|| metrics.flight_waiters() == 1),
+                    Ordering::Release,
+                );
                 if visitor_error {
                     return Err(7);
                 }
                 cancel.cancel();
                 // This visitor still holds the whole gate: only cancellation frees the waiter.
-                if wait_for(|| metrics.flight_waiters() == 0) {
-                    Ok(())
-                } else {
-                    Err(2)
-                }
+                left.store(
+                    wait_for(|| metrics.flight_waiters() == 0),
+                    Ordering::Release,
+                );
+                Ok(())
             },
             &metrics,
+        );
+        assert!(
+            parked.load(Ordering::Acquire),
+            "no worker parked at the full gate"
+        );
+        assert_eq!(
+            left.load(Ordering::Acquire),
+            !visitor_error,
+            "the parked waiter must leave on cancellation while the gate is still held"
         );
         if visitor_error {
             assert!(
