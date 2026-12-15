@@ -170,3 +170,26 @@ fn exact_inflate_never_decodes_past_the_charged_size() {
         }
     }
 }
+
+#[test]
+fn worker_metadata_overflow_is_refused_or_saturated() {
+    let source = AtomicCancel::new();
+    let metrics = ResolveMetrics::default();
+    let mut engine = settling(&[], &source, &metrics);
+    engine.limits = ResolveLimits::unlimited();
+    // Overflow at the per-slot multiplication on either pointer width.
+    let workers = usize::MAX / (usize::from(u16::MAX) + 1);
+
+    assert!(matches!(
+        engine.worker_metadata(workers),
+        Err(GitError::ResourceLimit {
+            kind: ResourceLimitKind::ResolveInFlight,
+            ..
+        })
+    ));
+    engine.trusted = true;
+    assert_eq!(
+        engine.worker_metadata(workers).expect("trusted estimate"),
+        usize::MAX
+    );
+}

@@ -1397,6 +1397,27 @@ where
         }
         Ok(roots)
     }
+    fn worker_metadata(&self, workers: usize) -> Result<usize> {
+        let slots = self.limits.max_delta_depth.min(u16::MAX as usize) + 1;
+        let slot_bytes = std::mem::size_of::<Node<'_>>()
+            + std::mem::size_of::<Retained<'_>>()
+            + 32
+            + 6 * std::mem::size_of::<usize>();
+        let estimate = workers
+            .checked_mul(slots)
+            .and_then(|slots| slots.checked_mul(slot_bytes))
+            .and_then(|bytes| self.metadata_base.checked_add(bytes));
+        match estimate {
+            Some(bytes) => Ok(bytes),
+            None if self.trusted => Ok(usize::MAX),
+            None => Err(budget(
+                ResourceLimitKind::ResolveInFlight,
+                self.limits.max_in_flight_bytes as u64,
+                (usize::MAX as u64).saturating_add(1),
+            )),
+        }
+    }
+
     fn run<'a, P: FnMut(PackIndexProgress)>(
         &'a self,
         roots: &[u32],
@@ -1415,21 +1436,21 @@ where
             .max(1)
             .min(self.entries.len())
             .min(self.worker_limit);
+        let metadata = match self.worker_metadata(workers) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.fail(error.into());
+                return;
+            }
+        };
+        self.metrics
+            .metadata
+            .fetch_max(metadata, AtomicOrdering::Relaxed);
         let queues: Vec<Mutex<VecDeque<Arc<Node<'a>>>>> =
             (0..workers).map(|_| Mutex::new(VecDeque::new())).collect();
         // Seed unclaimed roots too: no worker can observe zero between a root
         // claim and its publication. Enqueue increments before exposing a node.
         let outstanding = AtomicUsize::new(root_count);
-        self.metrics.metadata.fetch_max(
-            self.metadata_base
-                + workers
-                    * (self.limits.max_delta_depth.min(u16::MAX as usize) + 1)
-                    * (std::mem::size_of::<Node<'_>>()
-                        + std::mem::size_of::<Retained<'_>>()
-                        + 32
-                        + 6 * std::mem::size_of::<usize>()),
-            AtomicOrdering::Relaxed,
-        );
         let completed = AtomicUsize::new(0);
         let initial = *count;
         std::thread::scope(|scope| {
