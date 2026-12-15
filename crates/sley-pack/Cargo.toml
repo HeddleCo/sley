@@ -6,6 +6,9 @@ repository.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+# Review/timing scripts and their fixtures are developer tools, not crate inputs;
+# the Rust tests' pack and idx fixtures stay in the package.
+exclude = ["tests/support/", "tests/fixtures/resolved/timing-*"]
 
 [dependencies]
 crc32fast = "1.5.5"

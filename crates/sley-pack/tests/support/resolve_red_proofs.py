@@ -18,7 +18,8 @@ rp = Path('crates/sley-pack/src/resolved.rs')
 pp = Path('crates/sley-pack/src/parallel_index.rs')
 lp = Path('crates/sley-pack/src/limits.rs')
 cp = Path('crates/sley-core/src/lib.rs')
-original = {p: p.read_text() for p in (rp, pp, lp, cp)}
+dp = Path('crates/sley-pack/src/read.rs')
+original = {p: p.read_text() for p in (rp, pp, lp, cp, dp)}
 env = os.environ.copy()
 env['RUSTUP_TOOLCHAIN'] = 'stable'
 probes = []
@@ -36,10 +37,11 @@ add('legacy-index-route', 'trusted_legacy_defaults_remain_unlimited_and_explicit
 add('legacy-parse-route', 'trusted_legacy_defaults_remain_unlimited_and_explicit_caps_apply', pp, lambda s: s.replace('let limits = options.resolve_limits();', 'let limits = ' + small_limit + ';'))
 add('shared-flight-gates', 'in_flight_gate_serializes_sixteen_roots_and_bounds_peak_memory', rp, gate_off)
 add('worker-arena-bound', 'in_flight_gate_serializes_sixteen_roots_and_bounds_peak_memory', rp, lambda s: s.replace('.min(self.worker_limit)', ''))
-add('flight-lease-lifetime', 'in_flight_gate_serializes_sixteen_roots_and_bounds_peak_memory', rp, lambda s: s.replace('let flight = self.flight(self.workspace(None, index)?)?;', 'let mut flight = self.flight(self.workspace(None, index)?)?; flight.shrink(0);'))
-add('flight-error-release', 'flight_reservations_release_after_errors_and_waiters_observe_cancel', rp, lambda s: s.replace('self.shrink(0);', ''))
-add('delta-stream-workspace', 'flight_reservations_release_after_errors_and_waiters_observe_cancel', rp, lambda s: s.replace('base.checked_add(d.header.size)', 'Some(base)'))
-add('replay-base-workspace', 'flight_reservations_release_after_errors_and_waiters_observe_cancel', rp, lambda s: s.replace('base.checked_add(d.header.size)', 'Some(d.header.size)'))
+flight_test = 'flight_reservations_release_after_errors_and_parked_waiters_observe_cancel'
+add('flight-lease-lifetime', 'in_flight_gate_serializes_sixteen_roots_and_bounds_peak_memory', rp, lambda s: s.replace('let flight = self.flight(self.admit(self.entries[index].peak)?)?;', 'let flight = self.flight(0)?;'))
+add('flight-error-release', flight_test, rp, lambda s: s.replace('            self.used.fetch_sub(self.bytes, AtomicOrdering::AcqRel);\n', ''))
+add('delta-stream-workspace', flight_test, rp, lambda s: s.replace('    base.saturating_add(d.header.size)\n', '    base\n'))
+add('replay-base-workspace', flight_test, rp, lambda s: s.replace('    base.saturating_add(d.header.size)\n', '    d.header.size\n'))
 add('resolve-op-ceiling', 'million_tiny_leaves_stop_at_resolve_op_budget', rp, lambda s: s.replace('.filter(|next| *next <= limit)', '.filter(|_| true)'))
 add('discovery-op-charge', 'resolve_ops_counts_discovery_inflate_apply_and_replay', rp, lambda s: s.replace('        resolve_op(metrics, limits.max_resolve_ops)?;', ''))
 add('inflate-op-charge', 'resolve_ops_counts_discovery_inflate_apply_and_replay', rp, lambda s: region(s, '    fn inflate(&self,', '    fn apply(&self,', lambda b: b.replace('        self.operation()?;', '')))
@@ -51,9 +53,11 @@ def thin(s):
     return s.replace('let (oid, object_type, crc32, _) = entry.ok_or_else(|| invalid("unresolved pack entry"))?;', 'let Some((oid, object_type, crc32, _)) = entry else { continue };')
 add('thin-completion', 'thin_pack_is_an_unresolved_base_error', rp, thin)
 add('caller-verifier-error', 'caller_admission_rejection_is_preserved_without_returning_a_build', rp, lambda s: s.replace('self.fail(ResolveError::Visitor(error));\n            return Err(GitError::Cancelled.into());', 'drop(error);'))
-# Round 5: the same byte-derived bound on both policies, with the existing
-# 64K count cap retained so the physical-input assertion must detect the defect.
-add('physical-preallocation-bound', 'lying_maximum_object_count_over_one_kib_has_bounded_allocation', lp, lambda s: s.replace('.min(entry_bytes / MIN_PACK_ENTRY_BYTES as usize)', ''))
+# The byte-derived count bound, typed and checked before descriptors are reserved.
+count_check = '    if count as u64 > limit {\n        return Err(budget(ResourceLimitKind::ResolveObjects, limit, count as u64).into());\n    }\n'
+count_fetch = '        .fetch_max(allocation(&entries), AtomicOrdering::Relaxed);\n'
+add('count-before-metadata', 'physical_count_refusal_is_typed_before_any_metadata', rp, lambda s: s.replace(count_check, '').replace(count_fetch, count_fetch + count_check, 1))
+add('physical-count-typing', 'physical_count_refusal_is_typed_before_any_metadata', rp, lambda s: s.replace('budget(ResourceLimitKind::ResolveObjects, limit, count as u64)', 'invalid("too many pack objects")'))
 for test in ['object_count_budget_is_typed', 'object_bytes_budget_is_typed', 'decoded_bytes_budget_is_typed', 'workspace_fit_budget_is_typed']:
     add('typed-' + test, test, rp, lambda s: region(s, 'fn budget(', '\nfn invalid(', lambda b: b[:b.index('    GitError::ResourceLimit')] + '    invalid(&format!("{kind}: limit {limit}, attempted {attempted}"))\n}'))
 add('legacy-ops-index-typing', 'legacy_operation_budget_remains_typed', rp, lambda s: s.replace('budget(ResourceLimitKind::ResolveOps, limit, attempted)', 'invalid(&format!("resolve_ops {limit} {attempted}"))'))
@@ -81,12 +85,12 @@ add('small-pack-progress', 'trusted_small_packs_keep_intermediate_progress', rp,
 
 add('untrusted-speculation', 'embedded_zlib_members_have_linear_discovery_cpu_cost', rp, lambda s: region(s, 'fn discover<E>(', '// Only an explicitly unlimited', lambda b: b.replace('if trusted {', 'if true {')))
 
-add('workspace-overflow-typing', 'workspace_arithmetic_overflow_stays_a_typed_budget_error', rp, lambda s: region(s, '    fn workspace(', '    fn try_grow(', lambda b: b.replace('budget(\n                ResourceLimitKind::ResolveInFlight,\n                limit,\n                bytes.unwrap_or(u64::MAX),\n            )', 'invalid("workspace overflow")')))
+add('workspace-overflow-typing', 'workspace_arithmetic_overflow_stays_a_typed_budget_error', rp, lambda s: s.replace('return Err(budget(ResourceLimitKind::ResolveInFlight, limit, need));', 'return Err(invalid("workspace overflow"));'))
 
 add('subtree-stealing', 'one_hot_family_is_stolen_by_multiple_workers', rp, lambda s: s.replace('item = pop((worker + other) % workers, true)?\n                                            .map(|node| (node, None));', 'let _ = other; item = None;'))
 add('panic-unwind-stop', 'panicking_visitor_stops_idle_workers_before_watchdog', rp, lambda s: s.replace('let _unwind = UnwindStop(|| self.fail(ResolveError::Panic));', 'let _unwind = ();'))
 def release_before_base(s):
-    return region(s, '    fn child<', '    // Shortest depth', lambda b: b.replace('        parent.release()?;\n', '').replace('        let bytes = self.workspace(', '        parent.release()?;\n        let bytes = self.workspace('))
+    return region(s, '    fn child<', '    // Shortest depth', lambda b: b.replace('        parent.release()?;\n', '').replace('        let bytes = self.required(', '        parent.release()?;\n        let bytes = self.required('))
 add('dependent-release-order', 'last_dependent_releases_base_before_visiting_child', rp, release_before_base)
 
 # Original hostile-input contracts retained by the scheduler change.
@@ -132,6 +136,32 @@ def release_after_visit(s):
     return region(s, '    fn child<', '    // Shortest depth', lambda b: b.replace('        parent.release()?;\n','').replace('        let body = self.retain(&mut node, body)?;', '        if let Some(parent) = &node.parent { parent.release()?; }\n        let body = self.retain(&mut node, body)?;'))
 add('dependent-release-before-visitor', 'last_dependent_releases_base_before_visiting_child', rp, release_after_visit)
 
+# Round 11 (c-7723966812): every guard added or isolated in the final fix round.
+def lib(name, test, path, mutate):
+    add(name, 'resolved::tests::' + test, path, mutate, 'lib')
+def overlong_discovery(s):
+    s = s.replace('.min(d.header.size - before.1) as usize;', '.min(d.header.size - before.1 + 1) as usize;')
+    return s.replace('            .map_err(|_| invalid("invalid pack zlib stream"))?;\n        if !checked {', '            .map_err(|_| invalid("invalid pack zlib stream"))?;\n        if z.total_out() > d.header.size {\n            return Err(invalid("pack declared size mismatch"));\n        }\n        if !checked {')
+lib('zero-slack-discovery', 'discovery_never_decodes_past_the_charged_declared_size', rp, overlong_discovery)
+add('chain-peak-admission', 'gate_contention_never_forces_a_replay_at_an_exact_one_step_gate', rp, lambda s: s.replace('self.admit(self.entries[index].peak)?', 'self.admit(self.entries[index].header.size)?'))
+lookups = lambda m: lambda s: region(s, '    let mut stored = engine.lease();', '    engine.stored.store(', m)
+lookup_test = 'lookup_bases_spend_the_shared_meter_and_stay_in_the_in_flight_gate'
+add('lookup-decoded-charge', lookup_test, rp, lookups(lambda b: b.replace('                metrics.charge_decoded(size as u64, limits.max_total_decoded)?;\n', '')))
+add('lookup-op-charge', lookup_test, rp, lookups(lambda b: b.replace('                resolve_op(metrics, limits.max_resolve_ops)?;\n', '')))
+add('lookup-flight-storage', lookup_test, rp, lookups(lambda b: b.replace('if !engine.try_grow(&mut stored, need) {', 'if false {')))
+add('lookup-gate-reserve', lookup_test, rp, lambda s: s.replace('bytes.saturating_add(self.stored.load(AtomicOrdering::Acquire) as u64)', 'bytes'))
+add('parked-waiter-cancel', flight_test, rp, lambda s: s.replace('        loop {\n            self.check()?;\n            if self.try_grow(&mut flight, bytes) {', '        loop {\n            if self.try_grow(&mut flight, bytes) {'))
+add('parked-waiter-count', flight_test, rp, lambda s: s.replace('        let _parked = Parked::new(&self.metrics.waiting);\n', ''))
+add('discovery-adler32', 'corrupt_adler32_is_rejected', rp, lambda s: s.replace('            .map_err(|_| invalid("invalid pack zlib stream"))?;', '            .unwrap_or(Status::StreamEnd);'))
+add('pack-trailer', 'corrupt_pack_trailer_is_rejected', rp, lambda s: s.replace('if checksum.as_bytes() != &pack[end..] {', 'if false {'))
+add('pack-version', 'unsupported_pack_version_is_rejected', rp, lambda s: s.replace('matches!(u32_be(&pack[4..8]), 2 | 3)', 'matches!(u32_be(&pack[4..8]), 2..=4)'))
+add('reserved-type', 'reserved_pack_object_types_are_rejected', dp, lambda s: s.replace('        6 => PackObjectKind::OfsDelta,', '        0 | 5 => PackObjectKind::Blob,\n        6 => PackObjectKind::OfsDelta,'))
+settle_check = '            self.check()?;\n            if !self.trusted {\n                resolve_op(self.metrics, self.limits.max_resolve_ops)?;'
+lib('settle-cancel', 'cancellation_after_relaxation_stops_the_deferred_scan', rp, lambda s: s.replace(settle_check, settle_check.replace('            self.check()?;\n', '')))
+add('settle-op', 'settling_charges_each_relaxation_batch_and_deferred_scan', rp, lambda s: s.replace(settle_check, settle_check.replace('                resolve_op(self.metrics, self.limits.max_resolve_ops)?;', '')))
+lib('settle-relax-batch', 'settling_checks_cancellation_before_charging_or_scanning', rp, lambda s: s.replace('                self.settle_batch(i)?;\n', ''))
+lib('settle-scan-batch', 'cancellation_after_relaxation_stops_the_deferred_scan', rp, lambda s: s.replace('            self.settle_batch(pos)?;\n', ''))
+
 results = []
 try:
     for name, test, path, mutate, features in probes:
@@ -146,12 +176,14 @@ try:
         args = ['cargo', 'test', '--locked', '-p', 'sley-pack', '--test', 'resolved']
         if features == 'core-doc':
             args = ['cargo','test','--locked','-p','sley-core','--doc']
+        elif features == 'lib':
+            args = ['cargo', 'test', '--locked', '-p', 'sley-pack', '--lib']
         elif features: args += ['--features', features]
         args += [test, '--', '--nocapture'] if features == 'core-doc' else [test, '--', '--exact', '--nocapture']
         start = time.monotonic()
         logpath = scratch / (name + '.log')
         with logpath.open('w') as log:
-            r = subprocess.run(args, env=runenv, stdout=log, stderr=subprocess.STDOUT, timeout=180)
+            r = subprocess.run(args, env=runenv, stdout=log, stderr=subprocess.STDOUT, timeout=900)
         log = logpath.read_text()
         red = r.returncode == 101 and ('deprecated method' in log if name == 'deprecated-atomic' else 'FAILED' in log and 'could not compile' not in log)
         row = dict(probe=name, test=test, exit=r.returncode, RED=red, seconds=round(time.monotonic()-start, 2))

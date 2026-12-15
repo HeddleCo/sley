@@ -211,10 +211,7 @@ fn real_packs_match_original_indexes_and_visit_once_with_reproducible_instructio
                     pack,
                     format,
                     threads,
-                    ResolveLimits {
-                        max_live_base_bytes: live,
-                        ..ResolveLimits::default()
-                    },
+                    ResolveLimits::default().with_max_live_base_bytes(live),
                     CancelFlag::never(),
                     &|o: &ResolvedObject<'_>| {
                         assert_ne!(std::thread::current().id(), caller, "visits run on workers");
@@ -315,10 +312,7 @@ fn forward_ref_chain_and_duplicate_oids_visit_each_entry() {
             &p,
             ObjectFormat::Sha1,
             threads,
-            ResolveLimits {
-                max_live_base_bytes: 0,
-                ..ResolveLimits::default()
-            },
+            ResolveLimits::default().with_max_live_base_bytes(0),
             CancelFlag::never(),
             &|o| {
                 assert_eq!(o.oid, ids[o.depth as usize]);
@@ -442,10 +436,7 @@ fn delta_result_bomb_and_running_budgets_are_checked_before_visits() {
     // Isolate the per-object allocation guard from the separate running cap.
     let diagnostic = error(
         &p,
-        ResolveLimits {
-            max_total_decoded: u64::MAX,
-            ..ResolveLimits::default()
-        },
+        ResolveLimits::default().with_max_total_decoded(u64::MAX),
     );
     #[cfg(target_os = "linux")]
     {
@@ -465,18 +456,9 @@ fn delta_result_bomb_and_running_budgets_are_checked_before_visits() {
     assert!(diagnostic.contains("max_object_bytes"));
     let p = chains(1, 2, 32, false);
     for (limits, field) in [
+        (ResolveLimits::default().with_max_objects(2), "max_objects"),
         (
-            ResolveLimits {
-                max_objects: 2,
-                ..ResolveLimits::default()
-            },
-            "max_objects",
-        ),
-        (
-            ResolveLimits {
-                max_total_decoded: 45,
-                ..ResolveLimits::default()
-            },
+            ResolveLimits::default().with_max_total_decoded(45),
             "max_total_decoded",
         ),
     ] {
@@ -531,10 +513,7 @@ fn depth_51_is_refused_before_visiting_the_deep_object() {
             &p,
             ObjectFormat::Sha1,
             1,
-            ResolveLimits {
-                max_delta_depth: 51,
-                ..ResolveLimits::default()
-            },
+            ResolveLimits::default().with_max_delta_depth(51),
             CancelFlag::never(),
             &|_| Ok::<_, ()>(())
         )
@@ -764,11 +743,9 @@ fn settling_charges_each_relaxation_batch_and_deferred_scan() {
             &p,
             ObjectFormat::Sha1,
             1,
-            ResolveLimits {
-                max_delta_depth: 1,
-                max_resolve_ops,
-                ..ResolveLimits::default()
-            },
+            ResolveLimits::default()
+                .with_max_delta_depth(1)
+                .with_max_resolve_ops(max_resolve_ops),
             CancelFlag::never(),
             &|_| Ok::<_, ()>(()),
             &metrics,
@@ -854,10 +831,7 @@ fn live_base_bound_is_shared_and_replay_stays_within_peak_memory() {
         &p,
         ObjectFormat::Sha1,
         WORKERS,
-        ResolveLimits {
-            max_live_base_bytes: 8 * SIZE,
-            ..ResolveLimits::default()
-        },
+        ResolveLimits::default().with_max_live_base_bytes(8 * SIZE),
         CancelFlag::never(),
         &|o| {
             visits.fetch_add(1, Ordering::Relaxed);
@@ -882,10 +856,7 @@ fn live_base_bound_is_shared_and_replay_stays_within_peak_memory() {
         &p,
         ObjectFormat::Sha1,
         WORKERS,
-        ResolveLimits {
-            max_live_base_bytes: 0,
-            ..ResolveLimits::default()
-        },
+        ResolveLimits::default().with_max_live_base_bytes(0),
         CancelFlag::never(),
         &|_| Ok::<_, ()>(()),
     )
@@ -905,11 +876,9 @@ fn last_dependent_releases_base_before_visiting_child() {
         &p,
         ObjectFormat::Sha1,
         1,
-        ResolveLimits {
-            max_live_base_bytes: 100 * 1024 * 1024,
-            max_resolve_ops: 152,
-            ..ResolveLimits::default()
-        },
+        ResolveLimits::default()
+            .with_max_live_base_bytes(100 * 1024 * 1024)
+            .with_max_resolve_ops(152),
         CancelFlag::never(),
         &|_| {
             assert_eq!(
@@ -940,10 +909,7 @@ fn last_dependent_releases_base_before_visiting_child() {
         &fanout,
         ObjectFormat::Sha1,
         1,
-        ResolveLimits {
-            max_live_base_bytes: 32,
-            ..ResolveLimits::default()
-        },
+        ResolveLimits::default().with_max_live_base_bytes(32),
         CancelFlag::never(),
         &|o| {
             if o.body.last() == Some(&128) {
@@ -993,11 +959,9 @@ fn last_dependent_releases_base_before_visiting_child() {
         &pack,
         ObjectFormat::Sha1,
         2,
-        ResolveLimits {
-            max_live_base_bytes: 1,
-            max_resolve_ops: 16,
-            ..ResolveLimits::default()
-        },
+        ResolveLimits::default()
+            .with_max_live_base_bytes(1)
+            .with_max_resolve_ops(16),
         CancelFlag::new(&cancel),
         &|o| {
             if o.offset == small as u64 {
@@ -1050,11 +1014,9 @@ fn replay_work_cannot_exceed_the_shared_decoded_budget() {
         &p,
         ObjectFormat::Sha1,
         1,
-        ResolveLimits {
-            max_total_decoded: (3 * SIZE + 1024) as u64,
-            max_live_base_bytes: 0,
-            ..ResolveLimits::default()
-        },
+        ResolveLimits::default()
+            .with_max_total_decoded((3 * SIZE + 1024) as u64)
+            .with_max_live_base_bytes(0),
         CancelFlag::never(),
         &|_| {
             calls.fetch_add(1, Ordering::Relaxed);
@@ -1081,11 +1043,9 @@ fn replayed_delta_result_budget_is_shared_across_workers() {
         &p,
         ObjectFormat::Sha1,
         16,
-        ResolveLimits {
-            max_total_decoded: (180 * SIZE) as u64,
-            max_live_base_bytes: 0,
-            ..ResolveLimits::default()
-        },
+        ResolveLimits::default()
+            .with_max_total_decoded((180 * SIZE) as u64)
+            .with_max_live_base_bytes(0),
         CancelFlag::never(),
         &|o| {
             if o.depth == 0 {
@@ -1224,10 +1184,7 @@ fn delta_commands_cannot_overrun_or_avoid_making_progress() {
     assert!(
         error(
             &vector(b"abcd", &huge),
-            ResolveLimits {
-                max_object_bytes: 1024,
-                ..ResolveLimits::default()
-            }
+            ResolveLimits::default().with_max_object_bytes(1024)
         )
         .contains("max_object_bytes")
     );
@@ -1304,11 +1261,9 @@ fn many_empty_objects_are_bounded_before_metadata_allocation() {
         &p,
         ObjectFormat::Sha1,
         16,
-        ResolveLimits {
-            max_objects: 4096,
-            max_total_decoded: 0,
-            ..ResolveLimits::default()
-        },
+        ResolveLimits::default()
+            .with_max_objects(4096)
+            .with_max_total_decoded(0),
         CancelFlag::never(),
         &|_| {
             calls.fetch_add(1, Ordering::Relaxed);
@@ -1323,11 +1278,9 @@ fn many_empty_objects_are_bounded_before_metadata_allocation() {
         &p,
         ObjectFormat::Sha1,
         16,
-        ResolveLimits {
-            max_objects: 8192,
-            max_total_decoded: 0,
-            ..ResolveLimits::default()
-        },
+        ResolveLimits::default()
+            .with_max_objects(8192)
+            .with_max_total_decoded(0),
         CancelFlag::never(),
         &|_| Ok::<_, ()>(()),
     )
@@ -1381,6 +1334,30 @@ fn embedded_zlib_members_have_linear_discovery_cpu_cost() {
 }
 
 #[cfg(target_os = "linux")]
+// Cancel `work` after eight seconds, so a stalled schedule fails instead of hanging.
+fn watchdog<R>(work: impl FnOnce(CancelFlag<'_>) -> R) -> R {
+    let source = AtomicCancel::new();
+    let done = (Mutex::new(false), std::sync::Condvar::new());
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let lock = done.0.lock().expect("watchdog");
+            let (guard, timeout) = done
+                .1
+                .wait_timeout_while(lock, std::time::Duration::from_secs(8), |finished| {
+                    !*finished
+                })
+                .expect("watchdog wait");
+            if timeout.timed_out() && !*guard {
+                source.cancel();
+            }
+        });
+        let result = work(CancelFlag::new(&source));
+        *done.0.lock().expect("finish") = true;
+        done.1.notify_one();
+        result
+    })
+}
+
 fn bounded_cpu<R>(label: &str, work: impl FnOnce(CancelFlag<'_>) -> R) -> R {
     fn ticks() -> u64 {
         let s = std::fs::read_to_string("/proc/self/stat").expect("process CPU ticks");
@@ -1403,27 +1380,8 @@ fn bounded_cpu<R>(label: &str, work: impl FnOnce(CancelFlag<'_>) -> R) -> R {
         .trim()
         .parse::<u64>()
         .expect("tick rate");
-    let source = AtomicCancel::new();
-    let done = (Mutex::new(false), std::sync::Condvar::new());
     let start = ticks();
-    let result = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let lock = done.0.lock().expect("watchdog");
-            let (guard, timeout) = done
-                .1
-                .wait_timeout_while(lock, std::time::Duration::from_secs(8), |finished| {
-                    !*finished
-                })
-                .expect("watchdog wait");
-            if timeout.timed_out() && !*guard {
-                source.cancel();
-            }
-        });
-        let result = work(CancelFlag::new(&source));
-        *done.0.lock().expect("finish") = true;
-        done.1.notify_one();
-        result
-    });
+    let result = watchdog(work);
     let spent = ticks() - start;
     println!("{label}: CPU ticks={spent}, bound={}", 4 * hz);
     assert!(spent <= 4 * hz, "CPU exceeded linear-input budget");
@@ -1488,11 +1446,9 @@ fn low_output_deflate_replay_spends_encoded_work_budget() {
         &p,
         ObjectFormat::Sha1,
         1,
-        ResolveLimits {
-            max_total_decoded: 256,
-            max_live_base_bytes: 0,
-            ..ResolveLimits::default()
-        },
+        ResolveLimits::default()
+            .with_max_total_decoded(256)
+            .with_max_live_base_bytes(0),
         CancelFlag::never(),
         &|_| {
             visits.fetch_add(1, Ordering::Relaxed);
@@ -1511,10 +1467,7 @@ fn low_output_deflate_replay_spends_encoded_work_budget() {
 #[test]
 fn trusted_legacy_defaults_remain_unlimited_and_explicit_caps_apply() {
     let p = chains(1, 2, 64, false);
-    let capped = ResolveLimits {
-        max_total_decoded: 128,
-        ..ResolveLimits::default()
-    };
+    let capped = ResolveLimits::default().with_max_total_decoded(128);
     let defaults = PackIndexOptions::default();
     assert_eq!(defaults.resolve_limits().max_total_decoded, u64::MAX);
     assert_eq!(defaults.resolve_limits().max_object_bytes, u64::MAX);
@@ -1578,11 +1531,9 @@ fn in_flight_gate_serializes_sixteen_roots_and_bounds_peak_memory() {
             &p,
             ObjectFormat::Sha1,
             threads,
-            ResolveLimits {
-                max_in_flight_bytes: GATE,
-                max_live_base_bytes: BASES,
-                ..ResolveLimits::default()
-            },
+            ResolveLimits::default()
+                .with_max_in_flight_bytes(GATE)
+                .with_max_live_base_bytes(BASES),
             CancelFlag::never(),
             &|o| {
                 let held = o.body.len() + o.delta.as_ref().map_or(0, |d| d.instructions.len());
@@ -1625,18 +1576,22 @@ fn in_flight_gate_serializes_sixteen_roots_and_bounds_peak_memory() {
     }
 }
 
+fn wait_for(done: impl Fn() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !done() {
+        if std::time::Instant::now() > deadline {
+            return false;
+        }
+        std::thread::yield_now();
+    }
+    true
+}
+
 #[test]
-fn flight_reservations_release_after_errors_and_waiters_observe_cancel() {
-    let mut p = chains(16, 2, 32768, false);
-    p.truncate(p.len() - 20);
-    let mut d = Vec::new();
-    varint(32768, &mut d);
-    varint(0, &mut d);
-    let distance = p.len() - 12;
-    header(6, d.len() as u64, &mut p);
-    ofs(distance, &mut p);
-    compressed(&d, &mut p);
-    let p = finish(p, 49);
+fn flight_reservations_release_after_errors_and_parked_waiters_observe_cancel() {
+    // Each chain's peak fills the gate, so the second root's worker must park.
+    let p = chains(2, 1, 32768, false);
+    let gate = 2 * 32768 + delta(32768, 1).len();
     for visitor_error in [false, true] {
         let metrics = ResolveMetrics::default();
         let cancel = AtomicCancel::new();
@@ -1645,36 +1600,43 @@ fn flight_reservations_release_after_errors_and_waiters_observe_cancel() {
             &p,
             ObjectFormat::Sha1,
             16,
-            ResolveLimits {
-                max_in_flight_bytes: 32768,
-                ..ResolveLimits::default()
-            },
+            ResolveLimits::default().with_max_in_flight_bytes(gate),
             CancelFlag::new(&cancel),
             &|_| {
                 calls.fetch_add(1, Ordering::Relaxed);
+                if !wait_for(|| metrics.flight_waiters() == 1) {
+                    return Err(1);
+                }
                 if visitor_error {
-                    Err(7)
-                } else {
-                    cancel.cancel();
+                    return Err(7);
+                }
+                cancel.cancel();
+                // This visitor still holds the whole gate: only cancellation frees the waiter.
+                if wait_for(|| metrics.flight_waiters() == 0) {
                     Ok(())
+                } else {
+                    Err(2)
                 }
             },
             &metrics,
         );
         if visitor_error {
-            assert!(matches!(result, Err(ResolveError::Visitor(7))));
+            assert!(
+                matches!(result, Err(ResolveError::Visitor(7))),
+                "{result:?}"
+            );
         } else {
-            assert!(matches!(
-                result,
-                Err(ResolveError::Pack(GitError::Cancelled))
-            ));
+            assert!(
+                matches!(result, Err(ResolveError::Pack(GitError::Cancelled))),
+                "a parked waiter must leave on cancellation, got {result:?}"
+            );
         }
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(cancel.is_cancelled(), !visitor_error);
         assert_eq!(
-            metrics.in_flight_bytes(),
-            0,
-            "all workspace leases must drop on error"
+            (metrics.in_flight_bytes(), metrics.flight_waiters()),
+            (0, 0),
+            "all workspace leases and waiters must drop on error"
         );
     }
     let metrics = ResolveMetrics::default();
@@ -1682,10 +1644,7 @@ fn flight_reservations_release_after_errors_and_waiters_observe_cancel() {
         &chains(1, 1, 32768, false),
         ObjectFormat::Sha1,
         16,
-        ResolveLimits {
-            max_in_flight_bytes: 1,
-            ..ResolveLimits::default()
-        },
+        ResolveLimits::default().with_max_in_flight_bytes(1),
         CancelFlag::never(),
         &|_| Ok::<_, ()>(()),
         &metrics,
@@ -1698,10 +1657,7 @@ fn flight_reservations_release_after_errors_and_waiters_observe_cancel() {
         &chains(1, 1, 32768, false),
         ObjectFormat::Sha1,
         16,
-        ResolveLimits {
-            max_in_flight_bytes: 2 * 32768,
-            ..ResolveLimits::default()
-        },
+        ResolveLimits::default().with_max_in_flight_bytes(2 * 32768),
         CancelFlag::never(),
         &|_| {
             calls.fetch_add(1, Ordering::Relaxed);
@@ -1710,10 +1666,72 @@ fn flight_reservations_release_after_errors_and_waiters_observe_cancel() {
     )
     .expect_err("two bodies alone leave no room for the delta stream");
     assert!(pack_message(e).contains("max_in_flight_bytes"));
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    println!(
-        "flight: visitor/cancel errors release all leases; oversized workspace refused before allocation"
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        0,
+        "a chain over the gate is refused before its root is visited"
     );
+    println!(
+        "flight: a parked waiter left on cancel while the gate was held; errors release all leases; oversized chains refused before any visit"
+    );
+}
+
+#[test]
+fn gate_contention_never_forces_a_replay_at_an_exact_one_step_gate() {
+    const SIZE: usize = 32;
+    let p = chains(2, 1, SIZE, false);
+    let stream = delta(SIZE, 1).len() as u64;
+    let step = 2 * SIZE + stream as usize;
+    // Serial work: discovery 2*(32+stream) and 4 ops; resolution 2 roots, 2 inflated
+    // streams and 2 applies; no replay.
+    let decoded = 2 * (SIZE as u64 + stream) + 2 * (2 * SIZE as u64 + stream);
+    let limits = ResolveLimits::default()
+        .with_max_in_flight_bytes(step)
+        .with_max_total_decoded(decoded)
+        .with_max_resolve_ops(10);
+    for threads in [1, 2, 4, 16] {
+        for run in 0..10 {
+            let metrics = ResolveMetrics::default();
+            let roots = AtomicUsize::new(0);
+            let result = resolve_pack_with_metrics(
+                &p,
+                ObjectFormat::Sha1,
+                threads,
+                limits,
+                CancelFlag::never(),
+                &|o| {
+                    if o.depth == 0 && threads > 1 {
+                        roots.fetch_add(1, Ordering::AcqRel);
+                        // Hold this root until the other one is visited too (both
+                        // bases held at once) or its worker parks at the gate.
+                        let both = || roots.load(Ordering::Acquire) == 2;
+                        if !wait_for(|| both() || metrics.flight_waiters() != 0) {
+                            return Err(());
+                        }
+                    }
+                    Ok(())
+                },
+                &metrics,
+            );
+            let built = result.unwrap_or_else(|e| {
+                panic!("threads={threads}, run={run}: a pack that fits serially failed: {e:?}")
+            });
+            assert_eq!(built.objects.len(), 4);
+            assert_eq!(
+                (metrics.resolve_ops(), metrics.decoded_bytes()),
+                (10, decoded),
+                "threads={threads}, run={run}: contention replayed a base"
+            );
+            assert!(metrics.peak_in_flight_bytes() <= step);
+            assert_eq!(
+                (metrics.in_flight_bytes(), metrics.flight_waiters()),
+                (0, 0)
+            );
+        }
+        println!(
+            "one-step gate: threads={threads}, 10/10 accepted at the serial budget (ops=10, decoded={decoded})"
+        );
+    }
 }
 
 #[test]
@@ -1731,21 +1749,16 @@ fn decoded_meter_counts_discovery_resolution_replay_and_parse_at_the_boundary() 
     let resolution = 4 * SIZE as u64 + 3 * stream;
     let replay = 2 * SIZE as u64 + stream;
     let total = discovery + resolution + replay;
-    let limits = ResolveLimits {
-        max_live_base_bytes: 0,
-        max_total_decoded: total,
-        ..ResolveLimits::default()
-    };
+    let limits = ResolveLimits::default()
+        .with_max_live_base_bytes(0)
+        .with_max_total_decoded(total);
     for limit in [total, total - 1] {
         let metrics = ResolveMetrics::default();
         let result = resolve_pack_with_metrics(
             &p,
             ObjectFormat::Sha1,
             1,
-            ResolveLimits {
-                max_total_decoded: limit,
-                ..limits
-            },
+            limits.with_max_total_decoded(limit),
             CancelFlag::never(),
             &|_| Ok::<_, ()>(()),
             &metrics,
@@ -1772,10 +1785,7 @@ fn decoded_meter_counts_discovery_resolution_replay_and_parse_at_the_boundary() 
     let options = |limit| {
         PackIndexOptions::default()
             .with_threads(1)
-            .with_resolve_limits(ResolveLimits {
-                max_total_decoded: limit,
-                ..limits
-            })
+            .with_resolve_limits(limits.with_max_total_decoded(limit))
     };
     assert_eq!(
         PackFile::parse_with_options(&p, ObjectFormat::Sha1, options(parsed_total))
@@ -1790,6 +1800,159 @@ fn decoded_meter_counts_discovery_resolution_replay_and_parse_at_the_boundary() 
             kind: sley_core::ResourceLimitKind::ResolveTotalDecoded, attempted, ..
         }) if attempted == parsed_total),
         "one byte over the shared parse budget must fail, got {parsed:?}"
+    );
+}
+
+#[test]
+fn an_overlong_stream_at_the_exact_discovery_budget_never_passes_the_cap() {
+    const SIZE: usize = 64;
+    for extra in [0, 1] {
+        let mut p = pack_start();
+        header(3, SIZE as u64, &mut p);
+        compressed(&[9; SIZE + 1][..SIZE + extra], &mut p);
+        let p = finish(p, 1);
+        for limit in [SIZE as u64, 2 * SIZE as u64] {
+            let metrics = ResolveMetrics::default();
+            let result = resolve_pack_with_metrics(
+                &p,
+                ObjectFormat::Sha1,
+                2,
+                ResolveLimits::default().with_max_total_decoded(limit),
+                CancelFlag::never(),
+                &|_| Ok::<_, ()>(()),
+                &metrics,
+            );
+            let decoded = if extra == 0 && limit == 2 * SIZE as u64 {
+                assert_eq!(result.expect("exact fit").objects.len(), 1);
+                limit
+            } else if extra == 0 {
+                assert!(
+                    matches!(result, Err(ResolveError::Pack(GitError::ResourceLimit {
+                        kind: sley_core::ResourceLimitKind::ResolveTotalDecoded, attempted, ..
+                    })) if attempted == 2 * SIZE as u64),
+                    "{result:?}"
+                );
+                SIZE as u64
+            } else {
+                assert!(
+                    matches!(&result, Err(ResolveError::Pack(GitError::InvalidFormat(m))) if m == "pack declared size mismatch"),
+                    "{result:?}"
+                );
+                SIZE as u64
+            };
+            assert_eq!(metrics.decoded_bytes(), decoded);
+            assert!(metrics.decoded_bytes() <= limit);
+        }
+    }
+    println!(
+        "exact discovery budget: an overlong stream is refused at its declared size; decoded never passes the cap"
+    );
+}
+
+#[test]
+fn lookup_bases_spend_the_shared_meter_and_stay_in_the_in_flight_gate() {
+    const BASES: usize = 64;
+    const SIZE: usize = 1024;
+    let bases: Vec<_> = (0..BASES)
+        .map(|i| EncodedObject::new(ObjectType::Blob, vec![i as u8; SIZE]))
+        .collect();
+    let oids: Vec<_> = bases
+        .iter()
+        .map(|b| b.object_id(ObjectFormat::Sha1).expect("base oid"))
+        .collect();
+    let mut p = pack_start();
+    let stream = delta(SIZE, 1);
+    for oid in &oids {
+        header(7, stream.len() as u64, &mut p);
+        p.extend_from_slice(oid.as_bytes());
+        compressed(&stream, &mut p);
+    }
+    let p = finish(p, BASES as u32);
+    let stream = stream.len();
+    // A stored base is charged once; each child step holds its stream and result.
+    let (stored, step) = (BASES * SIZE, stream + SIZE);
+    let decoded = (BASES * (2 * stream + 2 * SIZE)) as u64;
+    let ops = 4 * BASES as u64;
+    let fits = ResolveLimits::default()
+        .with_max_total_decoded(decoded)
+        .with_max_in_flight_bytes(stored + step)
+        .with_max_resolve_ops(ops);
+    let index = |limits: ResolveLimits| {
+        let mut lookups = 0;
+        let result = watchdog(|cancel| {
+            PackIndex::write_v2_for_pack_with_options(
+                &p,
+                ObjectFormat::Sha1,
+                |oid| {
+                    lookups += 1;
+                    Ok(oids.iter().position(|o| o == oid).map(|i| bases[i].clone()))
+                },
+                PackIndexOptions::default()
+                    .with_threads(4)
+                    .with_resolve_limits(limits),
+                cancel,
+                |_| {},
+            )
+        });
+        (result, lookups)
+    };
+    let (built, lookups) = index(fits);
+    assert_eq!(built.expect("exact budgets").entries.len(), BASES);
+    assert_eq!(lookups, BASES);
+    use sley_core::ResourceLimitKind::{ResolveInFlight, ResolveOps, ResolveTotalDecoded};
+    for (limits, expected, max_lookups) in [
+        (
+            fits.with_max_total_decoded(decoded - 1),
+            ResolveTotalDecoded,
+            BASES,
+        ),
+        (fits.with_max_resolve_ops(ops - 1), ResolveOps, BASES),
+        (
+            fits.with_max_in_flight_bytes(stored + step - 1),
+            ResolveInFlight,
+            BASES,
+        ),
+        // A gate under the stored bases stops the lookups before holding them all.
+        (fits.with_max_in_flight_bytes(8 * SIZE), ResolveInFlight, 9),
+    ] {
+        let (result, lookups) = index(limits);
+        assert!(
+            matches!(result, Err(GitError::ResourceLimit { kind, .. }) if kind == expected),
+            "{expected:?}: {result:?}"
+        );
+        assert!(lookups <= max_lookups, "{expected:?}: {lookups} lookups");
+    }
+    println!(
+        "lookup bases: {BASES}x{SIZE} stored bases charged to decoded, ops and the in-flight gate; an 8-base gate stops at lookup 9"
+    );
+}
+
+#[test]
+fn physical_count_refusal_is_typed_before_any_metadata() {
+    let mut p = pack_start();
+    p.resize(1024 - 20, 0);
+    let p = finish(p, 4_000_000);
+    let room = (1024 - 20 - 12) / 9;
+    let metrics = ResolveMetrics::default();
+    let result = resolve_pack_with_metrics(
+        &p,
+        ObjectFormat::Sha1,
+        16,
+        ResolveLimits::default().with_max_objects(4_194_304),
+        CancelFlag::never(),
+        &|_| Ok::<_, ()>(()),
+        &metrics,
+    );
+    assert!(
+        matches!(result, Err(ResolveError::Pack(GitError::ResourceLimit {
+            kind: sley_core::ResourceLimitKind::ResolveObjects, limit, attempted: 4_000_000
+        })) if limit == room),
+        "{result:?}"
+    );
+    assert_eq!(
+        metrics.peak_metadata_bytes(),
+        0,
+        "descriptors were reserved before the count check"
     );
 }
 
@@ -1813,10 +1976,7 @@ fn unrelated_large_blob_does_not_inflate_delta_workspace() {
             &p,
             ObjectFormat::Sha1,
             2,
-            ResolveLimits {
-                max_in_flight_bytes: gate,
-                ..ResolveLimits::default()
-            },
+            ResolveLimits::default().with_max_in_flight_bytes(gate),
             CancelFlag::never(),
             &|_| Ok::<_, ()>(()),
             &metrics,
@@ -1859,10 +2019,7 @@ fn large_and_small_roots_can_hold_workspaces_concurrently() {
         &p,
         ObjectFormat::Sha1,
         2,
-        ResolveLimits {
-            max_in_flight_bytes: 1024,
-            ..ResolveLimits::default()
-        },
+        ResolveLimits::default().with_max_in_flight_bytes(1024),
         CancelFlag::never(),
         &|o| {
             let (send, receive) = if o.body.len() == 700 {
@@ -1888,11 +2045,9 @@ fn resolve_ops_counts_discovery_inflate_apply_and_replay() {
         let p = chains(1, 2, 32, true);
         for (live, expected) in [(1024, 14), (0, 18)] {
             let metrics = ResolveMetrics::default();
-            let limits = ResolveLimits {
-                max_live_base_bytes: live,
-                max_resolve_ops: expected,
-                ..ResolveLimits::default()
-            };
+            let limits = ResolveLimits::default()
+                .with_max_live_base_bytes(live)
+                .with_max_resolve_ops(expected);
             resolve_pack_with_metrics(
                 &p,
                 ObjectFormat::Sha1,
@@ -1909,10 +2064,7 @@ fn resolve_ops_counts_discovery_inflate_apply_and_replay() {
                 &p,
                 ObjectFormat::Sha1,
                 threads,
-                ResolveLimits {
-                    max_resolve_ops: expected - 1,
-                    ..limits
-                },
+                limits.with_max_resolve_ops(expected - 1),
                 CancelFlag::never(),
                 &|_| Ok::<_, ()>(()),
                 &metrics,
@@ -1935,10 +2087,7 @@ fn resolve_ops_counts_discovery_inflate_apply_and_replay() {
             &p,
             ObjectFormat::Sha1,
             threads,
-            ResolveLimits {
-                max_resolve_ops: 2,
-                ..ResolveLimits::default()
-            },
+            ResolveLimits::default().with_max_resolve_ops(2),
             CancelFlag::never(),
             &|_| {
                 calls.fetch_add(1, Ordering::Relaxed);
@@ -1961,10 +2110,7 @@ fn resolve_ops_counts_discovery_inflate_apply_and_replay() {
             &p,
             ObjectFormat::Sha1,
             threads,
-            ResolveLimits {
-                max_resolve_ops: 120,
-                ..ResolveLimits::default()
-            },
+            ResolveLimits::default().with_max_resolve_ops(120),
             CancelFlag::never(),
             &|_| Ok::<_, ()>(()),
             &metrics,
@@ -2028,11 +2174,9 @@ fn million_tiny_leaves_stop_at_resolve_op_budget() {
                 &p,
                 ObjectFormat::Sha1,
                 threads,
-                ResolveLimits {
-                    max_live_base_bytes: 0,
-                    max_resolve_ops: limit,
-                    ..ResolveLimits::default()
-                },
+                ResolveLimits::default()
+                    .with_max_live_base_bytes(0)
+                    .with_max_resolve_ops(limit),
                 CancelFlag::new(&cancel),
                 &|_| {
                     calls.fetch_add(1, Ordering::Relaxed);
@@ -2106,10 +2250,7 @@ fn lying_maximum_object_count_over_one_kib_has_bounded_allocation() {
     let p = finish(p, u32::MAX);
     for limits in [
         ResolveLimits::unlimited(),
-        ResolveLimits {
-            max_objects: usize::MAX,
-            ..ResolveLimits::default()
-        },
+        ResolveLimits::default().with_max_objects(usize::MAX),
     ] {
         let metrics = ResolveMetrics::default();
         #[cfg(target_os = "linux")]
@@ -2158,40 +2299,28 @@ fn typed_budget(limits: ResolveLimits, kind: sley_core::ResourceLimitKind) {
 #[test]
 fn object_count_budget_is_typed() {
     typed_budget(
-        ResolveLimits {
-            max_objects: 1,
-            ..ResolveLimits::default()
-        },
+        ResolveLimits::default().with_max_objects(1),
         sley_core::ResourceLimitKind::ResolveObjects,
     );
 }
 #[test]
 fn object_bytes_budget_is_typed() {
     typed_budget(
-        ResolveLimits {
-            max_object_bytes: 31,
-            ..ResolveLimits::default()
-        },
+        ResolveLimits::default().with_max_object_bytes(31),
         sley_core::ResourceLimitKind::ResolveObjectBytes,
     );
 }
 #[test]
 fn decoded_bytes_budget_is_typed() {
     typed_budget(
-        ResolveLimits {
-            max_total_decoded: 31,
-            ..ResolveLimits::default()
-        },
+        ResolveLimits::default().with_max_total_decoded(31),
         sley_core::ResourceLimitKind::ResolveTotalDecoded,
     );
 }
 #[test]
 fn workspace_fit_budget_is_typed() {
     typed_budget(
-        ResolveLimits {
-            max_in_flight_bytes: 1,
-            ..ResolveLimits::default()
-        },
+        ResolveLimits::default().with_max_in_flight_bytes(1),
         sley_core::ResourceLimitKind::ResolveInFlight,
     );
 }
@@ -2252,30 +2381,12 @@ fn finite_limits_cannot_enter_unaccounted_trusted_discovery() {
     let unlimited = ResolveLimits::unlimited();
     for limits in [
         ResolveLimits::default(),
-        ResolveLimits {
-            max_objects: usize::MAX - 1,
-            ..unlimited
-        },
-        ResolveLimits {
-            max_object_bytes: u64::MAX - 1,
-            ..unlimited
-        },
-        ResolveLimits {
-            max_total_decoded: u64::MAX - 1,
-            ..unlimited
-        },
-        ResolveLimits {
-            max_live_base_bytes: 0,
-            ..unlimited
-        },
-        ResolveLimits {
-            max_in_flight_bytes: usize::MAX - 1,
-            ..unlimited
-        },
-        ResolveLimits {
-            max_resolve_ops: u64::MAX - 1,
-            ..unlimited
-        },
+        unlimited.with_max_objects(usize::MAX - 1),
+        unlimited.with_max_object_bytes(u64::MAX - 1),
+        unlimited.with_max_total_decoded(u64::MAX - 1),
+        unlimited.with_max_live_base_bytes(0),
+        unlimited.with_max_in_flight_bytes(usize::MAX - 1),
+        unlimited.with_max_resolve_ops(u64::MAX - 1),
     ] {
         for threads in [0, 1, 2, 16] {
             let metrics = ResolveMetrics::default();
@@ -2307,15 +2418,9 @@ fn finite_limits_cannot_enter_unaccounted_trusted_discovery() {
             for options in [
                 options
                     .with_threads(threads)
-                    .with_resolve_limits(ResolveLimits {
-                        max_total_decoded: 1,
-                        ..ResolveLimits::default()
-                    }),
+                    .with_resolve_limits(ResolveLimits::default().with_max_total_decoded(1)),
                 options
-                    .with_resolve_limits(ResolveLimits {
-                        max_total_decoded: 1,
-                        ..ResolveLimits::default()
-                    })
+                    .with_resolve_limits(ResolveLimits::default().with_max_total_decoded(1))
                     .with_threads(threads),
             ] {
                 let e = PackIndex::write_v2_for_pack_with_options(
@@ -2428,10 +2533,8 @@ fn million_objects_fit_metadata_coefficient() {
 #[test]
 fn legacy_operation_budget_remains_typed() {
     let p = chains(1, 1, 32, false);
-    let options = PackIndexOptions::default().with_resolve_limits(ResolveLimits {
-        max_resolve_ops: 1,
-        ..ResolveLimits::default()
-    });
+    let options = PackIndexOptions::default()
+        .with_resolve_limits(ResolveLimits::default().with_max_resolve_ops(1));
     for e in [
         PackIndex::write_v2_for_pack_with_options(
             &p,
@@ -2542,10 +2645,7 @@ fn trusted_index_restores_inflate_and_delta_profile_spans() {
         &p,
         ObjectFormat::Sha1,
         1,
-        ResolveLimits {
-            max_live_base_bytes: 0,
-            ..ResolveLimits::default()
-        },
+        ResolveLimits::default().with_max_live_base_bytes(0),
         CancelFlag::never(),
         &|_| Ok::<_, ()>(()),
         &metrics,
@@ -2616,11 +2716,9 @@ fn workspace_arithmetic_overflow_stays_a_typed_budget_error() {
         &p,
         ObjectFormat::Sha1,
         16,
-        ResolveLimits {
-            max_object_bytes: u64::MAX,
-            max_total_decoded: u64::MAX,
-            ..ResolveLimits::default()
-        },
+        ResolveLimits::default()
+            .with_max_object_bytes(u64::MAX)
+            .with_max_total_decoded(u64::MAX),
         CancelFlag::never(),
         &|_| Ok::<_, ()>(()),
     )
@@ -2773,11 +2871,9 @@ fn custom_deep_limit_releases_parent_chain_without_recursive_drop() {
         &p,
         ObjectFormat::Sha1,
         1,
-        ResolveLimits {
-            max_delta_depth: 60_000,
-            max_live_base_bytes: 1,
-            ..ResolveLimits::default()
-        },
+        ResolveLimits::default()
+            .with_max_delta_depth(60_000)
+            .with_max_live_base_bytes(1),
         CancelFlag::never(),
         &|_| Ok::<_, ()>(()),
         &metrics,
@@ -2792,12 +2888,10 @@ fn custom_deep_limit_releases_parent_chain_without_recursive_drop() {
 #[test]
 fn chain_acceptance_is_independent_of_retention_and_scheduling() {
     let p = chains(16, 50, 4096, false);
-    let limits = ResolveLimits {
-        max_live_base_bytes: 3 * 4096,
-        max_total_decoded: 2 * 16 * (51 * 4096 + 50 * delta(4096, 0).len() as u64),
-        max_resolve_ops: 16 * (2 + 3 * 50),
-        ..ResolveLimits::default()
-    };
+    let limits = ResolveLimits::default()
+        .with_max_live_base_bytes(3 * 4096)
+        .with_max_total_decoded(2 * 16 * (51 * 4096 + 50 * delta(4096, 0).len() as u64))
+        .with_max_resolve_ops(16 * (2 + 3 * 50));
     let expected = resolve_pack(
         &p,
         ObjectFormat::Sha1,
@@ -2899,10 +2993,7 @@ fn shallowest_duplicate_wins_even_when_the_deep_copy_publishes_first() {
             &p,
             ObjectFormat::Sha1,
             1,
-            ResolveLimits {
-                max_delta_depth: 100,
-                ..ResolveLimits::unlimited()
-            },
+            ResolveLimits::unlimited().with_max_delta_depth(100),
             CancelFlag::never(),
             &|_| Ok::<_, ()>(()),
         )
@@ -3017,11 +3108,9 @@ fn duplicate_ref_base_sibling_amplification_spends_the_shared_budget() {
             &p,
             ObjectFormat::Sha1,
             threads,
-            ResolveLimits {
-                max_live_base_bytes: 0,
-                max_total_decoded: limit,
-                ..ResolveLimits::default()
-            },
+            ResolveLimits::default()
+                .with_max_live_base_bytes(0)
+                .with_max_total_decoded(limit),
             CancelFlag::never(),
             &|_| {
                 visits.fetch_add(1, Ordering::Relaxed);
@@ -3066,11 +3155,9 @@ fn maximum_custom_depth_does_not_saturate_and_retry_forever() {
         &p,
         ObjectFormat::Sha1,
         1,
-        ResolveLimits {
-            max_delta_depth: usize::MAX,
-            max_live_base_bytes: 0,
-            ..ResolveLimits::default()
-        },
+        ResolveLimits::default()
+            .with_max_delta_depth(usize::MAX)
+            .with_max_live_base_bytes(0),
         CancelFlag::new(&cancel),
         &|_| Ok::<_, ()>(()),
         &metrics,

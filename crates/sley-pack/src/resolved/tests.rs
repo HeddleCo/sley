@@ -1,10 +1,11 @@
 use super::*;
+use std::io::Write;
 
-#[test]
-fn settling_checks_cancellation_before_charging_or_scanning() {
-    let source = AtomicCancel::new();
-    let metrics = ResolveMetrics::default();
-    let entries: Vec<_> = (0..129)
+type Visit = fn(&ResolvedObject<'_>) -> std::result::Result<(), ()>;
+const VISIT: Visit = |_| Ok(());
+
+fn entries() -> Vec<Descriptor> {
+    (0..129)
         .map(|offset| Descriptor {
             offset,
             data: 0,
@@ -15,16 +16,24 @@ fn settling_checks_cancellation_before_charging_or_scanning() {
             },
             base: Some(DeltaBase::Offset(0)),
             result_size: 0,
+            peak: 0,
         })
-        .collect();
-    let engine = Engine {
+        .collect()
+}
+
+fn settling<'a>(
+    entries: &'a [Descriptor],
+    source: &'a AtomicCancel,
+    metrics: &'a ResolveMetrics,
+) -> Engine<'a, 'a, Visit, ()> {
+    Engine {
         pack: &[],
-        entries: &entries,
+        entries,
         format: ObjectFormat::Sha1,
         limits: ResolveLimits::default(),
-        cancel: CancelFlag::new(&source),
+        cancel: CancelFlag::new(source),
         stop: AtomicCancel::new(),
-        visit: &|_: &ResolvedObject<'_>| Ok::<_, ()>(()),
+        visit: &VISIT,
         state: Mutex::new(State {
             children: vec![],
             refs: vec![],
@@ -32,14 +41,21 @@ fn settling_checks_cancellation_before_charging_or_scanning() {
             error: None,
             deferred: vec![128],
         }),
-        metrics: &metrics,
+        metrics,
         trusted: false,
         encoded: AtomicU64::new(0),
         worker_limit: 1,
         metadata_base: 0,
         flight_wait: Mutex::new(()),
         flight_wake: Condvar::new(),
-    };
+        stored: AtomicUsize::new(0),
+    }
+}
+
+#[test]
+fn settling_checks_cancellation_before_charging_or_scanning() {
+    let (source, metrics, entries) = (AtomicCancel::new(), ResolveMetrics::default(), entries());
+    let engine = settling(&entries, &source, &metrics);
     source.cancel();
     let result = engine.settle(&[], 1, &mut |_| {}, &mut 0);
     assert!(
@@ -51,4 +67,74 @@ fn settling_checks_cancellation_before_charging_or_scanning() {
         0,
         "settling started after cancellation"
     );
+}
+
+#[test]
+fn cancellation_after_relaxation_stops_the_deferred_scan() {
+    let (source, metrics, entries) = (AtomicCancel::new(), ResolveMetrics::default(), entries());
+    let engine = settling(&entries, &source, &metrics);
+    let mut state = engine.state.lock().expect("settle state");
+    engine
+        .relax(&mut state, &[])
+        .expect("relaxation before cancellation");
+    // 129 entries settle in three batches of 64.
+    assert_eq!(metrics.resolve_ops(), 3);
+    source.cancel();
+    let result = engine.ready(&mut state, &[]);
+    assert!(
+        matches!(result, Err(ResolveError::Pack(GitError::Cancelled))),
+        "the deferred scan must observe mid-settle cancellation, got {result:?}"
+    );
+    assert_eq!(
+        metrics.resolve_ops(),
+        3,
+        "the deferred scan charged work after cancellation"
+    );
+}
+
+#[test]
+fn discovery_never_decodes_past_the_charged_declared_size() {
+    const SIZE: usize = 100;
+    for extra in [0, 1] {
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        z.write_all(&[7; SIZE + 1][..SIZE + extra])
+            .expect("compress vector");
+        let pack = z.finish().expect("finish vector");
+        let mut d = Descriptor {
+            offset: 0,
+            data: 0,
+            end: 0,
+            header: EntryHeader {
+                kind: PackObjectKind::Blob,
+                size: SIZE as u64,
+            },
+            base: None,
+            result_size: 0,
+            peak: 0,
+        };
+        let mut scratch = vec![0xaa; 64 * 1024];
+        let mut z = Decompress::new(true);
+        let result = measure(
+            &pack,
+            &mut d,
+            ResolveLimits::default(),
+            CancelFlag::never(),
+            &mut scratch,
+            &mut z,
+        );
+        if extra == 0 {
+            result.expect("exact fit, Adler-32 checked after the output is full");
+            assert_eq!(d.end, pack.len());
+        } else {
+            assert!(
+                matches!(&result, Err(GitError::InvalidFormat(m)) if m == "pack declared size mismatch"),
+                "{result:?}"
+            );
+        }
+        assert_eq!(z.total_out(), SIZE as u64);
+        assert!(
+            scratch[SIZE..].iter().all(|&b| b == 0xaa),
+            "discovery decoded a byte past its {SIZE}-byte charge (extra={extra})"
+        );
+    }
 }

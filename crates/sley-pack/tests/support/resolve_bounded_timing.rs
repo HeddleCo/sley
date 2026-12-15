@@ -5,13 +5,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args_os().nth(1).ok_or("pack path required")?;
     let pack = std::fs::read(path)?;
     let count = u32::from_be_bytes(pack[8..12].try_into()?);
-    let limits = ResolveLimits {
-        max_objects: 4_000_000,
-        max_live_base_bytes: 512 * 1024 * 1024,
-        max_in_flight_bytes: 1024 * 1024 * 1024,
-        max_resolve_ops: (8 * u64::from(count)).max(1_000_000),
-        ..ResolveLimits::default()
-    };
+    let limits = ResolveLimits::default()
+        .with_max_objects(4_000_000)
+        .with_max_live_base_bytes(512 * 1024 * 1024)
+        .with_max_in_flight_bytes(1024 * 1024 * 1024)
+        .with_max_resolve_ops((8 * u64::from(count)).max(1_000_000));
     let metrics = ResolveMetrics::default();
     let start = std::time::Instant::now();
     let built = resolve_pack_with_metrics(

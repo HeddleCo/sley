@@ -43,7 +43,7 @@ pub(crate) fn checked_pack_object_count(
     entry_bytes_available: u64,
 ) -> Result<usize> {
     let declared = u64::from(declared);
-    let max_possible = entry_bytes_available / MIN_PACK_ENTRY_BYTES;
+    let max_possible = pack_object_room(entry_bytes_available);
     if declared > max_possible {
         return Err(GitError::InvalidFormat(format!(
             "pack declares {declared} objects but only has room for {max_possible} \
@@ -54,13 +54,16 @@ pub(crate) fn checked_pack_object_count(
         .map_err(|_| GitError::InvalidFormat(format!("pack object count {declared} overflows")))
 }
 
+/// Most entries `entry_bytes` can physically hold.
+pub(crate) fn pack_object_room(entry_bytes: u64) -> u64 {
+    entry_bytes / MIN_PACK_ENTRY_BYTES
+}
+
 /// Capacity to reserve up front for a declared object count (sley#4).
 ///
-/// The count is attacker-controlled and is first bounded by the bytes present.
-/// The same physical bound applies to trusted and bounded discovery. Above [`PACK_OBJECT_COUNT_PREALLOC_CAP`] grows on
-/// demand as entries are actually parsed.
-pub(crate) fn pack_entry_prealloc(count: usize, entry_bytes: usize) -> usize {
-    count
-        .min(entry_bytes / MIN_PACK_ENTRY_BYTES as usize)
-        .min(PACK_OBJECT_COUNT_PREALLOC_CAP)
+/// The count is attacker-controlled, so it selects the reservation but never
+/// dictates it; callers first bound it by the bytes present, and anything above
+/// [`PACK_OBJECT_COUNT_PREALLOC_CAP`] grows on demand as entries are parsed.
+pub(crate) fn pack_entry_prealloc(count: usize) -> usize {
+    count.min(PACK_OBJECT_COUNT_PREALLOC_CAP)
 }
