@@ -1834,6 +1834,8 @@ pub struct ReachablePackInstallOutcome {
 
 /// Build and install a filtered transfer pack, optionally considering objects
 /// from the client's negotiated have closure as external thin-pack bases.
+/// A thin transfer is completed by the destination before it is stored, so the
+/// installed pack never depends on objects outside it.
 /// Candidate selection is bounded per object type and deterministic so a large
 /// client repository cannot turn delta planning into an unbounded comparison.
 #[allow(clippy::too_many_arguments)]
@@ -1885,8 +1887,13 @@ where
     // ultimately explodes the transfer into loose objects.
     let unpack_loose = unpack_limit.is_some_and(|limit| objects.len() < limit);
     let inputs = pack_inputs(&objects);
-    let (thin_bases, preferred_thin_bases) =
-        select_reachable_pack_thin_bases(source, &objects, thin_base_candidates.object_ids)?;
+    let (thin_bases, preferred_thin_bases) = select_reachable_pack_thin_bases(
+        source,
+        destination,
+        &objects,
+        thin_base_candidates.object_ids,
+    )?;
+    let may_be_thin = !thin_bases.is_empty();
     let pack_dir = destination.objects_dir.join("pack");
     fs::create_dir_all(&pack_dir)?;
     let temp_pack_path = unique_temp_path(&pack_dir);
@@ -1916,6 +1923,22 @@ where
             fs::remove_file(&temp_pack_path)?;
             return Ok((None, delta_count));
         }
+        if may_be_thin {
+            // The wire pack may hold ref-deltas against client-owned bases.
+            // Install it through the written-pack path, which completes a thin
+            // pack from the destination before storing it.
+            let pack = PackWrite {
+                pack: fs::read(&temp_pack_path)?,
+                index: summary.index,
+                checksum: summary.checksum,
+                entries: summary.entries,
+                delta_count,
+            };
+            fs::remove_file(&temp_pack_path)?;
+            return destination
+                .install_written_pack_with_options(&pack, options)
+                .map(|install| (Some(install), delta_count));
+        }
         destination
             .install_pack_file_from_temp(
                 &temp_pack_path,
@@ -1942,6 +1965,7 @@ where
 /// have closure. Base bodies are decoded once per distinct reusable base.
 fn select_reachable_pack_thin_bases<R: ObjectReader>(
     source: &R,
+    destination: &FileObjectDatabase,
     objects: &[ReachablePackObject],
     candidate_ids: Option<&HashSet<ObjectId>>,
 ) -> Result<(
@@ -1965,7 +1989,17 @@ fn select_reachable_pack_thin_bases<R: ObjectReader>(
             continue;
         }
         if let std::collections::hash_map::Entry::Vacant(slot) = bases.entry(base_oid) {
-            slot.insert((*source.read_object(&base_oid)?).clone());
+            // The have closure is computed on the source side. A shallow or
+            // partial client need not store every object in it, and the
+            // destination can only complete a thin pack from bases it holds.
+            // A ref-delta names the stored object, never a replacement, so the
+            // delta is planned against the destination's raw base: the exact
+            // bytes completion appends for this object id.
+            match destination.read_object_without_replacement(&base_oid) {
+                Ok(base) => slot.insert((*base).clone()),
+                Err(GitError::NotFound(_)) => continue,
+                Err(err) => return Err(err),
+            };
         }
         preferred.insert(entry.oid, base_oid);
     }
@@ -1975,6 +2009,34 @@ fn select_reachable_pack_thin_bases<R: ObjectReader>(
 #[cfg(test)]
 mod thin_base_tests {
     use super::*;
+    use crate::install::install_probe::{self, Probe};
+
+    /// The transfer handed to completion, before anything is appended: one
+    /// entry, a REF_DELTA naming `base_oid`, and no copy of the base.
+    fn assert_thin_transfer(probe: &Probe, format: ObjectFormat, base_oid: ObjectId) {
+        let [transfer] = probe.thin_inputs.as_slice() else {
+            panic!(
+                "expected exactly one thin transfer, saw {}",
+                probe.thin_inputs.len()
+            );
+        };
+        assert_eq!(&transfer[..4], b"PACK");
+        let count = u32::from_be_bytes(transfer[8..12].try_into().expect("pack count"));
+        assert_eq!(count, 1, "transfer must omit the client-owned base");
+        let first = transfer[12];
+        assert_eq!((first >> 4) & 0x07, 7, "transfer entry must be a REF_DELTA");
+        let mut base_offset = 13;
+        let mut header_byte = first;
+        while header_byte & 0x80 != 0 {
+            header_byte = transfer[base_offset];
+            base_offset += 1;
+        }
+        assert_eq!(
+            &transfer[base_offset..base_offset + format.raw_len()],
+            base_oid.as_bytes(),
+            "REF_DELTA must name the client-owned base"
+        );
+    }
 
     #[test]
     fn reachable_transfer_retains_count_when_unpacking_loose_objects() {
@@ -2041,7 +2103,156 @@ mod thin_base_tests {
 
             let candidates = HashSet::from([base_oid]);
 
-            let result = build_and_install_reachable_pack_filtered_with_thin_bases(
+            let (result, probe) = install_probe::observe(Probe::default(), || {
+                build_and_install_reachable_pack_filtered_with_thin_bases(
+                    &source,
+                    &destination,
+                    format,
+                    [target_oid],
+                    &HashSet::new(),
+                    RawPackInstallOptions::default(),
+                    None,
+                    Some(1),
+                    ReachablePackMissingPolicy::RequireComplete,
+                    ReachablePackThinBaseCandidates::from_object_ids(&candidates),
+                )
+            });
+            let result = result
+                .expect("build thin transfer")
+                .install
+                .expect("installed pack");
+            assert_thin_transfer(&probe, format, base_oid);
+
+            let index = PackIndex::parse(
+                &fs::read(&result.index_path).expect("read transfer index"),
+                format,
+            )
+            .expect("parse transfer index");
+            let pack = fs::read(&result.pack_path).expect("read transfer pack");
+
+            // The destination completed the thin transfer: the installed pack
+            // carries the client-owned base and resolves on its own.
+            assert!(
+                index.entries.iter().any(|entry| entry.oid == base_oid),
+                "installed pack must carry its ref-delta base"
+            );
+            let parsed = PackFile::parse(&pack, format).expect("installed pack is self-contained");
+            assert_eq!(parsed.entries.len(), 2);
+            fs::remove_file(
+                destination
+                    .loose()
+                    .object_path(&base_oid)
+                    .expect("loose base path"),
+            )
+            .expect("remove the client's loose base");
+            destination.refresh_read_cache();
+            assert_eq!(
+                destination
+                    .read_object(&target_oid)
+                    .expect("read target from the completed pack alone")
+                    .as_ref(),
+                &target
+            );
+            fs::remove_dir_all(root).expect("remove test repository");
+        }
+    }
+
+    #[test]
+    fn reachable_transfer_skips_candidate_base_the_destination_lacks() {
+        // A shallow or partial client's have closure, computed on the source,
+        // can name a base the client never stored. The transfer must not plan
+        // a ref-delta against it, or the destination could not complete it.
+        let format = ObjectFormat::Sha1;
+        let root = unique_temp_path(&env::temp_dir());
+        let source = FileObjectDatabase::new(root.join("source/objects"), format);
+        let destination = FileObjectDatabase::new(root.join("destination/objects"), format);
+        let base = EncodedObject::new(ObjectType::Blob, vec![b'a'; 16_384]);
+        let mut target_body = base.body.clone();
+        target_body[8_192..8_256].fill(b'b');
+        let target = EncodedObject::new(ObjectType::Blob, target_body);
+        let base_oid = base.object_id(format).expect("base oid");
+        let target_oid = target.object_id(format).expect("target oid");
+        let source_pack = PackFile::write_packed_with_options(
+            &[base, target],
+            format,
+            &PackWriteOptions::new().with_reorder(false),
+        )
+        .expect("write source pack");
+        source
+            .install_pack(&source_pack)
+            .expect("install source pack");
+        let candidates = HashSet::from([base_oid]);
+
+        let result = build_and_install_reachable_pack_filtered_with_thin_bases(
+            &source,
+            &destination,
+            format,
+            [target_oid],
+            &HashSet::new(),
+            RawPackInstallOptions::default(),
+            None,
+            Some(1),
+            ReachablePackMissingPolicy::RequireComplete,
+            ReachablePackThinBaseCandidates::from_object_ids(&candidates),
+        )
+        .expect("transfer without a usable client base")
+        .install
+        .expect("installed pack");
+
+        let pack = fs::read(&result.pack_path).expect("read transfer pack");
+        let parsed = PackFile::parse(&pack, format).expect("installed pack is self-contained");
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(result.object_ids, vec![target_oid]);
+        fs::remove_dir_all(root).expect("remove test repository");
+    }
+
+    #[test]
+    fn reachable_transfer_plans_thin_delta_against_raw_base_despite_replace_ref() {
+        // The source replaces the client-owned base with a same-sized object.
+        // A ref-delta names the stored base, so planning against the
+        // replacement would make completion resolve the target to other bytes.
+        let format = ObjectFormat::Sha1;
+        let root = unique_temp_path(&env::temp_dir());
+        let raw_source = FileObjectDatabase::new(root.join("source/objects"), format);
+        let destination = FileObjectDatabase::new(root.join("destination/objects"), format);
+        let base = EncodedObject::new(ObjectType::Blob, vec![b'a'; 16_384]);
+        let mut target_body = base.body.clone();
+        target_body[8_192..8_256].fill(b'b');
+        let target = EncodedObject::new(ObjectType::Blob, target_body.clone());
+        // The replacement shares the target's patched bytes, which the raw
+        // base lacks, so a delta planned against it copies them from the base.
+        let mut replacement_body = target_body;
+        replacement_body[..4_096].fill(b'r');
+        let replacement = EncodedObject::new(ObjectType::Blob, replacement_body);
+        let base_oid = base.object_id(format).expect("base oid");
+        let target_oid = target.object_id(format).expect("target oid");
+        let source_pack = PackFile::write_packed_with_options(
+            &[base.clone(), target.clone()],
+            format,
+            &PackWriteOptions::new().with_reorder(false),
+        )
+        .expect("write source pack");
+        raw_source
+            .install_pack(&source_pack)
+            .expect("install source pack");
+        let replacement_oid = raw_source
+            .write_object(replacement)
+            .expect("write replacement");
+        let source = raw_source.with_replacements(crate::ObjectReplacements::new([(
+            base_oid,
+            replacement_oid,
+        )]));
+        assert_eq!(
+            source.reusable_delta_base(&target_oid).expect("metadata"),
+            Some(base_oid)
+        );
+        destination
+            .write_object(base)
+            .expect("client already owns base");
+        let candidates = HashSet::from([base_oid]);
+
+        let (result, probe) = install_probe::observe(Probe::default(), || {
+            build_and_install_reachable_pack_filtered_with_thin_bases(
                 &source,
                 &destination,
                 format,
@@ -2053,46 +2264,46 @@ mod thin_base_tests {
                 ReachablePackMissingPolicy::RequireComplete,
                 ReachablePackThinBaseCandidates::from_object_ids(&candidates),
             )
-            .expect("build thin transfer")
+        });
+        let result = result
+            .expect("thin transfer with a replaced base")
             .install
             .expect("installed pack");
+        assert_thin_transfer(&probe, format, base_oid);
 
-            let index = PackIndex::parse(
-                &fs::read(&result.index_path).expect("read transfer index"),
-                format,
-            )
-            .expect("parse transfer index");
-            let target_offset = index
-                .entries
-                .iter()
-                .find(|entry| entry.oid == target_oid)
-                .expect("target index entry")
-                .offset as usize;
-            let pack = fs::read(&result.pack_path).expect("read transfer pack");
-            let first = pack[target_offset];
-            assert_eq!((first >> 4) & 0x07, 7, "target must be a ref-delta");
-            let mut base_offset = target_offset + 1;
-            let mut header_byte = first;
-            while header_byte & 0x80 != 0 {
-                header_byte = pack[base_offset];
-                base_offset += 1;
-            }
-            assert_eq!(
-                &pack[base_offset..base_offset + format.raw_len()],
-                base_oid.as_bytes(),
-                "thin delta should use the buried client-owned base"
-            );
-
-            destination.refresh_read_cache();
-            assert_eq!(
-                destination
-                    .read_object(&target_oid)
-                    .expect("read target through external pack base")
-                    .as_ref(),
-                &target
-            );
-            fs::remove_dir_all(root).expect("remove test repository");
-        }
+        // The writer's expected object ids, verified like `git verify-pack`:
+        // every entry inflates, resolves and hashes to its indexed id.
+        let mut installed_ids = result.object_ids.clone();
+        installed_ids.sort();
+        let mut expected = vec![base_oid, target_oid];
+        expected.sort();
+        assert_eq!(installed_ids, expected);
+        let pack = fs::read(&result.pack_path).expect("read installed pack");
+        let stats = PackFile::verify_pack_stats(&pack, format).expect("installed pack verifies");
+        let mut verified: Vec<_> = stats.objects.iter().map(|object| object.oid).collect();
+        verified.sort();
+        assert_eq!(verified, expected);
+        let index = PackIndex::parse(&fs::read(&result.index_path).expect("index"), format)
+            .expect("parse installed index");
+        let mut indexed: Vec<_> = index.entries.iter().map(|entry| entry.oid).collect();
+        indexed.sort();
+        assert_eq!(indexed, expected);
+        fs::remove_file(
+            destination
+                .loose()
+                .object_path(&base_oid)
+                .expect("loose base path"),
+        )
+        .expect("remove the client's loose base");
+        destination.refresh_read_cache();
+        assert_eq!(
+            destination
+                .read_object(&target_oid)
+                .expect("read target from the completed pack alone")
+                .as_ref(),
+            &target
+        );
+        fs::remove_dir_all(root).expect("remove test repository");
     }
 }
 

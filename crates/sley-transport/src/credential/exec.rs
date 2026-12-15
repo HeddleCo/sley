@@ -419,15 +419,18 @@ fn helper_timeout_error(helper: &str, options: &HelperExecOptions) -> GitError {
 #[cfg(all(test, unix))]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt as _;
-    use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     use sley_config::GitConfig;
 
-    use super::super::{credential_do_with_options, credential_fill_with_options};
-    use super::*;
+    use super::{
+        GitCredential, GitError, HelperExecOptions, find_external_helper_executable,
+        resolve_helper_command,
+    };
+    use launch::{HelperWritePermit, LaunchPermit};
+
+    mod launch;
 
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -453,19 +456,6 @@ mod tests {
         }
     }
 
-    /// Write an executable helper script and return its absolute path, for
-    /// use as an absolute-path credential-helper spec.
-    fn write_helper(directory: &Path, name: &str, body: &str) -> PathBuf {
-        let helper = directory.join(format!("git-credential-{name}"));
-        fs::write(&helper, format!("#!/bin/sh\n{body}\n")).expect("write helper");
-        let mut permissions = fs::metadata(&helper)
-            .expect("helper metadata")
-            .permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&helper, permissions).expect("make helper executable");
-        helper
-    }
-
     fn fill_config(helpers: &[String]) -> GitConfig {
         let lines: Vec<String> = helpers
             .iter()
@@ -486,7 +476,7 @@ mod tests {
     #[test]
     fn discovery_resolves_prefixed_helper_on_custom_search_path() {
         let temp = TempDir::new();
-        let helper = write_helper(&temp.path, "discovery", "exit 0");
+        let helper = HelperWritePermit::acquire().write_helper(&temp.path, "discovery", "exit 0");
         assert_eq!(
             find_external_helper_executable("discovery", Some(temp.path.as_os_str())),
             Some(helper.clone())
@@ -531,7 +521,7 @@ mod tests {
     fn prefer_path_helpers_runs_discovered_binary_over_embedded_dispatch() {
         let temp = TempDir::new();
         let marker = temp.path.join("marker.out");
-        write_helper(
+        HelperWritePermit::acquire().write_helper(
             &temp.path,
             "direct",
             &format!(
@@ -542,7 +532,8 @@ mod tests {
         let config = fill_config(&["direct".to_string()]);
         let options = HelperExecOptions::new().search_path(Some(temp.path.clone().into()));
         let mut credential = https_request();
-        credential_fill_with_options(Some(&config), None, &mut credential, true, &options)
+        LaunchPermit::acquire()
+            .fill(&config, &mut credential, &options)
             .expect("PATH-discovered helper fills the credential");
         assert_eq!(credential.username.as_deref(), Some("alice"));
         let recorded = fs::read_to_string(&marker).expect("discovered binary must have run");
@@ -552,17 +543,23 @@ mod tests {
     #[test]
     fn hanging_get_helper_is_killed_at_deadline_and_falls_through() {
         let temp = TempDir::new();
-        let hangs = write_helper(&temp.path, "hangs", "cat >/dev/null\nexec sleep 30");
-        let recovers = write_helper(
+        let hangs = HelperWritePermit::acquire().write_helper(
+            &temp.path,
+            "hangs",
+            "cat >/dev/null\nexec sleep 30",
+        );
+        let recovers = HelperWritePermit::acquire().write_helper(
             &temp.path,
             "after-hang",
             "cat >/dev/null\nprintf 'username=fallback\\npassword=secret\\n'",
         );
         let config = fill_config(&[hangs.display().to_string(), recovers.display().to_string()]);
         let options = HelperExecOptions::new().timeout(Some(Duration::from_secs(2)));
+        let launch = LaunchPermit::acquire();
         let started = Instant::now();
         let mut credential = https_request();
-        credential_fill_with_options(Some(&config), None, &mut credential, true, &options)
+        launch
+            .fill(&config, &mut credential, &options)
             .expect("timed-out helper falls through to the next one");
         assert!(
             started.elapsed() < Duration::from_secs(5),
@@ -574,16 +571,21 @@ mod tests {
     #[test]
     fn strict_mode_propagates_the_first_failing_helper() {
         let temp = TempDir::new();
-        let hangs = write_helper(&temp.path, "strict-hangs", "cat >/dev/null\nexec sleep 30");
+        let hangs = HelperWritePermit::acquire().write_helper(
+            &temp.path,
+            "strict-hangs",
+            "cat >/dev/null\nexec sleep 30",
+        );
         let config = fill_config(&[hangs.display().to_string()]);
         let options = HelperExecOptions::new()
             .timeout(Some(Duration::from_secs(2)))
             .fallthrough_on_error(false);
+        let launch = LaunchPermit::acquire();
         let started = Instant::now();
         let mut credential = https_request();
-        let error =
-            credential_fill_with_options(Some(&config), None, &mut credential, true, &options)
-                .expect_err("strict mode surfaces the failure");
+        let error = launch
+            .fill(&config, &mut credential, &options)
+            .expect_err("strict mode surfaces the failure");
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(
             error.to_string().contains("timed out"),
@@ -594,8 +596,8 @@ mod tests {
     #[test]
     fn failing_helper_falls_through_only_when_configured() {
         let temp = TempDir::new();
-        let fails = write_helper(&temp.path, "fails", "exit 23");
-        let recovers = write_helper(
+        let fails = HelperWritePermit::acquire().write_helper(&temp.path, "fails", "exit 23");
+        let recovers = HelperWritePermit::acquire().write_helper(
             &temp.path,
             "recovers",
             "cat >/dev/null\nprintf 'username=carol\\npassword=secret\\n'",
@@ -603,25 +605,19 @@ mod tests {
         let config = fill_config(&[fails.display().to_string(), recovers.display().to_string()]);
 
         let mut lenient = https_request();
-        credential_fill_with_options(
-            Some(&config),
-            None,
-            &mut lenient,
-            true,
-            &HelperExecOptions::new(),
-        )
-        .expect("failing helper falls through by default");
+        LaunchPermit::acquire()
+            .fill(&config, &mut lenient, &HelperExecOptions::new())
+            .expect("failing helper falls through by default");
         assert_eq!(lenient.username.as_deref(), Some("carol"));
 
         let mut strict = https_request();
-        let error = credential_fill_with_options(
-            Some(&config),
-            None,
-            &mut strict,
-            true,
-            &HelperExecOptions::new().fallthrough_on_error(false),
-        )
-        .expect_err("strict mode stops at the failing helper");
+        let error = LaunchPermit::acquire()
+            .fill(
+                &config,
+                &mut strict,
+                &HelperExecOptions::new().fallthrough_on_error(false),
+            )
+            .expect_err("strict mode stops at the failing helper");
         assert!(
             error.to_string().contains("git-credential-fails' failed"),
             "unexpected error: {error}"
@@ -631,20 +627,26 @@ mod tests {
     #[test]
     fn store_operation_kills_hanging_helper_at_deadline() {
         let temp = TempDir::new();
-        let hangs = write_helper(&temp.path, "store-hangs", "cat >/dev/null\nexec sleep 30");
+        let hangs = HelperWritePermit::acquire().write_helper(
+            &temp.path,
+            "store-hangs",
+            "cat >/dev/null\nexec sleep 30",
+        );
         let mut credential = https_request();
         credential.username = Some("alice".into());
         credential.password = Some("secret".into());
         let options = HelperExecOptions::new().timeout(Some(Duration::from_secs(1)));
+        let launch = LaunchPermit::acquire();
         let started = Instant::now();
-        let error = credential_do_with_options(
-            &mut credential,
-            hangs.to_str().expect("utf-8 temp path"),
-            "store",
-            false,
-            &options,
-        )
-        .expect_err("hanging store helper is killed and reported");
+        let error = launch
+            .run(
+                &mut credential,
+                hangs.to_str().expect("utf-8 temp path"),
+                "store",
+                false,
+                &options,
+            )
+            .expect_err("hanging store helper is killed and reported");
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(error.to_string().contains("timed out"), "got {error}");
     }
@@ -652,21 +654,22 @@ mod tests {
     #[test]
     fn malformed_response_leaves_the_request_untouched() {
         let temp = TempDir::new();
-        let garbage = write_helper(
+        let garbage = HelperWritePermit::acquire().write_helper(
             &temp.path,
             "garbage",
             "cat >/dev/null\nprintf 'not-a-credential-line\\n'",
         );
         let mut credential = https_request();
         let before = credential.clone();
-        let error = credential_do_with_options(
-            &mut credential,
-            garbage.to_str().expect("utf-8 temp path"),
-            "get",
-            true,
-            &HelperExecOptions::new(),
-        )
-        .expect_err("malformed helper output is rejected");
+        let error = LaunchPermit::acquire()
+            .run(
+                &mut credential,
+                garbage.to_str().expect("utf-8 temp path"),
+                "get",
+                true,
+                &HelperExecOptions::new(),
+            )
+            .expect_err("malformed helper output is rejected");
         assert!(matches!(error, GitError::InvalidFormat(_)));
         assert_eq!(
             credential, before,

@@ -361,70 +361,61 @@ fn deltifiable_blob_body(index: usize) -> Vec<u8> {
     body
 }
 
-/// Run the release `sley` binary built by `build.rs`.
+/// Run the CLI at the path supplied by the build script or a runtime override.
 pub fn run_sley(cwd: &Path, args: &[&str], stdin: &[u8]) -> Result<Vec<u8>> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    let mut child =
-        Command::new(std::env::var("SLEY_BENCH_BIN").map_err(|_| {
-            GitError::Command("SLEY_BENCH_BIN not set; build sley-bench first".into())
-        })?)
-        .current_dir(cwd)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| GitError::Command(err.to_string()))?;
-    if !stdin.is_empty() {
-        let stdin_handle = child
-            .stdin
-            .as_mut()
-            .ok_or_else(|| GitError::Command("missing sley stdin".into()))?;
-        stdin_handle.write_all(stdin).map_err(GitError::from)?;
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|err| GitError::Command(err.to_string()))?;
-    if !output.status.success() {
-        return Err(GitError::Command(format!(
-            "sley {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr)
-        )));
-    }
-    Ok(output.stdout)
+    let bin = std::env::var_os("SLEY_BENCH_BIN");
+    let bin = bin.as_deref().unwrap_or(env!("SLEY_BENCH_BIN").as_ref());
+    run_cli("sley", std::process::Command::new(bin), cwd, args, stdin)
 }
 
 /// Run the system `git` binary for head-to-head CLI comparisons.
 pub fn run_git(cwd: &Path, args: &[&str], stdin: &[u8]) -> Result<Vec<u8>> {
+    run_cli("git", std::process::Command::new("git"), cwd, args, stdin)
+}
+
+fn run_cli(
+    name: &str,
+    mut command: std::process::Command,
+    cwd: &Path,
+    args: &[&str],
+    stdin: &[u8],
+) -> Result<Vec<u8>> {
     use std::io::Write;
-    use std::process::{Command, Stdio};
-    let mut child = Command::new("git")
+    use std::process::Stdio;
+
+    let mut child = command
         .current_dir(cwd)
         .args(args)
-        .stdin(Stdio::piped())
+        .stdin(if stdin.is_empty() {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| GitError::Command(err.to_string()))?;
-    if !stdin.is_empty() {
-        let stdin_handle = child
-            .stdin
-            .as_mut()
-            .ok_or_else(|| GitError::Command("missing git stdin".into()))?;
-        stdin_handle.write_all(stdin).map_err(GitError::from)?;
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|err| GitError::Command(err.to_string()))?;
+        .spawn()?;
+
+    let (output, written) = if let Some(mut pipe) = child.stdin.take() {
+        // Drain both output pipes while the writer feeds requests and closes stdin.
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(move || pipe.write_all(stdin));
+            let output = child.wait_with_output();
+            (output, writer.join())
+        })
+    } else {
+        (child.wait_with_output(), Ok(Ok(())))
+    };
+
+    let output = output?;
     if !output.status.success() {
         return Err(GitError::Command(format!(
-            "git {} failed: {}",
+            "{name} {} failed ({}): {}",
             args.join(" "),
+            output.status,
             String::from_utf8_lossy(&output.stderr)
         )));
     }
+    written.map_err(|_| GitError::Command(format!("{name} stdin writer panicked")))??;
     Ok(output.stdout)
 }
 
@@ -445,6 +436,18 @@ mod tests {
     use super::*;
     use sley_odb::ObjectPrefixResolution;
     use std::time::Instant;
+
+    #[test]
+    fn batch_runner_reports_child_error_when_stdin_closes() {
+        // Git rejects the command without consuming the batch input.
+        let input = vec![b'x'; 1024 * 1024];
+        let error = run_git(Path::new("."), &["--unknown-bench-option"], &input)
+            .expect_err("git should fail");
+        assert!(
+            matches!(error, GitError::Command(ref message) if message.contains("unknown option: --unknown-bench-option")),
+            "{error}"
+        );
+    }
 
     /// One-shot median helper for `rev_parse.csv` baseline capture.
     #[test]
