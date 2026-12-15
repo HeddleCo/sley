@@ -3,8 +3,11 @@
 //! Visitors run on workers and borrow bodies only for the call. The live-base
 //! gate counts retained ancestor bodies across all workers. A separate shared
 //! in-flight gate admits each root at the largest step of its OFS subtree; the
-//! worker keeps that lease down its path. Metadata is proportional to
-//! `max_objects`; zlib scratch is separate. Replay never calls visitors.
+//! worker keeps that lease down its path, and a REF child grows it when it is
+//! attached. Metadata is proportional to `max_objects`; zlib scratch is
+//! separate. Replay never calls visitors. Bounded resolution accepts only
+//! self-contained packs: a REF base outside the pack is refused without a
+//! lookup. Only the trusted (unlimited) wrappers look external bases up.
 use super::*;
 use flate2::{Decompress, FlushDecompress};
 use sley_core::{AtomicCancel, ResourceLimitKind};
@@ -188,8 +191,9 @@ pub struct ResolvedObject<'a> {
 pub enum ResolveError<E> {
     Pack(GitError),
     Visitor(E),
-    /// A REF delta names a base that was unavailable.
-    MissingBase {
+    /// A REF delta names a base outside the pack. Bounded resolution accepts
+    /// only self-contained packs, so it never looks the base up or charges it.
+    ExternalBaseUnsupported {
         oid: ObjectId,
     },
     /// A delta exceeds the depth limit even along a shortest resolution path.
@@ -211,7 +215,12 @@ impl<E: fmt::Display> fmt::Display for ResolveError<E> {
         match self {
             Self::Pack(e) => e.fmt(f),
             Self::Visitor(e) => write!(f, "pack visitor: {e}"),
-            Self::MissingBase { oid } => write!(f, "unresolved REF delta base {oid}"),
+            Self::ExternalBaseUnsupported { oid } => {
+                write!(
+                    f,
+                    "bounded pack resolution refuses external REF delta base {oid}"
+                )
+            }
             Self::DeltaDepth {
                 offset,
                 depth,
@@ -250,7 +259,9 @@ pub(crate) fn into_git_error<E>(e: ResolveError<E>, visit: impl FnOnce(E) -> Git
         ResolveError::ResolveOps { limit, attempted } => {
             budget(ResourceLimitKind::ResolveOps, limit, attempted)
         }
-        ResolveError::MissingBase { .. } => invalid("unresolved, cyclic, or external delta base"),
+        ResolveError::ExternalBaseUnsupported { oid } => GitError::Unsupported(format!(
+            "bounded pack resolution refuses external REF delta base {oid}; complete thin packs first"
+        )),
         ResolveError::DeltaDepth {
             offset,
             depth,
@@ -264,7 +275,9 @@ pub(crate) fn into_git_error<E>(e: ResolveError<E>, visit: impl FnOnce(E) -> Git
 }
 /// Resolve a self-contained pack, visiting each entry exactly once on workers.
 ///
-/// A thin pack returns [`ResolveError::MissingBase`]. Cancellation is controlled by the caller.
+/// A thin pack returns [`ResolveError::ExternalBaseUnsupported`] once the
+/// in-pack entries are resolved: the base is never looked up, decoded,
+/// charged or admitted. Cancellation is controlled by the caller.
 /// `threads == 0` selects one worker. Index bytes are independent of worker count.
 /// Depth-limit acceptance uses the shallowest duplicate OID; pack offset breaks
 /// ties. Visitor depth/base offsets describe the actual resolution path. Depth
@@ -287,12 +300,26 @@ pub(crate) fn into_git_error<E>(e: ResolveError<E>, visit: impl FnOnce(E) -> Git
 /// count, capped by `max_objects`) metadata/index, allocator slack, per-worker
 /// zlib/thread scratch, O(threads * depth) scheduling nodes, and
 /// callback-owned output (discovery uses a fixed 64 KiB scratch buffer). A step
-/// holds its actual base, instructions and result. Each root is admitted at the
-/// largest step on its OFS subtree and the worker keeps that lease down its
-/// path, so contention never forces an OFS replay; only a REF child that outgrows
-/// the lease releases it, waits for a larger one and replays its base. A step
-/// that cannot fit on its own returns `ResourceLimitKind::ResolveInFlight`
-/// before its root is visited.
+/// holds its actual base, instructions and result.
+///
+/// Admission is early for OFS steps and late for REF steps. Each root is
+/// admitted at the largest step on its OFS subtree, counting every OFS
+/// descendant even past the depth limit, and the worker keeps that lease down
+/// its local path, which therefore never replays. A REF child is sized only
+/// when it attaches to its published base, after that base's visitor ran: if
+/// it outgrows the lease, the worker releases it, waits for a larger one and
+/// replays the base. At a fork, only one child inherits the local lease; any
+/// sibling resolved without it replays its base unless that base is still
+/// retained, and which ancestor stays retained depends on live-gate contention
+/// and scheduling. Replay spends the same byte and op budgets.
+///
+/// When several limits are exceeded, the first check reached wins. An OFS step
+/// that can never fit returns `ResourceLimitKind::ResolveInFlight` before its
+/// root is visited, even when the same step is also over the depth limit and
+/// would otherwise return [`ResolveError::DeltaDepth`]. An oversized REF step
+/// returns the same error after its base's visitor. Byte and op budgets are
+/// checked where they are spent, in pack order during discovery and in
+/// scheduling order afterwards.
 /// [`resolve_pack_with_metrics`] exposes the shared reservation and work counters.
 pub fn resolve_pack<V, E>(
     pack: &[u8],
@@ -356,8 +383,8 @@ struct Descriptor {
     /// which `Engine::required` adds from the parent it actually attaches to.
     peak: u64,
 }
-/// Bytes one delta step holds: its base (zero when stored with the lookup's
-/// bodies), the inflated instructions and the result.
+/// Bytes one delta step holds: its base (zero for a trusted caller-owned
+/// lookup base), the inflated instructions and the result.
 fn delta_step(base: u64, d: &Descriptor) -> u64 {
     base.saturating_add(d.header.size)
         .saturating_add(d.result_size)
@@ -706,8 +733,6 @@ struct Engine<'a, 'c, V, E> {
     metadata_base: usize,
     flight_wait: Mutex<()>,
     flight_wake: Condvar,
-    /// Lookup bases held in the in-flight gate until the call returns.
-    stored: AtomicUsize,
 }
 /// Own the byte charge with its body, including error unwinds.
 struct Retained<'a> {
@@ -846,19 +871,18 @@ where
         }
         Ok(())
     }
-    // A lease that can never fit beside the stored lookup bases is refused, never awaited.
+    // A lease larger than the whole gate is refused, never awaited.
     fn admit(&self, bytes: u64) -> Result<usize> {
         if self.trusted {
             return Ok(0);
         }
         let limit = self.limits.max_in_flight_bytes as u64;
-        let need = bytes.saturating_add(self.stored.load(AtomicOrdering::Acquire) as u64);
-        if need > limit {
-            return Err(budget(ResourceLimitKind::ResolveInFlight, limit, need));
+        if bytes > limit {
+            return Err(budget(ResourceLimitKind::ResolveInFlight, limit, bytes));
         }
         Ok(bytes as usize)
     }
-    // One step's buffers; a lookup base is charged where it is stored instead.
+    // One step's buffers; a trusted lookup base is caller-owned and uncounted.
     fn step(&self, parent: Option<&Node<'_>>, index: usize) -> u64 {
         let d = &self.entries[index];
         match parent {
@@ -1208,11 +1232,10 @@ where
                 Ok((Arc::new(node), Some((body, flight))))
             }
             Root::Retry(index, external) => Ok((self.retry(index, external)?, None)),
+            // Trusted only: bounded resolution never looks a base up.
             Root::External(oid, object) => {
                 let children = self.state()?.take_refs(&oid);
-                // A stored base adds nothing to its children's steps.
-                let peak = children.iter().map(|&c| self.entries[c as usize].peak);
-                let flight = self.flight(self.admit(peak.max().unwrap_or(0))?)?;
+                let flight = self.flight(0)?;
                 let (ty, body) = (object.object_type, &object.body);
                 let node = self.node(None, oid, ty, 0, None, children, Some(body));
                 Ok((Arc::new(node), Some((Base::External(body), flight))))
@@ -1679,57 +1702,44 @@ where
         metadata_base: metadata,
         flight_wait: Mutex::new(()),
         flight_wake: Condvar::new(),
-        stored: AtomicUsize::new(0),
     };
     let mut count = 0;
     if entries.is_empty() {
         progress(PackIndexProgress::default());
     }
     engine.run(&roots, false, &[], threads, progress, &mut count);
-    // The pending REF map only shrinks. Snapshot once: repeatedly searching
-    // past missing bases would make a thin pack with distinct bases quadratic.
-    let pending: Vec<_> = engine
-        .state()?
-        .refs
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| !r.1.is_empty())
-        .map(|(i, _)| i as u32)
-        .collect();
-    metrics
-        .metadata
-        .fetch_max(metadata + allocation(&pending), AtomicOrdering::Relaxed);
     if let Some(error) = engine.state()?.error.take() {
         return Err(error);
     }
     let mut externals = Vec::new();
-    // A returned base is decoded output held for the rest of the call: charge it
-    // to the shared meter and keep it in the in-flight gate until it is dropped.
-    let mut stored = engine.lease();
-    for slot in pending {
-        cancel.check()?;
-        let oid = engine.state()?.refs[slot as usize].0;
-        if let Some(object) = external(&oid)? {
-            let size = object.body.len();
-            size_check(size as u64, limits)?;
-            if !trusted {
-                resolve_op(metrics, limits.max_resolve_ops)?;
-                metrics.charge_decoded(size as u64, limits.max_total_decoded)?;
-                let need = stored.bytes.saturating_add(size);
-                if !engine.try_grow(&mut stored, need) {
-                    let limit = limits.max_in_flight_bytes as u64;
-                    return Err(
-                        budget(ResourceLimitKind::ResolveInFlight, limit, need as u64).into(),
-                    );
+    // Only the trusted wrappers look external bases up; bounded resolution
+    // refuses them below without a call, an allocation or a charge.
+    if trusted {
+        // The pending REF map only shrinks. Snapshot once: repeatedly searching
+        // past missing bases would make a thin pack with distinct bases quadratic.
+        let pending: Vec<_> = engine
+            .state()?
+            .refs
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| !r.1.is_empty())
+            .map(|(i, _)| i as u32)
+            .collect();
+        metrics
+            .metadata
+            .fetch_max(metadata + allocation(&pending), AtomicOrdering::Relaxed);
+        for slot in pending {
+            cancel.check()?;
+            let oid = engine.state()?.refs[slot as usize].0;
+            if let Some(object) = external(&oid)? {
+                size_check(object.body.len() as u64, limits)?;
+                if object.object_id(format)? != oid {
+                    return Err(invalid("external delta base identity mismatch").into());
                 }
+                externals.push((oid, object));
             }
-            if object.object_id(format)? != oid {
-                return Err(invalid("external delta base identity mismatch").into());
-            }
-            externals.push((oid, object));
         }
     }
-    engine.stored.store(stored.bytes, AtomicOrdering::Release);
     engine.run(&[], false, &externals, threads, progress, &mut count);
     engine.settle(&externals, threads, progress, &mut count)?;
     {
@@ -1739,14 +1749,16 @@ where
         }
     }
     if count != entries.len() as u64 {
-        if let Some((oid, _, _)) = engine.state()?.refs.iter().find(|r| !r.1.is_empty()) {
-            return Err(ResolveError::MissingBase { oid: *oid });
+        // Settling has published every in-pack base, so a REF still waiting
+        // names a base outside the pack.
+        if !trusted && let Some((oid, _, _)) = engine.state()?.refs.iter().find(|r| !r.1.is_empty())
+        {
+            return Err(ResolveError::ExternalBaseUnsupported { oid: *oid });
         }
         return Err(invalid("unresolved, cyclic, or external delta base").into());
     }
     cancel.check()?;
     drop((roots, externals));
-    drop(stored);
     let State { output, .. } = engine
         .state
         .into_inner()

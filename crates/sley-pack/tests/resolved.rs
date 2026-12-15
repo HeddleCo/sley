@@ -136,7 +136,9 @@ fn pack_message(error: ResolveError<()>) -> String {
         ResolveError::ResolveOps { limit, attempted } => {
             format!("resolve_ops budget {limit} exceeded at operation {attempted}")
         }
-        ResolveError::MissingBase { oid } => format!("unresolved REF delta base {oid}"),
+        ResolveError::ExternalBaseUnsupported { oid } => {
+            format!("bounded pack resolution refuses external REF delta base {oid}")
+        }
         _ => panic!("unexpected resolve error"),
     }
 }
@@ -537,8 +539,8 @@ fn thin_pack_is_an_unresolved_base_error() {
         &|_| Ok::<_, ()>(()),
     );
     assert!(
-        matches!(thin, Err(ResolveError::MissingBase { oid }) if oid.as_bytes() == [42; 20]),
-        "expected typed missing SHA-1 base, got {thin:?}"
+        matches!(thin, Err(ResolveError::ExternalBaseUnsupported { oid }) if oid.as_bytes() == [42; 20]),
+        "expected typed external SHA-1 base refusal, got {thin:?}"
     );
 
     let mut late = pack_start();
@@ -564,7 +566,7 @@ fn thin_pack_is_an_unresolved_base_error() {
         },
     );
     assert!(
-        matches!(result, Err(ResolveError::MissingBase { oid }) if oid.as_bytes() == [77; 20]),
+        matches!(result, Err(ResolveError::ExternalBaseUnsupported { oid }) if oid.as_bytes() == [77; 20]),
         "an unresolved suffix must not return an index"
     );
     assert_eq!(
@@ -705,7 +707,7 @@ fn reserved_pack_object_types_are_rejected() {
 }
 
 #[test]
-fn sha256_thin_pack_preserves_full_missing_base_oid() {
+fn sha256_thin_pack_preserves_full_external_base_oid() {
     let format = ObjectFormat::Sha256;
     let mut p = pack_start();
     let d = [1, 1, 1, b'x'];
@@ -723,8 +725,8 @@ fn sha256_thin_pack_preserves_full_missing_base_oid() {
         &|_| Ok::<_, ()>(()),
     );
     assert!(
-        matches!(result, Err(ResolveError::MissingBase { oid }) if oid.as_bytes() == expected),
-        "expected typed missing SHA-256 base, got {result:?}"
+        matches!(result, Err(ResolveError::ExternalBaseUnsupported { oid }) if oid.as_bytes() == expected),
+        "expected typed external SHA-256 base refusal, got {result:?}"
     );
 }
 
@@ -1205,7 +1207,9 @@ fn cyclic_or_missing_offsets_and_ref_bases_never_produce_an_index() {
         p.extend([oid; 20]);
         compressed(&[0, 0], &mut p);
     }
-    assert!(error(&finish(p, 2), ResolveLimits::default()).contains("unresolved"));
+    assert!(
+        error(&finish(p, 2), ResolveLimits::default()).contains("refuses external REF delta base")
+    );
 }
 
 #[test]
@@ -1358,6 +1362,7 @@ fn watchdog<R>(work: impl FnOnce(CancelFlag<'_>) -> R) -> R {
     })
 }
 
+#[cfg(target_os = "linux")]
 fn bounded_cpu<R>(label: &str, work: impl FnOnce(CancelFlag<'_>) -> R) -> R {
     fn ticks() -> u64 {
         let s = std::fs::read_to_string("/proc/self/stat").expect("process CPU ticks");
@@ -1420,7 +1425,10 @@ fn many_missing_ref_bases_have_linear_lookup_cpu_cost() {
             },
         )
     });
-    assert!(pack_message(result.expect_err("thin pack returns no index")).contains("unresolved"));
+    assert!(
+        pack_message(result.expect_err("thin pack returns no index"))
+            .contains("refuses external REF delta base")
+    );
     assert_eq!(visits.load(Ordering::Relaxed), 0);
 }
 
@@ -1864,81 +1872,81 @@ fn an_overlong_stream_at_the_exact_discovery_budget_never_passes_the_cap() {
 }
 
 #[test]
-fn lookup_bases_spend_the_shared_meter_and_stay_in_the_in_flight_gate() {
-    const BASES: usize = 64;
+fn bounded_resolution_refuses_an_external_base_without_looking_it_up_or_charging_it() {
     const SIZE: usize = 1024;
-    let bases: Vec<_> = (0..BASES)
-        .map(|i| EncodedObject::new(ObjectType::Blob, vec![i as u8; SIZE]))
-        .collect();
-    let oids: Vec<_> = bases
-        .iter()
-        .map(|b| b.object_id(ObjectFormat::Sha1).expect("base oid"))
-        .collect();
-    let mut p = pack_start();
-    let stream = delta(SIZE, 1);
-    for oid in &oids {
+    for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+        let base = EncodedObject::new(ObjectType::Blob, vec![9; SIZE]);
+        let oid = base.object_id(format).expect("base oid");
+        let stream = delta(SIZE, 1);
+        let mut p = pack_start();
         header(7, stream.len() as u64, &mut p);
         p.extend_from_slice(oid.as_bytes());
         compressed(&stream, &mut p);
-    }
-    let p = finish(p, BASES as u32);
-    let stream = stream.len();
-    // A stored base is charged once; each child step holds its stream and result.
-    let (stored, step) = (BASES * SIZE, stream + SIZE);
-    let decoded = (BASES * (2 * stream + 2 * SIZE)) as u64;
-    let ops = 4 * BASES as u64;
-    let fits = ResolveLimits::default()
-        .with_max_total_decoded(decoded)
-        .with_max_in_flight_bytes(stored + step)
-        .with_max_resolve_ops(ops);
-    let index = |limits: ResolveLimits| {
-        let mut lookups = 0;
-        let result = watchdog(|cancel| {
-            PackIndex::write_v2_for_pack_with_options(
-                &p,
-                ObjectFormat::Sha1,
-                |oid| {
-                    lookups += 1;
-                    Ok(oids.iter().position(|o| o == oid).map(|i| bases[i].clone()))
-                },
-                PackIndexOptions::default()
-                    .with_threads(4)
-                    .with_resolve_limits(limits),
-                cancel,
-                |_| {},
-            )
-        });
-        (result, lookups)
-    };
-    let (built, lookups) = index(fits);
-    assert_eq!(built.expect("exact budgets").entries.len(), BASES);
-    assert_eq!(lookups, BASES);
-    use sley_core::ResourceLimitKind::{ResolveInFlight, ResolveOps, ResolveTotalDecoded};
-    for (limits, expected, max_lookups) in [
-        (
-            fits.with_max_total_decoded(decoded - 1),
-            ResolveTotalDecoded,
-            BASES,
-        ),
-        (fits.with_max_resolve_ops(ops - 1), ResolveOps, BASES),
-        (
-            fits.with_max_in_flight_bytes(stored + step - 1),
-            ResolveInFlight,
-            BASES,
-        ),
-        // A gate under the stored bases stops the lookups before holding them all.
-        (fits.with_max_in_flight_bytes(8 * SIZE), ResolveInFlight, 9),
-    ] {
-        let (result, lookups) = index(limits);
-        assert!(
-            matches!(result, Err(GitError::ResourceLimit { kind, .. }) if kind == expected),
-            "{expected:?}: {result:?}"
+        let p = finish_as(p, 1, format);
+        // Exactly the pack's own discovery: its stream's declared size and one
+        // op, and no in-flight bytes. Any charge for the base trips a budget.
+        let limits = ResolveLimits::default()
+            .with_max_total_decoded(stream.len() as u64)
+            .with_max_resolve_ops(1)
+            .with_max_in_flight_bytes(0);
+        let metrics = ResolveMetrics::default();
+        let result = resolve_pack_with_metrics(
+            &p,
+            format,
+            4,
+            limits,
+            CancelFlag::never(),
+            &|_| Ok::<_, ()>(()),
+            &metrics,
         );
-        assert!(lookups <= max_lookups, "{expected:?}: {lookups} lookups");
+        assert!(
+            matches!(&result, Err(ResolveError::ExternalBaseUnsupported { oid: o }) if *o == oid),
+            "{format:?}: {result:?}"
+        );
+        let spent = (
+            metrics.decoded_bytes(),
+            metrics.resolve_ops(),
+            metrics.peak_in_flight_bytes(),
+            metrics.peak_live_base_bytes(),
+        );
+        assert_eq!(spent, (stream.len() as u64, 1, 0, 0), "{format:?}");
+        // The same policy through the index wrapper never calls the lookup,
+        // even though it holds the base.
+        let mut lookups = 0;
+        let result = PackIndex::write_v2_for_pack_with_options(
+            &p,
+            format,
+            |_| {
+                lookups += 1;
+                Ok(Some(base.clone()))
+            },
+            PackIndexOptions::default()
+                .with_threads(4)
+                .with_resolve_limits(limits),
+            CancelFlag::never(),
+            |_| {},
+        );
+        assert!(
+            matches!(&result, Err(GitError::Unsupported(m)) if m.contains(&oid.to_string())),
+            "{format:?}: {result:?}"
+        );
+        assert_eq!(
+            lookups, 0,
+            "{format:?}: the bounded resolver called the lookup"
+        );
+        // The trusted wrapper keeps resolving thin packs through its lookup.
+        let built = PackIndex::write_v2_for_pack_with_options(
+            &p,
+            format,
+            |_| Ok(Some(base.clone())),
+            PackIndexOptions::default().with_threads(4),
+            CancelFlag::never(),
+            |_| {},
+        )
+        .expect("trusted thin pack");
+        assert_eq!(built.entries.len(), 1);
     }
-    println!(
-        "lookup bases: {BASES}x{SIZE} stored bases charged to decoded, ops and the in-flight gate; an 8-base gate stops at lookup 9"
-    );
+    println!("external base: typed refusal, 0 lookups, charges = the pack's own discovery only");
 }
 
 #[test]
@@ -2574,7 +2582,7 @@ fn legacy_operation_budget_remains_typed() {
 }
 
 #[test]
-fn ref_slots_and_pending_snapshot_are_in_metadata_accounting() {
+fn ref_slots_are_in_metadata_accounting() {
     const N: usize = 32_768;
     let mut p = pack_start();
     for n in 0..N {
@@ -2595,14 +2603,15 @@ fn ref_slots_and_pending_snapshot_are_in_metadata_accounting() {
         &|_| Ok::<_, ()>(()),
         &metrics,
     )
-    .expect_err("missing bases");
+    .expect_err("external bases");
     let bytes = metrics.peak_metadata_bytes();
     println!(
         "REF metadata: count={N}, accounted={bytes}, bytes/object={:.3}",
         bytes as f64 / N as f64
     );
-    // Includes descriptor/output/child vectors, sorted REF slots and lists,
-    // grouping input and the pending snapshot, including capacity overlap.
+    // Includes descriptor/output/child vectors, sorted REF slots and lists and
+    // grouping input, including capacity overlap. Bounded resolution takes no
+    // pending-base snapshot: it never looks bases up.
     assert!((200 * N..=300 * N).contains(&bytes));
 }
 

@@ -85,7 +85,7 @@ add('small-pack-progress', 'trusted_small_packs_keep_intermediate_progress', rp,
 
 add('untrusted-speculation', 'embedded_zlib_members_have_linear_discovery_cpu_cost', rp, lambda s: region(s, 'fn discover<E>(', '// Only an explicitly unlimited', lambda b: b.replace('if trusted {', 'if true {')))
 
-add('workspace-overflow-typing', 'workspace_arithmetic_overflow_stays_a_typed_budget_error', rp, lambda s: s.replace('return Err(budget(ResourceLimitKind::ResolveInFlight, limit, need));', 'return Err(invalid("workspace overflow"));'))
+add('workspace-overflow-typing', 'workspace_arithmetic_overflow_stays_a_typed_budget_error', rp, lambda s: s.replace('return Err(budget(ResourceLimitKind::ResolveInFlight, limit, bytes));', 'return Err(invalid("workspace overflow"));'))
 
 add('subtree-stealing', 'one_hot_family_is_stolen_by_multiple_workers', rp, lambda s: s.replace('item = pop((worker + other) % workers, true)?\n                                            .map(|node| (node, None));', 'let _ = other; item = None;'))
 add('panic-unwind-stop', 'panicking_visitor_stops_idle_workers_before_watchdog', rp, lambda s: s.replace('let _unwind = UnwindStop(|| self.fail(ResolveError::Panic));', 'let _unwind = ();'))
@@ -144,12 +144,6 @@ def overlong_discovery(s):
     return s.replace('            .map_err(|_| invalid("invalid pack zlib stream"))?;\n        if !checked {', '            .map_err(|_| invalid("invalid pack zlib stream"))?;\n        if z.total_out() > d.header.size {\n            return Err(invalid("pack declared size mismatch"));\n        }\n        if !checked {')
 lib('zero-slack-discovery', 'discovery_never_decodes_past_the_charged_declared_size', rp, overlong_discovery)
 add('chain-peak-admission', 'gate_contention_never_forces_a_replay_at_an_exact_one_step_gate', rp, lambda s: s.replace('self.admit(self.entries[index].peak)?', 'self.admit(self.entries[index].header.size)?'))
-lookups = lambda m: lambda s: region(s, '    let mut stored = engine.lease();', '    engine.stored.store(', m)
-lookup_test = 'lookup_bases_spend_the_shared_meter_and_stay_in_the_in_flight_gate'
-add('lookup-decoded-charge', lookup_test, rp, lookups(lambda b: b.replace('                metrics.charge_decoded(size as u64, limits.max_total_decoded)?;\n', '')))
-add('lookup-op-charge', lookup_test, rp, lookups(lambda b: b.replace('                resolve_op(metrics, limits.max_resolve_ops)?;\n', '')))
-add('lookup-flight-storage', lookup_test, rp, lookups(lambda b: b.replace('if !engine.try_grow(&mut stored, need) {', 'if false {')))
-add('lookup-gate-reserve', lookup_test, rp, lambda s: s.replace('bytes.saturating_add(self.stored.load(AtomicOrdering::Acquire) as u64)', 'bytes'))
 add('parked-waiter-cancel', flight_test, rp, lambda s: s.replace('        loop {\n            self.check()?;\n            if self.try_grow(&mut flight, bytes) {', '        loop {\n            if self.try_grow(&mut flight, bytes) {'))
 add('parked-waiter-count', flight_test, rp, lambda s: s.replace('        let _parked = Parked::new(&self.metrics.waiting);\n', ''))
 add('discovery-adler32', 'corrupt_adler32_is_rejected', rp, lambda s: s.replace('            .map_err(|_| invalid("invalid pack zlib stream"))?;', '            .unwrap_or(Status::StreamEnd);'))
@@ -161,6 +155,12 @@ lib('settle-cancel', 'cancellation_after_relaxation_stops_the_deferred_scan', rp
 add('settle-op', 'settling_charges_each_relaxation_batch_and_deferred_scan', rp, lambda s: s.replace(settle_check, settle_check.replace('                resolve_op(self.metrics, self.limits.max_resolve_ops)?;', '')))
 lib('settle-relax-batch', 'settling_checks_cancellation_before_charging_or_scanning', rp, lambda s: s.replace('                self.settle_batch(i)?;\n', ''))
 lib('settle-scan-batch', 'cancellation_after_relaxation_stops_the_deferred_scan', rp, lambda s: s.replace('            self.settle_batch(pos)?;\n', ''))
+
+# Split cut (sley#268 after review 3): bounded resolution refuses external bases.
+external_test = 'bounded_resolution_refuses_an_external_base_without_looking_it_up_or_charging_it'
+add('external-base-no-lookup', external_test, rp, lambda s: s.replace('    if trusted {\n        // The pending REF map only shrinks.', '    if true {\n        // The pending REF map only shrinks.'))
+add('external-base-typed', external_test, rp, lambda s: s.replace('            return Err(ResolveError::ExternalBaseUnsupported { oid: *oid });\n', ''))
+lib('exact-inflate-cap', 'exact_inflate_never_decodes_past_the_charged_size', pp, lambda s: s.replace('    output.resize(expected, 0);', '    output.resize(expected + 1, 0);'))
 
 results = []
 try:

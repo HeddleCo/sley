@@ -48,7 +48,6 @@ fn settling<'a>(
         metadata_base: 0,
         flight_wait: Mutex::new(()),
         flight_wake: Condvar::new(),
-        stored: AtomicUsize::new(0),
     }
 }
 
@@ -143,5 +142,31 @@ fn discovery_never_decodes_past_the_charged_declared_size() {
             scratch[SIZE..].iter().all(|&b| b == 0xaa),
             "discovery decoded a byte past its {SIZE}-byte charge (extra={extra})"
         );
+    }
+}
+
+#[test]
+fn exact_inflate_never_decodes_past_the_charged_size() {
+    for size in [1, 100, 70_000] {
+        let body: Vec<u8> = (0..=size).map(|i| (i % 251) as u8).collect();
+        for extra in [0, 1] {
+            let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            z.write_all(&body[..size + extra]).expect("compress vector");
+            let stream = z.finish().expect("finish vector");
+            let result = parallel_index::inflate_exact(&stream, size, CancelFlag::never());
+            if extra == 0 {
+                let (out, consumed) = result.expect("exact fit");
+                assert_eq!((out.as_slice(), consumed), (&body[..size], stream.len()));
+                continue;
+            }
+            // A decoder given one spare byte reaches the stream end and reports
+            // it; capped at the charge it can only see that more output remains.
+            let message = result.expect_err("overlong stream").to_string();
+            assert!(
+                message.ends_with(&format!("declared {size} bytes, decoded more than {size}"))
+                    || message.ends_with("truncated zlib stream"),
+                "inflate decoded past its {size}-byte charge: {message}"
+            );
+        }
     }
 }

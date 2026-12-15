@@ -27,9 +27,9 @@ impl PackIndexOptions {
     }
 
     /// Opt into bounded resolution. Trusted legacy defaults remain unlimited.
-    /// Under finite limits every base an external lookup returns is charged
-    /// to `max_total_decoded` and an op, and stays in the in-flight gate until
-    /// the call returns.
+    /// Under finite limits only self-contained packs resolve: the external
+    /// lookup is never called, and a REF base outside the pack is refused
+    /// with [`GitError::Unsupported`] (complete thin packs first).
     pub fn with_resolve_limits(mut self, limits: ResolveLimits) -> Self {
         self.limits.max_delta_depth = limits.max_delta_depth;
         self.resolve_limits = limits;
@@ -162,37 +162,36 @@ pub(crate) fn inflate_exact(
     output
         .try_reserve_exact(expected)
         .map_err(|_| GitError::InvalidObject("could not allocate pack object".into()))?;
+    // The output slice is exactly the charged size, whatever spare capacity the
+    // allocator returned: once it is full, an empty slice still reaches the
+    // stream end but decodes nothing more.
+    output.resize(expected, 0);
+    let mut written = 0;
     let mut decompress = Decompress::new(true);
     let mut input = compressed;
     loop {
         cancel.check()?;
         let before_in = decompress.total_in();
         let before_out = decompress.total_out();
-        // The exact reservation is the only output space: once full, the empty
-        // spare capacity still reaches the stream end but decodes nothing more.
         let status = decompress
-            .decompress_vec(input, &mut output, FlushDecompress::None)
+            .decompress(input, &mut output[written..], FlushDecompress::None)
             .map_err(|error| GitError::InvalidObject(format!("zlib inflate failed: {error}")))?;
         let consumed = (decompress.total_in() - before_in) as usize;
         let produced = (decompress.total_out() - before_out) as usize;
+        written += produced;
         input = input.get(consumed..).ok_or_else(|| {
             GitError::InvalidObject("zlib consumed beyond pack entry input".into())
         })?;
         match status {
-            flate2::Status::StreamEnd if output.len() == expected => {
+            flate2::Status::StreamEnd if written == expected => {
                 return Ok((output, decompress.total_in() as usize));
             }
             flate2::Status::StreamEnd => {
                 return Err(GitError::InvalidObject(format!(
-                    "pack object declared {expected} bytes, decoded {}",
-                    output.len()
+                    "pack object declared {expected} bytes, decoded {written}"
                 )));
             }
-            _ if consumed == 0
-                && produced == 0
-                && output.len() == expected
-                && !input.is_empty() =>
-            {
+            _ if consumed == 0 && produced == 0 && written == expected && !input.is_empty() => {
                 return Err(GitError::InvalidObject(format!(
                     "pack object declared {expected} bytes, decoded more than {expected}"
                 )));
