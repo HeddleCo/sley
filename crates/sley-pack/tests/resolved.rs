@@ -136,8 +136,10 @@ fn pack_message(error: ResolveError<()>) -> String {
         ResolveError::ResolveOps { limit, attempted } => {
             format!("resolve_ops budget {limit} exceeded at operation {attempted}")
         }
-        ResolveError::ExternalBaseUnsupported { oid } => {
-            format!("bounded pack resolution refuses external REF delta base {oid}")
+        ResolveError::ExternalBaseUnsupported { witness_oid } => {
+            format!(
+                "bounded pack resolution requires a self-contained pack (unresolved REF witness {witness_oid})"
+            )
         }
         _ => panic!("unexpected resolve error"),
     }
@@ -539,7 +541,7 @@ fn thin_pack_is_an_unresolved_base_error() {
         &|_| Ok::<_, ()>(()),
     );
     assert!(
-        matches!(thin, Err(ResolveError::ExternalBaseUnsupported { oid }) if oid.as_bytes() == [42; 20]),
+        matches!(thin, Err(ResolveError::ExternalBaseUnsupported { witness_oid }) if witness_oid.as_bytes() == [42; 20]),
         "expected typed external SHA-1 base refusal, got {thin:?}"
     );
 
@@ -566,7 +568,7 @@ fn thin_pack_is_an_unresolved_base_error() {
         },
     );
     assert!(
-        matches!(result, Err(ResolveError::ExternalBaseUnsupported { oid }) if oid.as_bytes() == [77; 20]),
+        matches!(result, Err(ResolveError::ExternalBaseUnsupported { witness_oid }) if witness_oid.as_bytes() == [77; 20]),
         "an unresolved suffix must not return an index"
     );
     assert_eq!(
@@ -725,7 +727,7 @@ fn sha256_thin_pack_preserves_full_external_base_oid() {
         &|_| Ok::<_, ()>(()),
     );
     assert!(
-        matches!(result, Err(ResolveError::ExternalBaseUnsupported { oid }) if oid.as_bytes() == expected),
+        matches!(result, Err(ResolveError::ExternalBaseUnsupported { witness_oid }) if witness_oid.as_bytes() == expected),
         "expected typed external SHA-256 base refusal, got {result:?}"
     );
 }
@@ -1207,9 +1209,7 @@ fn cyclic_or_missing_offsets_and_ref_bases_never_produce_an_index() {
         p.extend([oid; 20]);
         compressed(&[0, 0], &mut p);
     }
-    assert!(
-        error(&finish(p, 2), ResolveLimits::default()).contains("refuses external REF delta base")
-    );
+    assert!(error(&finish(p, 2), ResolveLimits::default()).contains("unresolved REF witness"));
 }
 
 #[test]
@@ -1427,7 +1427,7 @@ fn many_missing_ref_bases_have_linear_lookup_cpu_cost() {
     });
     assert!(
         pack_message(result.expect_err("thin pack returns no index"))
-            .contains("refuses external REF delta base")
+            .contains("unresolved REF witness")
     );
     assert_eq!(visits.load(Ordering::Relaxed), 0);
 }
@@ -1900,7 +1900,7 @@ fn bounded_resolution_refuses_an_external_base_without_looking_it_up_or_charging
             &metrics,
         );
         assert!(
-            matches!(&result, Err(ResolveError::ExternalBaseUnsupported { oid: o }) if *o == oid),
+            matches!(&result, Err(ResolveError::ExternalBaseUnsupported { witness_oid: o }) if *o == oid),
             "{format:?}: {result:?}"
         );
         let spent = (
@@ -1947,6 +1947,108 @@ fn bounded_resolution_refuses_an_external_base_without_looking_it_up_or_charging
         assert_eq!(built.entries.len(), 1);
     }
     println!("external base: typed refusal, 0 lookups, charges = the pack's own discovery only");
+}
+
+#[test]
+fn an_explicit_depth_limit_refuses_external_lookup() {
+    let format = ObjectFormat::Sha1;
+    let base = EncodedObject::new(ObjectType::Blob, vec![1]);
+    let oid = base.object_id(format).expect("external base OID");
+    let mut pack = pack_start();
+    append_ref_delta(&mut pack, oid.as_bytes(), 2);
+    let pack = finish(pack, 1);
+    let options = PackIndexOptions::default().with_threads(1);
+    let mut lookups = 0;
+    let result = PackIndex::write_v2_for_pack_with_options(
+        &pack,
+        format,
+        |_| {
+            lookups += 1;
+            Ok(Some(base.clone()))
+        },
+        options.with_resolve_limits(ResolveLimits::unlimited().with_max_delta_depth(1)),
+        CancelFlag::never(),
+        |_| {},
+    );
+    assert_eq!(lookups, 0, "depth-only policy called the external lookup");
+    assert!(
+        matches!(result, Err(GitError::Unsupported(_))),
+        "{result:?}"
+    );
+    assert!(matches!(
+        PackFile::parse_with_options(
+            &pack,
+            format,
+            options.with_resolve_limits(ResolveLimits::unlimited().with_max_delta_depth(1)),
+        ),
+        Err(GitError::Unsupported(_))
+    ));
+    PackIndex::write_v2_for_pack_with_options(
+        &pack,
+        format,
+        |_| Ok(Some(base.clone())),
+        options.with_resolve_limits(ResolveLimits::unlimited()),
+        CancelFlag::never(),
+        |_| {},
+    )
+    .expect("an explicitly unlimited policy still resolves a trusted thin pack");
+}
+
+fn append_ref_delta(pack: &mut Vec<u8>, base: &[u8], marker: u8) {
+    let stream = delta(1, marker);
+    header(7, stream.len() as u64, pack);
+    pack.extend_from_slice(base);
+    compressed(&stream, pack);
+}
+
+#[test]
+fn thin_chain_reports_the_unresolved_ref_witness_even_when_its_base_is_packed() {
+    for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+        let mut bases = [1, 2].map(|marker| {
+            let object = EncodedObject::new(ObjectType::Blob, vec![marker]);
+            (object.object_id(format).expect("base OID"), marker)
+        });
+        bases.sort_unstable();
+        let [(packed_oid, packed_marker), (external_oid, external_marker)] = bases;
+        let mut pack = pack_start();
+        append_ref_delta(&mut pack, external_oid.as_bytes(), packed_marker);
+        append_ref_delta(&mut pack, packed_oid.as_bytes(), 3);
+        let pack = finish_as(pack, 2, format);
+        let limits = ResolveLimits::default();
+        let err = resolve_pack(&pack, format, 2, limits, CancelFlag::never(), &|_| {
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .expect_err("unresolved thin chain");
+        assert!(
+            matches!(err, ResolveError::ExternalBaseUnsupported { witness_oid } if witness_oid == packed_oid),
+            "{err:?}"
+        );
+        let message = format!(
+            "bounded pack resolution requires a self-contained pack (unresolved REF witness {packed_oid})"
+        );
+        assert_eq!(err.to_string(), message);
+        let err = PackIndex::write_v2_for_pack_with_options(
+            &pack,
+            format,
+            |_| panic!("bounded resolver looked up a base"),
+            PackIndexOptions::default().with_resolve_limits(limits),
+            CancelFlag::never(),
+            |_| {},
+        )
+        .expect_err("bounded index refuses the thin chain");
+        assert!(
+            matches!(err, GitError::Unsupported(ref m) if *m == message),
+            "{err:?}"
+        );
+        let completed = PackFile::parse_thin(&pack, format, |oid| {
+            Ok((*oid == external_oid)
+                .then(|| EncodedObject::new(ObjectType::Blob, vec![external_marker])))
+        })
+        .expect("only the external OID is needed to resolve the packed witness base");
+        assert_eq!(completed.entries[0].entry.oid, packed_oid);
+        assert_eq!(completed.entries[0].object.body, [packed_marker]);
+        assert_eq!(completed.entries[1].object.body, [3]);
+    }
 }
 
 #[test]

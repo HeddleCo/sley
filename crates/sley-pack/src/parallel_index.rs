@@ -6,41 +6,44 @@ use flate2::{Decompress, FlushDecompress};
 ///
 /// `threads` is explicit so callers and tests can prove scheduling-independent
 /// output. [`Default`] uses all logical CPUs reported by the operating system.
-/// Legacy defaults preserve unlimited trusted whole-pack sizes/work. Untrusted
-/// callers opt into [`ResolveLimits`] using [`Self::with_resolve_limits`].
+/// Legacy options use trusted resolution with a [`PackReadLimits`] depth cap.
+/// Untrusted callers opt into [`ResolveLimits`] using [`Self::with_resolve_limits`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PackIndexOptions {
     pub limits: PackReadLimits,
     threads: usize,
-    resolve_limits: ResolveLimits,
+    resolve_limits: Option<ResolveLimits>,
 }
 
 impl PackIndexOptions {
     pub fn new(limits: PackReadLimits) -> Self {
         Self {
             limits,
-            resolve_limits: ResolveLimits::unlimited(),
+            resolve_limits: None,
             threads: std::thread::available_parallelism()
                 .map(|count| count.get())
                 .unwrap_or(1),
         }
     }
 
-    /// Opt into bounded resolution. Trusted legacy defaults remain unlimited.
-    /// Under finite limits only self-contained packs resolve: the external
-    /// lookup is never called, and a REF base outside the pack is refused
-    /// with [`GitError::Unsupported`] (complete thin packs first).
+    /// Any finite resolver limit, including depth, selects bounded resolution.
+    /// Bounded resolution requires a self-contained pack and never calls the
+    /// external lookup. An unresolved REF is reported with [`GitError::Unsupported`].
     pub fn with_resolve_limits(mut self, limits: ResolveLimits) -> Self {
         self.limits.max_delta_depth = limits.max_delta_depth;
-        self.resolve_limits = limits;
+        self.resolve_limits = Some(limits);
         self
     }
 
     pub fn resolve_limits(self) -> ResolveLimits {
         ResolveLimits {
             max_delta_depth: self.limits.max_delta_depth,
-            ..self.resolve_limits
+            ..self.resolve_limits.unwrap_or_else(ResolveLimits::unlimited)
         }
+    }
+
+    fn trusted(self) -> bool {
+        self.resolve_limits.is_none() || self.resolve_limits().is_unlimited()
     }
 
     pub fn with_threads(mut self, threads: usize) -> Self {
@@ -81,7 +84,7 @@ where
         external,
         progress,
         &ResolveMetrics::default(),
-        true,
+        options.trusted(),
     )
     .map_err(|e| resolved::into_git_error(e, |never| match never {}))
 }
@@ -120,7 +123,7 @@ where
         external,
         &mut |_| {},
         &metrics,
-        true,
+        options.trusted(),
     )
     .map_err(|e| resolved::into_git_error(e, |e| e))?;
     let mut objects = objects
@@ -158,33 +161,64 @@ pub(crate) fn inflate_exact(
     expected: usize,
     cancel: CancelFlag<'_>,
 ) -> Result<(Vec<u8>, usize)> {
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(expected)
-        .map_err(|_| GitError::InvalidObject("could not allocate pack object".into()))?;
+    let mut output = reserve_inflate_output(expected)?;
     // The output slice is exactly the charged size, whatever spare capacity the
     // allocator returned: once it is full, an empty slice still reaches the
     // stream end but decodes nothing more.
     output.resize(expected, 0);
-    let mut written = 0;
+    let consumed = inflate_stream(compressed, expected, cancel, |z, input, written| {
+        z.decompress(input, &mut output[written..], FlushDecompress::None)
+    })?;
+    Ok((output, consumed))
+}
+
+pub(crate) fn inflate_trusted(
+    compressed: &[u8],
+    expected: usize,
+    cancel: CancelFlag<'_>,
+) -> Result<(Vec<u8>, usize)> {
+    let mut output = reserve_inflate_output(expected)?;
+    let consumed = inflate_stream(compressed, expected, cancel, |z, input, _| {
+        z.decompress_vec(input, &mut output, FlushDecompress::None)
+    })?;
+    Ok((output, consumed))
+}
+
+fn reserve_inflate_output(expected: usize) -> Result<Vec<u8>> {
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(expected)
+        .map_err(|_| GitError::InvalidObject("could not allocate pack object".into()))?;
+    Ok(output)
+}
+
+fn inflate_stream(
+    compressed: &[u8],
+    expected: usize,
+    cancel: CancelFlag<'_>,
+    mut step: impl FnMut(
+        &mut Decompress,
+        &[u8],
+        usize,
+    ) -> std::result::Result<Status, flate2::DecompressError>,
+) -> Result<usize> {
     let mut decompress = Decompress::new(true);
     let mut input = compressed;
     loop {
         cancel.check()?;
         let before_in = decompress.total_in();
         let before_out = decompress.total_out();
-        let status = decompress
-            .decompress(input, &mut output[written..], FlushDecompress::None)
+        let status = step(&mut decompress, input, before_out as usize)
             .map_err(|error| GitError::InvalidObject(format!("zlib inflate failed: {error}")))?;
         let consumed = (decompress.total_in() - before_in) as usize;
         let produced = (decompress.total_out() - before_out) as usize;
-        written += produced;
+        let written = decompress.total_out() as usize;
         input = input.get(consumed..).ok_or_else(|| {
             GitError::InvalidObject("zlib consumed beyond pack entry input".into())
         })?;
         match status {
             flate2::Status::StreamEnd if written == expected => {
-                return Ok((output, decompress.total_in() as usize));
+                return Ok(decompress.total_in() as usize);
             }
             flate2::Status::StreamEnd => {
                 return Err(GitError::InvalidObject(format!(

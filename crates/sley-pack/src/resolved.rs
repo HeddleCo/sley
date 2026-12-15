@@ -6,8 +6,8 @@
 //! worker keeps that lease down its path, and a REF child grows it when it is
 //! attached. Metadata is proportional to `max_objects`; zlib scratch is
 //! separate. Replay never calls visitors. Bounded resolution accepts only
-//! self-contained packs: a REF base outside the pack is refused without a
-//! lookup. Only the trusted (unlimited) wrappers look external bases up.
+//! self-contained packs. A REF whose base stays unresolved is refused without
+//! a lookup. Only the trusted wrappers look external bases up.
 use super::*;
 use flate2::{Decompress, FlushDecompress};
 use sley_core::{AtomicCancel, ResourceLimitKind};
@@ -57,22 +57,19 @@ impl Default for ResolveLimits {
     }
 }
 impl ResolveLimits {
-    fn is_unlimited(self) -> bool {
-        self == Self {
-            max_delta_depth: self.max_delta_depth,
-            ..Self::unlimited()
-        }
+    pub(crate) fn is_unlimited(self) -> bool {
+        self == Self::unlimited()
     }
-    /// Trusted legacy policy: no object, work or memory caps; retain the depth limit.
+    /// Disable every configurable resolver limit, including delta depth.
     pub fn unlimited() -> Self {
         Self {
+            max_delta_depth: usize::MAX,
             max_objects: usize::MAX,
             max_object_bytes: u64::MAX,
             max_total_decoded: u64::MAX,
             max_live_base_bytes: usize::MAX,
             max_in_flight_bytes: usize::MAX,
             max_resolve_ops: u64::MAX,
-            ..Self::default()
         }
     }
     pub const fn with_max_delta_depth(mut self, limit: usize) -> Self {
@@ -191,10 +188,12 @@ pub struct ResolvedObject<'a> {
 pub enum ResolveError<E> {
     Pack(GitError),
     Visitor(E),
-    /// A REF delta names a base outside the pack. Bounded resolution accepts
-    /// only self-contained packs, so it never looks the base up or charges it.
+    /// A REF delta's base remains unresolved when bounded resolution stops.
+    /// Bounded resolution requires a self-contained pack and skips external lookups.
     ExternalBaseUnsupported {
-        oid: ObjectId,
+        /// Base OID of the first unresolved REF in the resolver's OID-ordered
+        /// scan. The base may itself be an unresolved delta stored in the pack.
+        witness_oid: ObjectId,
     },
     /// A delta exceeds the depth limit even along a shortest resolution path.
     DeltaDepth {
@@ -215,10 +214,10 @@ impl<E: fmt::Display> fmt::Display for ResolveError<E> {
         match self {
             Self::Pack(e) => e.fmt(f),
             Self::Visitor(e) => write!(f, "pack visitor: {e}"),
-            Self::ExternalBaseUnsupported { oid } => {
+            Self::ExternalBaseUnsupported { witness_oid } => {
                 write!(
                     f,
-                    "bounded pack resolution refuses external REF delta base {oid}"
+                    "bounded pack resolution requires a self-contained pack (unresolved REF witness {witness_oid})"
                 )
             }
             Self::DeltaDepth {
@@ -259,8 +258,8 @@ pub(crate) fn into_git_error<E>(e: ResolveError<E>, visit: impl FnOnce(E) -> Git
         ResolveError::ResolveOps { limit, attempted } => {
             budget(ResourceLimitKind::ResolveOps, limit, attempted)
         }
-        ResolveError::ExternalBaseUnsupported { oid } => GitError::Unsupported(format!(
-            "bounded pack resolution refuses external REF delta base {oid}; complete thin packs first"
+        ResolveError::ExternalBaseUnsupported { witness_oid } => GitError::Unsupported(format!(
+            "bounded pack resolution requires a self-contained pack (unresolved REF witness {witness_oid})"
         )),
         ResolveError::DeltaDepth {
             offset,
@@ -275,9 +274,10 @@ pub(crate) fn into_git_error<E>(e: ResolveError<E>, visit: impl FnOnce(E) -> Git
 }
 /// Resolve a self-contained pack, visiting each entry exactly once on workers.
 ///
-/// A thin pack returns [`ResolveError::ExternalBaseUnsupported`] once the
-/// in-pack entries are resolved: the base is never looked up, decoded,
-/// charged or admitted. Cancellation is controlled by the caller.
+/// A thin pack returns [`ResolveError::ExternalBaseUnsupported`] after visiting
+/// the resolvable entries. The error carries the base OID of an unresolved REF
+/// witness. Bounded resolution performs zero external lookups or charges.
+/// Cancellation is controlled by the caller.
 /// `threads == 0` selects one worker. Index bytes are independent of worker count.
 /// Depth-limit acceptance uses the shallowest duplicate OID; pack offset breaks
 /// ties. Visitor depth/base offsets describe the actual resolution path. Depth
@@ -973,8 +973,13 @@ where
             }
             self.metrics.charge_decoded(d.header.size, limit)?;
         }
-        parallel_index::inflate_exact(&self.pack[d.data..d.end], size, self.stop_flag())
-            .map(|pair| pair.0)
+        let input = &self.pack[d.data..d.end];
+        let result = if self.trusted {
+            parallel_index::inflate_trusted(input, size, self.stop_flag())
+        } else {
+            parallel_index::inflate_exact(input, size, self.stop_flag())
+        };
+        result.map(|(body, _)| body)
     }
     fn apply(&self, index: usize, base: &[u8], delta: &[u8], _replay: bool) -> Result<Vec<u8>> {
         self.check()?;
@@ -1585,7 +1590,7 @@ pub(crate) fn resolve_with_base<V, E, F, P>(
     external: &mut F,
     progress: &mut P,
     metrics: &ResolveMetrics,
-    allow_speculation: bool,
+    trusted: bool,
 ) -> std::result::Result<PackIndexBuild, ResolveError<E>>
 where
     V: Fn(&ResolvedObject<'_>) -> std::result::Result<(), E> + Sync,
@@ -1593,7 +1598,6 @@ where
     F: FnMut(&ObjectId) -> Result<Option<EncodedObject>>,
     P: FnMut(PackIndexProgress),
 {
-    let trusted = allow_speculation && limits.is_unlimited();
     let (checksum, mut entries) =
         discover(pack, format, limits, cancel, metrics, threads, trusted)?;
     let mut children: Vec<Vec<u32>> = reserve(entries.len())?;
@@ -1749,11 +1753,11 @@ where
         }
     }
     if count != entries.len() as u64 {
-        // Settling has published every in-pack base, so a REF still waiting
-        // names a base outside the pack.
+        // The first remaining REF is a witness. Its base may have a packed
+        // delta entry that also could not resolve.
         if !trusted && let Some((oid, _, _)) = engine.state()?.refs.iter().find(|r| !r.1.is_empty())
         {
-            return Err(ResolveError::ExternalBaseUnsupported { oid: *oid });
+            return Err(ResolveError::ExternalBaseUnsupported { witness_oid: *oid });
         }
         return Err(invalid("unresolved, cyclic, or external delta base").into());
     }

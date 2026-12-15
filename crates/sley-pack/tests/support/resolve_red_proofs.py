@@ -31,10 +31,10 @@ def region(s, begin, end, mutate):
 def gate_off(s):
     return s.replace('.filter(|next| *next <= self.limits.max_in_flight_bytes)', '')
 add('deprecated-atomic', 'real_packs_match_original_indexes_and_visit_once_with_reproducible_instructions', rp, lambda s: region(s, '    fn retain<', '    fn replay<', lambda b: b.replace('.try_update(', '.fetch_update(')))
-add('trusted-default-policy', 'trusted_legacy_defaults_remain_unlimited_and_explicit_caps_apply', pp, lambda s: s.replace('resolve_limits: ResolveLimits::unlimited()', 'resolve_limits: ResolveLimits::default()'))
+add('trusted-default-policy', 'trusted_legacy_defaults_remain_unlimited_and_explicit_caps_apply', pp, lambda s: s.replace('resolve_limits: None', 'resolve_limits: Some(ResolveLimits::default())'))
 small_limit = 'ResolveLimits { max_total_decoded: 128, ..ResolveLimits::default() }'
-add('legacy-index-route', 'trusted_legacy_defaults_remain_unlimited_and_explicit_caps_apply', pp, lambda s: s.replace('options.resolve_limits(),', small_limit + ','))
-add('legacy-parse-route', 'trusted_legacy_defaults_remain_unlimited_and_explicit_caps_apply', pp, lambda s: s.replace('let limits = options.resolve_limits();', 'let limits = ' + small_limit + ';'))
+add('legacy-index-route', 'trusted_legacy_defaults_remain_unlimited_and_explicit_caps_apply', pp, lambda s: region(s, 'pub(crate) fn build_parallel_index', 'pub(crate) fn parse_parallel_pack', lambda b: b.replace('options.resolve_limits(),', small_limit + ',').replace('options.trusted(),', 'false,')))
+add('legacy-parse-route', 'trusted_legacy_defaults_remain_unlimited_and_explicit_caps_apply', pp, lambda s: region(s, 'pub(crate) fn parse_parallel_pack', 'pub(crate) fn inflate_exact', lambda b: b.replace('let limits = options.resolve_limits();', 'let limits = ' + small_limit + ';').replace('options.trusted(),', 'false,')))
 add('shared-flight-gates', 'in_flight_gate_serializes_sixteen_roots_and_bounds_peak_memory', rp, gate_off)
 add('worker-arena-bound', 'in_flight_gate_serializes_sixteen_roots_and_bounds_peak_memory', rp, lambda s: s.replace('.min(self.worker_limit)', ''))
 flight_test = 'flight_reservations_release_after_errors_and_parked_waiters_observe_cancel'
@@ -63,7 +63,7 @@ for test in ['object_count_budget_is_typed', 'object_bytes_budget_is_typed', 'de
 add('legacy-ops-index-typing', 'legacy_operation_budget_remains_typed', rp, lambda s: s.replace('budget(ResourceLimitKind::ResolveOps, limit, attempted)', 'invalid(&format!("resolve_ops {limit} {attempted}"))'))
 add('legacy-ops-parse-typing', 'legacy_operation_budget_remains_typed', pp, lambda s: s.replace('.map_err(|e| resolved::into_git_error(e, |e| e))?', '.map_err(|_| GitError::InvalidFormat("untyped budget".into()))?'))
 add('trusted-cancel-isolation', 'trusted_errors_leave_process_interrupt_clear', rp, lambda s: s.replace('        self.stop.cancel();', '        self.stop.cancel();\n        if let Some(source) = self.cancel.source() { source.cancel(); }'))
-add('limited-fast-path-isolation', 'finite_limits_cannot_enter_unaccounted_trusted_discovery', rp, lambda s: region(s, '    fn is_unlimited(self)', '    /// Trusted legacy policy:', lambda b: '    fn is_unlimited(self) -> bool { true }\n'))
+add('limited-fast-path-isolation', 'finite_limits_cannot_enter_unaccounted_trusted_discovery', rp, lambda s: s.replace('self == Self::unlimited()', 'true'))
 # Restore the duplicated per-entry output fields; the meter must catch their cost.
 def duplicate_metadata(s):
     # Restore the removed per-object index/object copies while preserving the
@@ -159,8 +159,16 @@ lib('settle-scan-batch', 'cancellation_after_relaxation_stops_the_deferred_scan'
 # Split cut (sley#268 after review 3): bounded resolution refuses external bases.
 external_test = 'bounded_resolution_refuses_an_external_base_without_looking_it_up_or_charging_it'
 add('external-base-no-lookup', external_test, rp, lambda s: s.replace('    if trusted {\n        // The pending REF map only shrinks.', '    if true {\n        // The pending REF map only shrinks.'))
-add('external-base-typed', external_test, rp, lambda s: s.replace('            return Err(ResolveError::ExternalBaseUnsupported { oid: *oid });\n', ''))
+add('external-base-typed', external_test, rp, lambda s: s.replace('            return Err(ResolveError::ExternalBaseUnsupported { witness_oid: *oid });\n', ''))
 lib('exact-inflate-cap', 'exact_inflate_never_decodes_past_the_charged_size', pp, lambda s: s.replace('    output.resize(expected, 0);', '    output.resize(expected + 1, 0);'))
+
+# r4 (c-7728022454). Run trusted_inflate_probe.rs separately at both revisions.
+add('depth-only-policy', 'an_explicit_depth_limit_refuses_external_lookup', rp,
+    lambda s: s.replace('self == Self::unlimited()',
+                        'self == Self::unlimited().with_max_delta_depth(self.max_delta_depth)'))
+add('unresolved-ref-witness', 'thin_chain_reports_the_unresolved_ref_witness_even_when_its_base_is_packed', rp,
+    lambda s: s.replace('bounded pack resolution requires a self-contained pack (unresolved REF witness {witness_oid})',
+                        'bounded pack resolution refuses external REF delta base {witness_oid}'))
 
 results = []
 try:

@@ -149,7 +149,7 @@ fn discovery_never_decodes_past_the_charged_declared_size() {
 fn exact_inflate_never_decodes_past_the_charged_size() {
     for size in [1, 100, 70_000] {
         let body: Vec<u8> = (0..=size).map(|i| (i % 251) as u8).collect();
-        for extra in [0, 1] {
+        for extra in [1, 0] {
             let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
             z.write_all(&body[..size + extra]).expect("compress vector");
             let stream = z.finish().expect("finish vector");
