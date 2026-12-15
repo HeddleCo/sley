@@ -46,6 +46,7 @@ pub mod inflate;
 mod limits;
 mod parallel_index;
 mod read;
+pub mod resolved;
 mod scan;
 mod write;
 
@@ -55,9 +56,10 @@ pub(crate) use delta::*;
 pub use fix_thin::*;
 pub use index::*;
 pub use limits::{MAX_READ_DELTA_CHAIN_DEPTH, PACK_OBJECT_COUNT_PREALLOC_CAP};
-pub(crate) use limits::{checked_pack_object_count, pack_entry_prealloc};
+pub(crate) use limits::{checked_pack_object_count, pack_entry_prealloc, pack_object_room};
 pub use parallel_index::*;
 pub use read::*;
+pub use resolved::*;
 pub use scan::*;
 pub use write::*;
 
