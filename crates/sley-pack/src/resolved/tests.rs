@@ -57,6 +57,13 @@ fn settling_checks_cancellation_before_charging_or_scanning() {
     let (source, metrics, entries) = (AtomicCancel::new(), ResolveMetrics::default(), entries());
     let engine = settling(&entries, &source, &metrics);
     source.cancel();
+    let mut state = engine.state.lock().expect("settle state");
+    let relaxed = engine.relax(&mut state, &[]);
+    assert!(
+        matches!(relaxed, Err(ResolveError::Pack(GitError::Cancelled))),
+        "relaxation must observe cancellation before its first pass, got {relaxed:?}"
+    );
+    drop(state);
     let result = engine.settle(&[], 1, &mut |_| {}, &mut 0);
     assert!(
         matches!(result, Err(ResolveError::Pack(GitError::Cancelled))),
