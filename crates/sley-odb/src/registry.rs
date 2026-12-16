@@ -3,8 +3,8 @@ use sley_core::{GitError, ObjectFormat, ObjectId, Result};
 use sley_pack::{MultiPackIndex, MultiPackIndexOidLookup, PackIndex, PackIndexViewData};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::{Arc, Weak};
 use std::{env, fs};
 
 use crate::loose::collect_loose_object_ids;
@@ -36,6 +36,16 @@ impl sley_pack::PackReadSource for PackFileSource {
             file.read(buf)
         }
     }
+}
+
+/// Identity of the open file behind cached offsets. The trailer is a generation
+/// marker here; full checksum verification stays with the existing callers.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PackGeneration {
+    trailer_offset: u64,
+    checksum: ObjectId,
+    #[cfg(unix)]
+    file_id: (u64, u64),
 }
 
 pub(crate) struct PackReader {
@@ -71,6 +81,23 @@ impl PackReader {
         Ok(Self { source, decoder })
     }
 
+    pub(crate) fn generation(&self, format: ObjectFormat) -> Result<PackGeneration> {
+        let trailer_offset = self.decoder.trailer_offset();
+        let mut bytes = [0; 32];
+        let trailer = &mut bytes[..format.raw_len()];
+        self.read_exact_at(trailer_offset, trailer)?;
+        Ok(PackGeneration {
+            trailer_offset,
+            checksum: ObjectId::from_raw(format, trailer)?,
+            #[cfg(unix)]
+            file_id: {
+                use std::os::unix::fs::MetadataExt;
+                let metadata = self.source.0.metadata()?;
+                (metadata.dev(), metadata.ino())
+            },
+        })
+    }
+
     pub(crate) fn read_exact_at(&self, mut offset: u64, mut buf: &mut [u8]) -> Result<()> {
         use sley_pack::PackReadSource;
         while !buf.is_empty() {
@@ -93,7 +120,7 @@ pub(crate) struct RegisteredPack {
     pub(crate) idx: PathBuf,
     pub(crate) pack: PathBuf,
     pub(crate) index: RwLock<Option<Arc<PackIndexViewData>>>,
-    pub(crate) data: Mutex<Option<Arc<PackReader>>>,
+    pub(crate) data: Mutex<Option<Weak<PackReader>>>,
     pub(crate) delta_cache: Arc<Mutex<LruOffsetCache>>,
     pub(crate) header_type_cache: PackHeaderTypeCache,
 }
@@ -125,13 +152,13 @@ impl RegisteredPack {
 
     fn reader(&self, database: &FileObjectDatabase) -> Result<Arc<PackReader>> {
         if let Ok(cache) = self.data.lock()
-            && let Some(reader) = cache.as_ref()
+            && let Some(reader) = cache.as_ref().and_then(Weak::upgrade)
         {
-            return Ok(Arc::clone(reader));
+            return Ok(reader);
         }
         let reader = database.cached_pack_reader(&self.pack)?;
         if let Ok(mut cache) = self.data.lock() {
-            *cache = Some(Arc::clone(&reader));
+            *cache = Some(Arc::downgrade(&reader));
         }
         Ok(reader)
     }

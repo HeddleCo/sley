@@ -27,10 +27,10 @@ use sley_pack::{
     PackReverseIndex,
 };
 use smallvec::SmallVec;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::{env, fs};
 
 use crate::{ObjectReader, ObjectWriter, ReusablePackCandidate, implied_empty_tree_object};
@@ -41,10 +41,10 @@ use crate::reachability::{
     PackIndexOffsetInfo, scan_pack_index_offsets, scan_pack_offsets_without_index,
 };
 use crate::registry::{
-    ObjectPresenceChecker, PackLookup, PackReader, PackRegistryCache, PackRegistrySnapshot,
-    alternate_object_dirs, object_ids_in_objects_dir, object_ids_with_prefix_in_objects_dir,
-    read_incremental_midx_chain, repository_objects_dir, same_registered_pack_set,
-    scan_pack_registry, validate_object_id_prefix,
+    ObjectPresenceChecker, PackGeneration, PackLookup, PackReader, PackRegistryCache,
+    PackRegistrySnapshot, alternate_object_dirs, object_ids_in_objects_dir,
+    object_ids_with_prefix_in_objects_dir, read_incremental_midx_chain, repository_objects_dir,
+    same_registered_pack_set, scan_pack_registry, validate_object_id_prefix,
 };
 
 pub struct ObjectDatabase {
@@ -134,7 +134,21 @@ pub struct PartialClonePolicy {
     pub allow_missing_promised_objects: bool,
 }
 
-pub(crate) type PackReaderCache = Arc<RwLock<HashMap<PathBuf, Arc<PackReader>>>>;
+// Both path lookups (including MIDX) and the registry use this one budget.
+// Only active callers may keep a reader alive after it leaves the queue.
+const RETAINED_PACK_READERS: usize = 8;
+
+#[derive(Debug, Default)]
+struct PackReaderCache {
+    by_path: HashMap<PathBuf, (PackGeneration, Weak<PackReader>)>,
+    retained: VecDeque<Arc<PackReader>>,
+}
+
+impl PackReaderCache {
+    fn get(&self, path: &Path) -> Option<Arc<PackReader>> {
+        self.by_path.get(path)?.1.upgrade()
+    }
+}
 
 /// Transfer reuse only. Backing bytes of a pack file: either memory-mapped (under the `mmap` feature)
 /// or read into the heap. Both deref to `&[u8]`, so the decode path is identical.
@@ -663,7 +677,7 @@ pub struct FileObjectDatabase {
     pub(crate) midx_path: PathBuf,
     pub(crate) alternates: Vec<PathBuf>,
     pub(crate) format: ObjectFormat,
-    pub(crate) pack_readers: PackReaderCache,
+    pack_readers: Arc<RwLock<PackReaderCache>>,
     pub(crate) pack_indexes: PackIndexCache,
     pub(crate) pack_reverse_indexes: PackReverseIndexCache,
     pub(crate) multi_pack_indexes: MultiPackIndexCache,
@@ -747,7 +761,7 @@ impl FileObjectDatabase {
             alternates,
             objects_dir,
             format,
-            pack_readers: Arc::new(RwLock::new(HashMap::new())),
+            pack_readers: Arc::default(),
             pack_indexes: Arc::new(RwLock::new(HashMap::new())),
             pack_reverse_indexes: Arc::new(RwLock::new(HashMap::new())),
             multi_pack_indexes: Arc::new(RwLock::new(HashMap::new())),
@@ -826,7 +840,7 @@ impl FileObjectDatabase {
         self.pack_indexes.write().clear();
         self.multi_pack_indexes.write().clear();
         self.multi_pack_oid_lookups.write().clear();
-        self.pack_readers.write().clear();
+        *self.pack_readers.write() = PackReaderCache::default();
         if let Ok(mut cache) = self.pack_deltas.lock() {
             cache.clear();
         }
@@ -1150,15 +1164,39 @@ impl FileObjectDatabase {
 
     pub(crate) fn cached_pack_reader(&self, pack_path: &Path) -> Result<Arc<PackReader>> {
         if let Some(reader) = self.pack_readers.read().get(pack_path) {
-            return Ok(Arc::clone(reader));
+            return Ok(reader);
         }
+        // Open and sample the same descriptor the decoder will use, outside
+        // the lock. A concurrent opener may have published a reader meanwhile.
         let reader = Arc::new(PackReader::open(pack_path, self.format)?);
-        Ok(Arc::clone(
-            self.pack_readers
-                .write()
-                .entry(pack_path.to_path_buf())
-                .or_insert(reader),
-        ))
+        let generation = reader.generation(self.format)?;
+        let mut cache = self.pack_readers.write();
+        if let Some(existing) = cache.get(pack_path) {
+            return Ok(existing);
+        }
+        // Offset memos and indexes outlive idle readers. Never apply them to
+        // a different file installed under the old path during a repack.
+        if let Some((previous, _)) = cache.by_path.get(pack_path)
+            && previous != &generation
+        {
+            return Err(GitError::InvalidFormat(format!(
+                "pack changed while reopening {}",
+                pack_path.display()
+            )));
+        }
+        cache.by_path.insert(
+            pack_path.to_path_buf(),
+            (generation, Arc::downgrade(&reader)),
+        );
+        let released = if cache.retained.len() == RETAINED_PACK_READERS {
+            cache.retained.pop_front()
+        } else {
+            None
+        };
+        cache.retained.push_back(Arc::clone(&reader));
+        drop(cache);
+        drop(released);
+        Ok(reader)
     }
 
     /// Parsed index for the `.idx` at `index_path`, parsed at most once per
