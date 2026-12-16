@@ -8,17 +8,92 @@ use std::sync::Mutex;
 use std::{env, fs};
 
 use crate::loose::collect_loose_object_ids;
-use crate::pack::{
-    FileObjectDatabase, LruOffsetCache, PackBytesCache, PackData, PackHeaderTypeCache,
-    load_pack_data, load_pack_index_data,
-};
+use crate::pack::{FileObjectDatabase, LruOffsetCache, PackHeaderTypeCache, load_pack_index_data};
+
+/// Both the decoder and the MIDX-only checksum pass read the same open file.
+#[derive(Clone)]
+pub(crate) struct PackFileSource(Arc<fs::File>);
+
+impl sley_pack::PackReadSource for PackFileSource {
+    fn len(&self) -> std::io::Result<u64> {
+        Ok(self.0.metadata()?.len())
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        #[cfg(any(unix, windows))]
+        {
+            sley_pack::PackReadSource::read_at(self.0.as_ref(), offset, buf)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            static POSITION: Mutex<()> = Mutex::new(());
+            let _guard = POSITION
+                .lock()
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            let mut file = self.0.as_ref();
+            file.seek(SeekFrom::Start(offset))?;
+            file.read(buf)
+        }
+    }
+}
+
+pub(crate) struct PackReader {
+    source: PackFileSource,
+    pub(crate) decoder: sley_pack::BoundedPackDecoder<PackFileSource>,
+}
+
+impl std::fmt::Debug for PackReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PackReader").finish_non_exhaustive()
+    }
+}
+
+impl PackReader {
+    pub(crate) fn open(path: &Path, format: ObjectFormat) -> Result<Self> {
+        let source = PackFileSource(Arc::new(fs::File::open(path)?));
+        // ODB owns delta resolution and decoded caches. Keep support for objects
+        // larger than the standalone decoder's default materialization limit.
+        let decoder = sley_pack::BoundedPackDecoder::new(
+            source.clone(),
+            format,
+            sley_pack::PackReadLimits {
+                max_materialized_bytes: usize::MAX,
+                max_cached_bytes: 0,
+                ..Default::default()
+            },
+        )
+        .map_err(|error| match error {
+            sley_pack::PackReadError::Source(error) => GitError::from(error),
+            sley_pack::PackReadError::Pack(error) => error,
+            error => GitError::InvalidObject(error.to_string()),
+        })?;
+        Ok(Self { source, decoder })
+    }
+
+    pub(crate) fn read_exact_at(&self, mut offset: u64, mut buf: &mut [u8]) -> Result<()> {
+        use sley_pack::PackReadSource;
+        while !buf.is_empty() {
+            let count = match self.source.read_at(offset, buf) {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            if count == 0 {
+                return Err(GitError::InvalidFormat("truncated pack file".into()));
+            }
+            offset += count as u64;
+            buf = &mut buf[count..];
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct RegisteredPack {
     pub(crate) idx: PathBuf,
     pub(crate) pack: PathBuf,
     pub(crate) index: RwLock<Option<Arc<PackIndexViewData>>>,
-    pub(crate) data: Mutex<Option<Arc<PackData>>>,
+    pub(crate) data: Mutex<Option<Arc<PackReader>>>,
     pub(crate) delta_cache: Arc<Mutex<LruOffsetCache>>,
     pub(crate) header_type_cache: PackHeaderTypeCache,
 }
@@ -48,27 +123,17 @@ impl RegisteredPack {
         Ok(index)
     }
 
-    pub(crate) fn bytes(&self, pack_bytes: &PackBytesCache) -> Result<Arc<PackData>> {
+    fn reader(&self, database: &FileObjectDatabase) -> Result<Arc<PackReader>> {
         if let Ok(cache) = self.data.lock()
-            && let Some(bytes) = cache.as_ref()
+            && let Some(reader) = cache.as_ref()
         {
-            return Ok(Arc::clone(bytes));
+            return Ok(Arc::clone(reader));
         }
-        if let Some(bytes) = pack_bytes.read().get(&self.pack) {
-            let bytes = Arc::clone(bytes);
-            if let Ok(mut local_cache) = self.data.lock() {
-                *local_cache = Some(Arc::clone(&bytes));
-            }
-            return Ok(bytes);
+        let reader = database.cached_pack_reader(&self.pack)?;
+        if let Ok(mut cache) = self.data.lock() {
+            *cache = Some(Arc::clone(&reader));
         }
-        let bytes = Arc::new(load_pack_data(&self.pack)?);
-        if let Ok(mut local_cache) = self.data.lock() {
-            *local_cache = Some(Arc::clone(&bytes));
-        }
-        pack_bytes
-            .write()
-            .insert(self.pack.clone(), Arc::clone(&bytes));
-        Ok(bytes)
+        Ok(reader)
     }
 }
 
@@ -147,10 +212,10 @@ impl PackLookup {
         &self.pack
     }
 
-    pub(crate) fn pack_bytes(&self, database: &FileObjectDatabase) -> Result<Arc<PackData>> {
+    pub(crate) fn pack_reader(&self, database: &FileObjectDatabase) -> Result<Arc<PackReader>> {
         match &self.registered {
-            Some(pack) => pack.bytes(&database.pack_bytes),
-            None => database.cached_pack_bytes(&self.pack),
+            Some(pack) => pack.reader(database),
+            None => database.cached_pack_reader(&self.pack),
         }
     }
 
