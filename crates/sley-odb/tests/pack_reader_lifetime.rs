@@ -85,7 +85,7 @@ fn cloned_odb_bounds_idle_pack_handles_across_registry_and_midx() {
     .expect("alternate path");
     let alt = FileObjectDatabase::from_git_dir(root.join("alternate"), FORMAT);
     for objects in &blobs {
-        check(&alt, &objects[0]);
+        check(&alt, &objects[1]);
     }
     assert!(
         handles(&dir).is_empty(),
@@ -96,7 +96,7 @@ fn cloned_odb_bounds_idle_pack_handles_across_registry_and_midx() {
     let db = FileObjectDatabase::from_git_dir(&root, FORMAT);
     let clone = db.clone();
     for (i, objects) in blobs.iter().enumerate() {
-        check(if i % 2 == 0 { &db } else { &clone }, &objects[0]);
+        check(if i % 2 == 0 { &db } else { &clone }, &objects[1]);
         let idle = handles(&dir).len();
         eprintln!("visited={} idle={idle}", i + 1);
         assert!(
@@ -117,7 +117,7 @@ fn cloned_odb_bounds_idle_pack_handles_across_registry_and_midx() {
                 let start = &start;
                 scope.spawn(move || {
                     start.wait();
-                    check(&db, &objects[1]);
+                    check(&db, &objects[2]);
                 })
             })
             .collect::<Vec<_>>();
@@ -129,9 +129,11 @@ fn cloned_odb_bounds_idle_pack_handles_across_registry_and_midx() {
         }
         eprintln!("during concurrent reads sampled handles={peak}");
     });
-    assert!(handles(&dir).len() <= 8);
+    let after_workers = handles(&dir).len();
+    eprintln!("after workers idle={after_workers}");
+    assert!(after_workers <= 8);
     for objects in &blobs {
-        check(&clone, &objects[2]);
+        check(&clone, &objects[3]);
     }
     drop(db);
     let idle = handles(&dir);
@@ -145,7 +147,9 @@ fn cloned_odb_bounds_idle_pack_handles_across_registry_and_midx() {
     let replacement = root.join("replacement");
     fs::copy(&paths[(i + 1) % paths.len()], &replacement).expect("stage replacement");
     fs::rename(replacement, &paths[i]).expect("replace pack");
-    let oid = blobs[i][3]
+    // Entry zero starts at byte 12 in both packs. A stale offset therefore
+    // decodes a valid (wrong) header instead of failing incidentally.
+    let oid = blobs[i][0]
         .object_id(FORMAT)
         .expect("replacement probe oid");
     assert!(matches!(
@@ -162,5 +166,6 @@ fn cloned_odb_bounds_idle_pack_handles_across_registry_and_midx() {
         handles(&dir).is_empty(),
         "last ODB drop must release readers"
     );
+    eprintln!("after last drop handles=0");
     fs::remove_dir_all(root).expect("remove fixture");
 }
