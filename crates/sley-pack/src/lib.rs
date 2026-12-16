@@ -1,5 +1,12 @@
 //! Packfile readers, writers and indices.
 //!
+//! [`BoundedPackDecoder`] exposes primary-source operations for repository readers.
+//! [`BoundedPackDecoder::read_entry_at`] inflates one entry under the materialization
+//! limit. The caller resolves its delta chain. [`BoundedPackDecoder::read_header_at`]
+//! uses the caller's header cache and REF resolver. [`BoundedPackDecoder::entry_delta_base`],
+//! [`BoundedPackDecoder::entry_end_at`] and [`BoundedPackDecoder::trailer_offset`]
+//! provide physical entry metadata. These operations do not verify the pack checksum.
+//!
 //! [`PackScan`] inspects indexed entry headers without inflation. Its
 //! [`PackScan::plan`] adds transitive bases; [`PackScanPlan::external_bases`]
 //! reports IDs for the lazy external-base callback in [`PackScanPlan::cursor`].

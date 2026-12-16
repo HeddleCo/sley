@@ -1,6 +1,5 @@
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
-use flate2::{Decompress, FlushDecompress};
 use sley_core::{
     CancelFlag, GitError, MissingObjectContext, ObjectFormat, ObjectId, Result, StreamingDigest,
     primitives::u32_be,
@@ -3137,11 +3136,6 @@ where
     Ok(())
 }
 
-pub(crate) enum PackDeltaBase {
-    Offset(u64),
-    Ref(ObjectId),
-}
-
 pub(crate) struct PackIndexOffsetInfo {
     pub(crate) end_offset: u64,
     pub(crate) delta_base_oid: Option<ObjectId>,
@@ -3205,16 +3199,31 @@ pub(crate) fn scan_pack_index_offsets(
 
 pub(crate) fn scan_pack_offsets_without_index(
     format: ObjectFormat,
-    pack: &[u8],
+    reader: &crate::registry::PackReader,
     target_offset: u64,
 ) -> Result<Option<u64>> {
-    let trailer_len = format.raw_len();
-    if pack.len() < 12 + trailer_len {
+    let trailer_offset = reader.decoder.trailer_offset();
+    if trailer_offset < 12 {
         return Err(GitError::InvalidFormat("pack file too short".into()));
     }
-    let trailer_offset = pack.len() - trailer_len;
-    let checksum = sley_core::digest_bytes(format, &pack[..trailer_offset])?;
-    let expected = ObjectId::from_raw(format, &pack[trailer_offset..])?;
+    // A MIDX offset without a sidecar still needs the full pack checksum.
+    // Hash the same open file used to walk entries, including the header.
+    let mut pack = [0; 12];
+    reader.read_exact_at(0, &mut pack)?;
+    let mut digest = StreamingDigest::new(format);
+    digest.update(&pack);
+    let mut offset = 12;
+    let mut window = [0; 8192];
+    while offset < trailer_offset {
+        let len = (trailer_offset - offset).min(window.len() as u64) as usize;
+        reader.read_exact_at(offset, &mut window[..len])?;
+        digest.update(&window[..len]);
+        offset += len as u64;
+    }
+    let checksum = digest.finalize()?;
+    let trailer = &mut window[..format.raw_len()];
+    reader.read_exact_at(trailer_offset, trailer)?;
+    let expected = ObjectId::from_raw(format, trailer)?;
     if checksum != expected {
         return Err(GitError::InvalidFormat(format!(
             "pack checksum mismatch: expected {expected}, got {checksum}"
@@ -3229,50 +3238,12 @@ pub(crate) fn scan_pack_offsets_without_index(
     }
 
     let count = u32_be(&pack[8..12]);
-    let mut cursor = 12usize;
+    let mut cursor = 12;
     for _ in 0..count {
-        let entry_offset = cursor as u64;
-        let first = pack_next_byte(pack, &mut cursor)?;
-        let kind = (first >> 4) & 0x07;
-        let mut byte = first;
-        while byte & 0x80 != 0 {
-            byte = pack_next_byte(pack, &mut cursor)?;
-        }
-        match kind {
-            1..=4 => {}
-            6 => {
-                parse_ofs_delta_base_offset(pack, &mut cursor, entry_offset)?;
-            }
-            7 => {
-                parse_ref_delta_base_oid(format, pack, &mut cursor)?;
-            }
-            _ => {
-                return Err(GitError::InvalidFormat(format!(
-                    "invalid pack object kind {kind}"
-                )));
-            }
-        }
-        if cursor > trailer_offset {
-            return Err(GitError::InvalidFormat(
-                "pack entry extends past checksum".into(),
-            ));
-        }
-        let consumed = inflate_pack_member_len(&pack[cursor..trailer_offset])?;
-        if consumed == 0 {
-            return Err(GitError::InvalidFormat(
-                "empty compressed pack entry".into(),
-            ));
-        }
-        cursor = cursor
-            .checked_add(consumed)
-            .ok_or_else(|| GitError::InvalidFormat("pack offset overflow".into()))?;
-        if cursor > trailer_offset {
-            return Err(GitError::InvalidFormat(
-                "pack entry extends past checksum".into(),
-            ));
-        }
+        let entry_offset = cursor;
+        cursor = reader.decoder.entry_end_at(cursor)?;
         if entry_offset == target_offset {
-            return Ok(Some(cursor as u64));
+            return Ok(Some(cursor));
         }
     }
     if cursor != trailer_offset {
@@ -3282,98 +3253,6 @@ pub(crate) fn scan_pack_offsets_without_index(
         )));
     }
     Ok(None)
-}
-
-pub(crate) fn inflate_pack_member_len(compressed: &[u8]) -> Result<usize> {
-    let mut decompress = Decompress::new(true);
-    let mut input = compressed;
-    let mut consumed_total = 0usize;
-    let mut out = [0u8; 8192];
-    loop {
-        let before_in = decompress.total_in();
-        let before_out = decompress.total_out();
-        let status = decompress
-            .decompress(input, &mut out, FlushDecompress::None)
-            .map_err(|err| GitError::InvalidObject(format!("zlib inflate failed: {err}")))?;
-        let consumed = (decompress.total_in() - before_in) as usize;
-        let produced = decompress.total_out() - before_out;
-        input = &input[consumed..];
-        consumed_total += consumed;
-        match status {
-            flate2::Status::StreamEnd => return Ok(consumed_total),
-            _ if consumed == 0 && produced == 0 => {
-                return Err(GitError::InvalidObject("truncated zlib stream".into()));
-            }
-            _ => {}
-        }
-    }
-}
-
-pub(crate) fn pack_entry_delta_base(
-    format: ObjectFormat,
-    pack: &[u8],
-    entry_offset: u64,
-) -> Result<Option<PackDeltaBase>> {
-    let mut cursor = usize::try_from(entry_offset)
-        .map_err(|_| GitError::InvalidFormat("pack entry offset overflows usize".into()))?;
-    let first = pack_next_byte(pack, &mut cursor)?;
-    let kind = (first >> 4) & 0x07;
-    let mut byte = first;
-    while byte & 0x80 != 0 {
-        byte = pack_next_byte(pack, &mut cursor)?;
-    }
-    match kind {
-        6 => Ok(Some(PackDeltaBase::Offset(parse_ofs_delta_base_offset(
-            pack,
-            &mut cursor,
-            entry_offset,
-        )?))),
-        7 => Ok(Some(PackDeltaBase::Ref(parse_ref_delta_base_oid(
-            format,
-            pack,
-            &mut cursor,
-        )?))),
-        _ => Ok(None),
-    }
-}
-
-fn parse_ref_delta_base_oid(
-    format: ObjectFormat,
-    pack: &[u8],
-    cursor: &mut usize,
-) -> Result<ObjectId> {
-    let raw_len = format.raw_len();
-    if *cursor + raw_len > pack.len() {
-        return Err(GitError::InvalidFormat(
-            "truncated ref-delta base object id".into(),
-        ));
-    }
-    let oid = ObjectId::from_raw(format, &pack[*cursor..*cursor + raw_len])?;
-    *cursor += raw_len;
-    Ok(oid)
-}
-
-fn parse_ofs_delta_base_offset(pack: &[u8], cursor: &mut usize, entry_offset: u64) -> Result<u64> {
-    let relative = sley_core::primitives::read_biased_varint(pack, cursor).map_err(|err| {
-        GitError::InvalidFormat(
-            match err {
-                sley_core::primitives::BiasedVarintError::Truncated => "truncated pack entry",
-                sley_core::primitives::BiasedVarintError::Overflow => "ofs-delta offset overflow",
-            }
-            .into(),
-        )
-    })?;
-    entry_offset
-        .checked_sub(relative)
-        .ok_or_else(|| GitError::InvalidFormat("ofs-delta points before pack start".into()))
-}
-
-fn pack_next_byte(pack: &[u8], cursor: &mut usize) -> Result<u8> {
-    let Some(byte) = pack.get(*cursor).copied() else {
-        return Err(GitError::InvalidFormat("truncated pack entry".into()));
-    };
-    *cursor += 1;
-    Ok(byte)
 }
 
 /// Remove `path` if it exists, treating a missing file as success.

@@ -12,13 +12,13 @@
 //! alternates and a refreshed loose probe; or, when a packed copy is corrupt,
 //! every redundant copy before the original error is reported.
 
-use crate::pack::{LruOffsetCache, PackData, PackDeltaCacheAdapter, verify_reads_enabled};
+use crate::pack::{LruOffsetCache, PackDeltaCacheAdapter, verify_reads_enabled};
 use crate::registry::PackLookup;
 use crate::{FileObjectDatabase, ObjectReader, implied_empty_tree_object};
 use sley_core::{GitError, MissingObjectContext, ObjectId, Result};
 use sley_object::EncodedObject;
 use sley_pack::chain::{DeltaChainBase, DeltaChainResolver, DeltaChainStep, resolve_delta_chain};
-use sley_pack::{DecodedPackEntry, DeltaBase, PackDeltaCache, PackIndex, read_pack_entry_at};
+use sley_pack::{DecodedPackEntry, DeltaBase, PackDeltaCache, PackIndex};
 use smallvec::SmallVec;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -129,7 +129,7 @@ struct PackScan {
 struct Source {
     store: usize,
     lookup: PackLookup,
-    bytes: Option<Arc<PackData>>,
+    reader: Option<Arc<crate::registry::PackReader>>,
     cache: Option<Arc<Mutex<LruOffsetCache>>>,
 }
 
@@ -212,7 +212,7 @@ impl<'a> Reader<'a> {
                 self.sources.push(Source {
                     store,
                     lookup,
-                    bytes: None,
+                    reader: None,
                     cache,
                 });
                 self.sources.len() - 1
@@ -423,17 +423,17 @@ impl<'a> Reader<'a> {
         {
             return Ok(DeltaChainStep::Resolved(object));
         }
-        if self.sources[source].bytes.is_none() {
+        if self.sources[source].reader.is_none() {
             let state = &self.sources[source];
-            let bytes = state.lookup.pack_bytes(self.store(state.store))?;
-            self.sources[source].bytes = Some(bytes);
+            let reader = state.lookup.pack_reader(self.store(state.store))?;
+            self.sources[source].reader = Some(reader);
         }
         let state = &self.sources[source];
         let store = state.store;
-        let Some(bytes) = &state.bytes else {
-            return Err(invariant("pack source without bytes"));
+        let Some(reader) = &state.reader else {
+            return Err(invariant("pack source without reader"));
         };
-        let entry = read_pack_entry_at(bytes, offset, self.store(store).format)?;
+        let entry = reader.decoder.read_entry_at(offset)?;
         let base = match entry.base() {
             None => {
                 return Ok(DeltaChainStep::Base(Entry::Packed {

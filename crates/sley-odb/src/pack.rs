@@ -6,7 +6,7 @@
 //! A [`FileObjectDatabase`] is [`Clone`] via `Arc` on every cache map. Cloned handles
 //! share the same caches and may be used from multiple threads concurrently.
 //!
-//! * **Read-mostly maps** (`pack_indexes`, `pack_bytes`, `pack_reverse_indexes`,
+//! * **Read-mostly maps** (`pack_indexes`, `pack_readers`, `pack_reverse_indexes`,
 //!   `multi_pack_indexes`, `multi_pack_oid_lookups`) use [`RwLock`]: concurrent readers
 //!   take shared locks; writers take exclusive locks only on insert/clear. Lookups never
 //!   hold a lock across decode or I/O.
@@ -21,15 +21,16 @@
 use parking_lot::RwLock;
 use sley_core::{GitError, MissingObjectContext, ObjectFormat, ObjectId, Result};
 use sley_object::{Commit, EncodedObject, ObjectType, Tag, TreeEntries};
+use sley_pack::DeltaBase as PackDeltaBase;
 use sley_pack::{
     MultiPackIndex, MultiPackIndexOidLookup, PackIndex, PackIndexByteSource, PackIndexViewData,
     PackReverseIndex,
 };
 use smallvec::SmallVec;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::{env, fs};
 
 use crate::{ObjectReader, ObjectWriter, ReusablePackCandidate, implied_empty_tree_object};
@@ -37,14 +38,13 @@ use crate::{ObjectReader, ObjectWriter, ReusablePackCandidate, implied_empty_tre
 use crate::install::{ObjectPrefixResolution, ObjectStorageInfo};
 use crate::loose::LooseObjectStore;
 use crate::reachability::{
-    PackDeltaBase, PackIndexOffsetInfo, pack_entry_delta_base, scan_pack_index_offsets,
-    scan_pack_offsets_without_index,
+    PackIndexOffsetInfo, scan_pack_index_offsets, scan_pack_offsets_without_index,
 };
 use crate::registry::{
-    ObjectPresenceChecker, PackLookup, PackRegistryCache, PackRegistrySnapshot,
-    alternate_object_dirs, object_ids_in_objects_dir, object_ids_with_prefix_in_objects_dir,
-    read_incremental_midx_chain, repository_objects_dir, same_registered_pack_set,
-    scan_pack_registry, validate_object_id_prefix,
+    ObjectPresenceChecker, PackGeneration, PackLookup, PackReader, PackRegistryCache,
+    PackRegistrySnapshot, alternate_object_dirs, object_ids_in_objects_dir,
+    object_ids_with_prefix_in_objects_dir, read_incremental_midx_chain, repository_objects_dir,
+    same_registered_pack_set, scan_pack_registry, validate_object_id_prefix,
 };
 
 pub struct ObjectDatabase {
@@ -134,12 +134,23 @@ pub struct PartialClonePolicy {
     pub allow_missing_promised_objects: bool,
 }
 
-/// Raw pack-file bytes keyed by pack path, shared across cloned handles. Loaded
-/// once so individual objects can be decoded at their offsets (see
-/// [`sley_pack::read_object_at`]) without re-reading the whole file per read.
-pub(crate) type PackBytesCache = Arc<RwLock<HashMap<PathBuf, Arc<PackData>>>>;
+// Both path lookups (including MIDX) and the registry use this one budget.
+// Only active callers may keep a reader alive after it leaves the queue.
+const RETAINED_PACK_READERS: usize = 8;
 
-/// Backing bytes of a pack file: either memory-mapped (under the `mmap` feature)
+#[derive(Debug, Default)]
+struct PackReaderCache {
+    by_path: HashMap<PathBuf, (PackGeneration, Weak<PackReader>)>,
+    retained: VecDeque<Arc<PackReader>>,
+}
+
+impl PackReaderCache {
+    fn get(&self, path: &Path) -> Option<Arc<PackReader>> {
+        self.by_path.get(path)?.1.upgrade()
+    }
+}
+
+/// Transfer reuse only. Backing bytes of a pack file: either memory-mapped (under the `mmap` feature)
 /// or read into the heap. Both deref to `&[u8]`, so the decode path is identical.
 #[derive(Debug)]
 pub(crate) enum PackData {
@@ -499,15 +510,17 @@ impl sley_pack::PackDeltaCache for PackDeltaCacheAdapter<'_> {
 /// Bridges a per-pack `offset -> resolved header` memo into the header fast path so
 /// the ofs-delta chain walk is performed at most once per chain across a batch
 /// of `read_object_header` calls (sley#26).
-struct PackHeaderTypeCacheAdapter<'a>(&'a PackHeaderTypeCache);
+struct PackHeaderTypeCacheAdapter<'a>(Option<&'a PackHeaderTypeCache>);
 
 impl sley_pack::HeaderTypeCache for PackHeaderTypeCacheAdapter<'_> {
     fn get(&self, pack_offset: u64) -> Option<sley_pack::PackObjectHeader> {
-        self.0.lock().ok()?.get(&pack_offset).copied()
+        self.0?.lock().ok()?.get(&pack_offset).copied()
     }
 
     fn put(&mut self, pack_offset: u64, header: sley_pack::PackObjectHeader) {
-        if let Ok(mut cache) = self.0.lock() {
+        if let Some(cache) = self.0
+            && let Ok(mut cache) = cache.lock()
+        {
             cache.insert(pack_offset, header);
         }
     }
@@ -664,7 +677,7 @@ pub struct FileObjectDatabase {
     pub(crate) midx_path: PathBuf,
     pub(crate) alternates: Vec<PathBuf>,
     pub(crate) format: ObjectFormat,
-    pub(crate) pack_bytes: PackBytesCache,
+    pack_readers: Arc<RwLock<PackReaderCache>>,
     pub(crate) pack_indexes: PackIndexCache,
     pub(crate) pack_reverse_indexes: PackReverseIndexCache,
     pub(crate) multi_pack_indexes: MultiPackIndexCache,
@@ -748,7 +761,7 @@ impl FileObjectDatabase {
             alternates,
             objects_dir,
             format,
-            pack_bytes: Arc::new(RwLock::new(HashMap::new())),
+            pack_readers: Arc::default(),
             pack_indexes: Arc::new(RwLock::new(HashMap::new())),
             pack_reverse_indexes: Arc::new(RwLock::new(HashMap::new())),
             multi_pack_indexes: Arc::new(RwLock::new(HashMap::new())),
@@ -827,7 +840,7 @@ impl FileObjectDatabase {
         self.pack_indexes.write().clear();
         self.multi_pack_indexes.write().clear();
         self.multi_pack_oid_lookups.write().clear();
-        self.pack_bytes.write().clear();
+        *self.pack_readers.write() = PackReaderCache::default();
         if let Ok(mut cache) = self.pack_deltas.lock() {
             cache.clear();
         }
@@ -1062,7 +1075,7 @@ impl FileObjectDatabase {
     ) -> Result<sley_pack::PackObjectHeader> {
         context.enter_pack(oid)?;
         let result = (|| {
-            let bytes = pack_lookup.pack_bytes(self)?;
+            let reader = pack_lookup.pack_reader(self)?;
             // Per-pack offset->(type,size) memo so the ofs-delta chain walk that
             // resolves a packed object's type runs at most once per chain across the
             // batch, instead of re-walking (and re-inflating each link's leading
@@ -1078,26 +1091,12 @@ impl FileObjectDatabase {
                 context.delta_depth = previous_delta_depth;
                 result
             };
-            match &type_cache {
-                Some(cache) => {
-                    let mut adapter = PackHeaderTypeCacheAdapter(cache);
-                    sley_pack::read_object_header_at_with_cache(
-                        &bytes,
-                        pack_lookup.offset,
-                        self.format,
-                        initial_delta_depth,
-                        resolve_ref_base,
-                        &mut adapter,
-                    )
-                }
-                None => sley_pack::read_object_header_at(
-                    &bytes,
-                    pack_lookup.offset,
-                    self.format,
-                    initial_delta_depth,
-                    resolve_ref_base,
-                ),
-            }
+            reader.decoder.read_header_at(
+                pack_lookup.offset,
+                initial_delta_depth,
+                resolve_ref_base,
+                &mut PackHeaderTypeCacheAdapter(type_cache.as_ref()),
+            )
         })();
         context.leave_pack(oid);
         result
@@ -1163,19 +1162,41 @@ impl FileObjectDatabase {
         Some(Arc::clone(cache))
     }
 
-    /// Backing bytes of the pack at `pack_path`, loaded at most once per database
-    /// handle (cached, shared across clones). Memory-mapped under the `mmap` feature,
-    /// otherwise read into the heap. On a poisoned lock it falls back to loading
-    /// without caching, preserving correctness.
-    pub(crate) fn cached_pack_bytes(&self, pack_path: &Path) -> Result<Arc<PackData>> {
-        if let Some(bytes) = self.pack_bytes.read().get(pack_path) {
-            return Ok(Arc::clone(bytes));
+    pub(crate) fn cached_pack_reader(&self, pack_path: &Path) -> Result<Arc<PackReader>> {
+        if let Some(reader) = self.pack_readers.read().get(pack_path) {
+            return Ok(reader);
         }
-        let bytes = Arc::new(load_pack_data(pack_path)?);
-        self.pack_bytes
-            .write()
-            .insert(pack_path.to_path_buf(), Arc::clone(&bytes));
-        Ok(bytes)
+        // Open and sample the same descriptor the decoder will use, outside
+        // the lock. A concurrent opener may have published a reader meanwhile.
+        let reader = Arc::new(PackReader::open(pack_path, self.format)?);
+        let generation = reader.generation(self.format)?;
+        let mut cache = self.pack_readers.write();
+        if let Some(existing) = cache.get(pack_path) {
+            return Ok(existing);
+        }
+        // Offset memos and indexes outlive idle readers. Never apply them to
+        // a different file installed under the old path during a repack.
+        if let Some((previous, _)) = cache.by_path.get(pack_path)
+            && previous != &generation
+        {
+            return Err(GitError::InvalidFormat(format!(
+                "pack changed while reopening {}",
+                pack_path.display()
+            )));
+        }
+        cache.by_path.insert(
+            pack_path.to_path_buf(),
+            (generation, Arc::downgrade(&reader)),
+        );
+        let released = if cache.retained.len() == RETAINED_PACK_READERS {
+            cache.retained.pop_front()
+        } else {
+            None
+        };
+        cache.retained.push_back(Arc::clone(&reader));
+        drop(cache);
+        drop(released);
+        Ok(reader)
     }
 
     /// Parsed index for the `.idx` at `index_path`, parsed at most once per
@@ -1460,28 +1481,20 @@ impl FileObjectDatabase {
             return Ok(None);
         };
         let index = pack_lookup.pack_index(self).ok();
-        let pack = match pack_lookup.pack_bytes(self) {
+        let pack = match pack_lookup.pack_reader(self) {
             Ok(pack) => Some(pack),
-            Err(_err) if index.is_some() => None,
+            Err(GitError::IoKind { .. }) if index.is_some() => None,
             Err(err) => return Err(err),
         };
-        let trailer_offset = pack
-            .as_ref()
-            .map(|pack| {
-                (pack.len() as u64)
-                    .checked_sub(self.format.raw_len() as u64)
-                    .ok_or_else(|| {
-                        GitError::InvalidFormat("pack file shorter than checksum".into())
-                    })
-            })
-            .transpose()?;
+        let trailer_offset = pack.as_ref().map(|pack| pack.decoder.trailer_offset());
         let delta_base = match &pack {
-            Some(pack) => pack_entry_delta_base(self.format, pack, pack_lookup.offset)?,
+            Some(pack) => pack.decoder.entry_delta_base(pack_lookup.offset)?,
             None => None,
         };
         let delta_base_offset = match &delta_base {
             Some(PackDeltaBase::Offset(offset)) => Some(*offset),
             Some(PackDeltaBase::Ref(_)) | None => None,
+            Some(_) => return Err(GitError::InvalidFormat("unsupported delta base".into())),
         };
         let offset_info = if let Some(index) = &index {
             scan_pack_index_offsets(index, pack_lookup.offset, trailer_offset, delta_base_offset)?
@@ -1525,6 +1538,7 @@ impl FileObjectDatabase {
                 GitError::InvalidFormat("ofs-delta base oid missing from pack index".into())
             })?,
             Some(PackDeltaBase::Ref(oid)) => oid,
+            Some(_) => return Err(GitError::InvalidFormat("unsupported delta base".into())),
             None => ObjectId::null(self.format),
         };
         Ok(Some(ObjectStorageInfo {
@@ -1718,8 +1732,8 @@ impl ObjectReader for FileObjectDatabase {
         let Some(pack_lookup) = self.find_pack_containing(oid)? else {
             return Ok(None);
         };
-        let pack = pack_lookup.pack_bytes(self)?;
-        match pack_entry_delta_base(self.format, &pack, pack_lookup.offset)? {
+        let pack = pack_lookup.pack_reader(self)?;
+        match pack.decoder.entry_delta_base(pack_lookup.offset)? {
             Some(PackDeltaBase::Ref(base_oid)) => Ok(Some(base_oid)),
             Some(PackDeltaBase::Offset(base_offset)) => {
                 let base_oid = self
@@ -1731,6 +1745,7 @@ impl ObjectReader for FileObjectDatabase {
                     })?;
                 Ok(Some(base_oid))
             }
+            Some(_) => Err(GitError::InvalidFormat("unsupported delta base".into())),
             None => Ok(None),
         }
     }
