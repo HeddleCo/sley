@@ -833,7 +833,9 @@ fn wm_class_matches(class: &[u8], t_ch: u8, flags: u32) -> Option<bool> {
     } else if wm_cc_eq(class, b"punct") {
         wm_isascii(t_ch) && t_ch.is_ascii_punctuation()
     } else if wm_cc_eq(class, b"space") {
-        wm_isascii(t_ch) && t_ch.is_ascii_whitespace()
+        // git's `sane_ctype` space: tab, newline, carriage return and space.
+        // Unlike `u8::is_ascii_whitespace` it leaves out form feed (0x0c).
+        matches!(t_ch, b'\t' | b'\n' | b'\r' | b' ')
     } else if wm_cc_eq(class, b"upper") {
         wm_isupper(t_ch) || ((flags & WM_CASEFOLD) != 0 && wm_islower(t_ch))
     } else if wm_cc_eq(class, b"xdigit") {
@@ -1328,5 +1330,90 @@ mod tests {
         let p = ps(&[":(exclude)target"]);
         assert!(p.matches(b"src/lib.rs"));
         assert!(!p.matches(b"target/debug"));
+    }
+
+    /// git's `sane_ctype` table from `ctype.c`, one letter per byte 0..=127:
+    /// S space, A alpha, D digit, G glob special, R regex special,
+    /// P pathspec magic, X control, U punctuation, Z control and space.
+    /// Nothing at or above 0x80 belongs to any class.
+    const GIT_SANE_CTYPE: &[u8; 128] = b"\
+        XXXXXXXXXZZXXZXX\
+        XXXXXXXXXXXXXXXX\
+        SPPPRPPPRRGRPPRP\
+        DDDDDDDDDDPPPPPG\
+        PAAAAAAAAAAAAAAA\
+        AAAAAAAAAAAGGURP\
+        PAAAAAAAAAAAAAAA\
+        AAAAAAAAAAARRUPX";
+
+    /// What git's `wildmatch.c` decides for `[[:class:]]` against byte `c`,
+    /// spelled from `GIT_SANE_CTYPE` and the `IS*` macros in `wildmatch.c`.
+    fn git_class(class: &str, c: u8, flags: u32) -> bool {
+        let kind = |c: u8| (c < 0x80).then(|| GIT_SANE_CTYPE[usize::from(c)]);
+        let alpha = |c: u8| kind(c) == Some(b'A');
+        let upper = |c: u8| alpha(c) && c & 0x20 == 0;
+        let lower = |c: u8| alpha(c) && c & 0x20 != 0;
+        let space = |c: u8| matches!(kind(c), Some(b'S' | b'Z'));
+        let print = |c: u8| (0x20..=0x7e).contains(&c);
+        // dowild lowers an upper-case text byte before it looks at a class.
+        let c = if flags & WM_CASEFOLD != 0 && upper(c) {
+            c | 0x20
+        } else {
+            c
+        };
+        match class {
+            "alnum" => alpha(c) || kind(c) == Some(b'D'),
+            "alpha" => alpha(c),
+            "blank" => c == b' ' || c == b'\t',
+            "cntrl" => matches!(kind(c), Some(b'X' | b'Z')),
+            "digit" => kind(c) == Some(b'D'),
+            "graph" => print(c) && !space(c),
+            "lower" => lower(c),
+            "print" => print(c),
+            "punct" => matches!(kind(c), Some(b'U' | b'R' | b'G' | b'P')),
+            "space" => space(c),
+            "upper" => upper(c) || (flags & WM_CASEFOLD != 0 && lower(c)),
+            "xdigit" => c.is_ascii_hexdigit(),
+            other => panic!("not a POSIX class: {other}"),
+        }
+    }
+
+    #[test]
+    fn every_posix_class_matches_gits_ctype_table() {
+        // Byte 0 ends the text in git's C strings, so it is left out.
+        let classes = [
+            "alnum", "alpha", "blank", "cntrl", "digit", "graph", "lower", "print", "punct",
+            "space", "upper", "xdigit",
+        ];
+        for class in classes {
+            let positive = format!("[[:{class}:]]");
+            let negative = format!("[![:{class}:]]");
+            for flags in [0, WM_CASEFOLD] {
+                for c in 1..=u8::MAX {
+                    let want = git_class(class, c, flags);
+                    assert_eq!(
+                        wildmatch(positive.as_bytes(), &[c], flags),
+                        want,
+                        "{positive} against byte {c:#04x}, flags {flags}"
+                    );
+                    assert_eq!(
+                        wildmatch(negative.as_bytes(), &[c], flags),
+                        !want,
+                        "{negative} against byte {c:#04x}, flags {flags}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn space_class_leaves_out_vertical_tab_and_form_feed() {
+        for &c in b"\t\n\r " {
+            assert!(wildmatch(b"[[:space:]]", &[c], 0), "byte {c:#04x}");
+        }
+        for c in [0x0b, 0x0c] {
+            assert!(!wildmatch(b"[[:space:]]", &[c], 0), "byte {c:#04x}");
+            assert!(wildmatch(b"[[:cntrl:]]", &[c], 0), "byte {c:#04x}");
+        }
     }
 }
