@@ -1099,14 +1099,11 @@ fn dowild(pattern: &[u8], text: &[u8], flags: u32) -> i32 {
             }
             b'\\' => {
                 // Literal match with the following character. p[pi+1]=='\0'
-                // failure is handled by the default arm below.
+                // failure is handled by the default arm below. Like git, the
+                // escaped byte is compared as written: it is never case-folded,
+                // so under WM_CASEFOLD `\B` matches neither `b` nor `B`.
                 pi += 1;
                 let lit = if pi < p.len() { p[pi] } else { 0 };
-                let lit = if (flags & WM_CASEFOLD) != 0 && wm_isupper(lit) {
-                    wm_tolower(lit)
-                } else {
-                    lit
-                };
                 if t_ch != lit {
                     return WM_NOMATCH;
                 }
@@ -1415,5 +1412,99 @@ mod tests {
             assert!(!wildmatch(b"[[:space:]]", &[c], 0), "byte {c:#04x}");
             assert!(wildmatch(b"[[:cntrl:]]", &[c], 0), "byte {c:#04x}");
         }
+    }
+
+    /// One row of git's `t/t3070-wildmatch.sh`: the expected result for
+    /// `glob` (WM_PATHNAME), `iglob` (WM_PATHNAME | WM_CASEFOLD), `pathmatch`
+    /// (no flags) and `pathmatchi` (WM_CASEFOLD), then the text and pattern.
+    type WildmatchRow = (bool, bool, bool, bool, &'static [u8], &'static [u8]);
+
+    fn check_wildmatch_rows(rows: &[WildmatchRow]) {
+        for &(glob, iglob, pathmatch, pathmatchi, text, pattern) in rows {
+            for (flags, want) in [
+                (WM_PATHNAME, glob),
+                (WM_PATHNAME | WM_CASEFOLD, iglob),
+                (0, pathmatch),
+                (WM_CASEFOLD, pathmatchi),
+            ] {
+                assert_eq!(
+                    wildmatch(pattern, text, flags),
+                    want,
+                    "pattern {:?} against {:?}, flags {flags}",
+                    String::from_utf8_lossy(pattern),
+                    String::from_utf8_lossy(text),
+                );
+            }
+        }
+    }
+
+    /// Every t3070 row whose pattern holds a backslash, copied from git
+    /// 2.55.0 with its four columns, so the case-folding modes are checked
+    /// alongside the case-sensitive ones.
+    #[test]
+    fn escaped_characters_match_git_t3070_rows() {
+        const T: bool = true;
+        const F: bool = false;
+        check_wildmatch_rows(&[
+            (T, T, T, T, b"foo*", br"foo\*"),
+            (T, T, T, T, br"f\oo", br"f\\oo"),
+            (F, F, F, F, b"", br"\"),
+            (F, F, F, F, br"XXX/\", br"*/\"),
+            (T, T, T, T, br"XXX/\", br"*/\\"),
+            (T, T, T, T, b"[ab]", br"\[ab]"),
+            (T, T, T, T, b"[ab]", br"[\[:]ab]"),
+            (T, T, T, T, b"?a?b", br"\??\?b"),
+            (T, T, T, T, b"abc", br"\a\b\c"),
+            (T, T, T, T, b"]", br"[\\-^]"),
+            (F, F, F, F, b"[", br"[\\-^]"),
+            (T, T, T, T, b"-", br"[\-_]"),
+            (T, T, T, T, b"]", br"[\]]"),
+            (F, F, F, F, br"\]", br"[\]]"),
+            (F, F, F, F, br"\", br"[\]]"),
+            (F, F, F, F, br"\", br"[\]"),
+            (T, T, T, T, br"\", br"[\\]"),
+            (F, F, F, F, br"\", br"[!\\]"),
+            (T, T, T, T, b"G", br"[A-\\]"),
+            (T, T, T, T, b",", br"[\\,]"),
+            (T, T, T, T, br"\", br"[\\,]"),
+            (T, T, T, T, b"2", br"[\1-\3]"),
+            (T, T, T, T, b"3", br"[\1-\3]"),
+            (F, F, F, F, b"4", br"[\1-\3]"),
+            (T, T, T, T, br"\", br"[[-\]]"),
+            (T, T, T, T, b"[", br"[[-\]]"),
+            (T, T, T, T, b"]", br"[[-\]]"),
+            (F, F, F, F, b"-", br"[[-\]]"),
+        ]);
+    }
+
+    /// The t3070 escape rows with the letters' case changed. git's `dowild`
+    /// lowers the text byte under WM_CASEFOLD but compares an escaped pattern
+    /// byte as written, so an escaped upper-case letter matches nothing when
+    /// folding, not even itself. Each expectation was taken from git 2.55.0's
+    /// `test-tool wildmatch`.
+    #[test]
+    fn escaped_upper_case_letters_are_not_case_folded() {
+        const T: bool = true;
+        const F: bool = false;
+        check_wildmatch_rows(&[
+            (T, F, T, F, b"B", br"\B"),
+            (F, F, F, F, b"b", br"\B"),
+            (T, F, T, F, b"Rakefile", br"\Rakefile"),
+            (F, F, F, F, b"rakefile", br"\Rakefile"),
+            (F, F, F, F, b"RAKEFILE", br"\Rakefile"),
+            (F, T, F, T, b"ABC", br"\a\b\c"),
+            (F, F, F, F, b"abc", br"\A\B\C"),
+            (T, F, T, F, b"ABC", br"\A\B\C"),
+            (T, F, T, F, b"xC3", br"*\C3"),
+            (F, F, F, F, b"xc3", br"*\C3"),
+            (T, F, T, F, b"Ab", br"*\Ab"),
+            (F, F, F, F, b"ab", br"*\Ab"),
+            (F, T, F, T, b"FOO*", br"foo\*"),
+            (T, F, T, F, b"B", br"[\B]"),
+            (F, F, F, F, b"b", br"[\B]"),
+            (T, F, T, F, b"a/B", br"**/\B"),
+            (F, F, F, F, b"a/b", br"**/\B"),
+            (T, F, T, F, b"B/", br"*\B/"),
+        ]);
     }
 }
