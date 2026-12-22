@@ -408,6 +408,14 @@ impl sley_unpack_trees::WorktreeWriter for ReadTreeWorktree<'_> {
             if let Some(remove_worktree) = self.hooks.remove_worktree {
                 return remove_worktree(&self.worktree_root, &self.git_dir, path);
             }
+            return crate::remove_submodule_worktree(
+                self.original_cwd.as_deref(),
+                &self.worktree_root,
+                &self.git_dir,
+                path,
+                self.submodules.as_ref(),
+                &self.repo_config,
+            );
         }
         remove_worktree_path(self.original_cwd.as_deref(), &self.worktree_root, path)
     }
@@ -707,7 +715,7 @@ pub fn load_superproject_submodules(
 /// 1. `submodule.<name>.active` (bool) — if set, it wins.
 /// 2. `submodule.active` (multi-valued pathspec) — match `path` against it.
 /// 3. fallback: `submodule.<name>.url` is set in the superproject config.
-fn is_submodule_active(repo_config: &GitConfig, name: &str, path: &str) -> bool {
+pub(crate) fn is_submodule_active(repo_config: &GitConfig, name: &str, path: &str) -> bool {
     // 1. submodule.<name>.active
     if let Some(active) = repo_config.get_bool("submodule", Some(name), "active") {
         return active;

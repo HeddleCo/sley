@@ -34,9 +34,9 @@ use crate::*;
 // porcelain keeps thin call wrappers with these aliases.
 use sley_worktree::{
     ReadTreeWorktree, SubmoduleHooks, gitlink_should_recurse, load_superproject_submodules,
-    prune_empty_dirs, refuse_if_unpack_entries_turn_cwd_into_file,
-    refuse_if_unpack_result_removes_current_directory, remove_path_in_the_way,
-    remove_worktree_path, safe_worktree_path, write_tree_entry_to_worktree,
+    refuse_if_unpack_entries_turn_cwd_into_file, refuse_if_unpack_result_removes_current_directory,
+    remove_path_in_the_way, remove_submodule_worktree, remove_worktree_path, safe_worktree_path,
+    write_tree_entry_to_worktree,
 };
 pub(crate) use sley_worktree::{UnpackPorcelain, checkout_two_way_engine};
 
@@ -661,12 +661,20 @@ pub(crate) fn reset_index_and_worktree_to_commit(
     if recurse_submodules
         && let Some(index) = sley_worktree::read_repository_index(git_dir, format)?
     {
+        let modules = load_superproject_submodules(worktree_root);
         for entry in index.entries.iter().filter(|entry| {
             entry.stage() == sley_index::Stage::Normal
                 && sley_index::is_gitlink(entry.mode)
                 && !target_paths.contains(entry.path.as_bytes())
         }) {
-            remove_submodule_worktree(original_cwd, worktree_root, git_dir, &entry.path)?;
+            remove_submodule_worktree(
+                original_cwd,
+                worktree_root,
+                git_dir,
+                &entry.path,
+                modules.as_ref(),
+                &config,
+            )?;
         }
     }
 
@@ -854,9 +862,7 @@ fn merge_trees(
             checkout_to_commit: Some(&|root, git_dir, format, path, oid| {
                 checkout_submodule_to_commit(original_cwd, root, git_dir, format, path, oid)
             }),
-            remove_worktree: Some(&|root, git_dir, path| {
-                remove_submodule_worktree(original_cwd, root, git_dir, path)
-            }),
+            remove_worktree: None,
         },
     };
 
@@ -961,10 +967,20 @@ fn reset_worktree_to_entries(
     refuse_if_unpack_entries_turn_cwd_into_file(original_cwd, worktree_root, entries)?;
     let target: BTreeSet<&Vec<u8>> = entries.iter().map(|(path, _)| path).collect();
     if let Some(index) = sley_worktree::read_repository_index(git_dir, format)? {
+        let modules = recurse_submodules
+            .then(|| load_superproject_submodules(worktree_root))
+            .flatten();
         for entry in &index.entries {
             if !target.iter().any(|p| p.as_slice() == entry.path.as_bytes()) {
                 if recurse_submodules && sley_index::is_gitlink(entry.mode) {
-                    remove_submodule_worktree(original_cwd, worktree_root, git_dir, &entry.path)?;
+                    remove_submodule_worktree(
+                        original_cwd,
+                        worktree_root,
+                        git_dir,
+                        &entry.path,
+                        modules.as_ref(),
+                        config,
+                    )?;
                 } else {
                     remove_worktree_path(original_cwd, worktree_root, &entry.path)?;
                 }
@@ -1068,9 +1084,7 @@ pub(crate) fn checkout_submodule_to_commit(
         admin_git_dir
     };
     if !sub_git_dir.is_dir() {
-        if sub_root.join(".git").is_dir() {
-            copy_dir_recursive(&sub_root.join(".git"), &sub_git_dir)?;
-        } else if let Some(url) = submodule_url {
+        if let Some(url) = submodule_url {
             clone_submodule_for_checkout(worktree_root, git_dir, &sub_root, &sub_git_dir, &url)?;
         } else {
             eprintln!("fatal: could not get a repository handle for submodule '{path_str}'");
@@ -1211,40 +1225,6 @@ fn clone_submodule_for_checkout(
     Ok(())
 }
 
-fn remove_submodule_worktree(
-    original_cwd: Option<&std::path::Path>,
-    worktree_root: &Path,
-    git_dir: &Path,
-    path: &[u8],
-) -> Result<()> {
-    let Some(sub_root) = safe_worktree_path(worktree_root, path) else {
-        return Ok(());
-    };
-    let path_str = String::from_utf8_lossy(path);
-    // Refuse through a symlinked parent *or* when the submodule path itself is
-    // a symlink: following the leaf would migrate/delete the linked repo's
-    // gitdir (t7423: checkout -f --recurse-submodules must not migrate gitdir
-    // of a symlinked repo when removing the submodule).
-    if sley_submodule::submodule_path_has_symlink_parent(worktree_root, Path::new(&*path_str))?
-        || fs::symlink_metadata(&sub_root)
-            .map(|meta| meta.file_type().is_symlink())
-            .unwrap_or(false)
-    {
-        eprintln!("fatal: refusing to remove submodule path '{path_str}' through a symlink");
-        return Err(crate::cli_exit(128));
-    }
-    let sub_git_dir = submodule_admin_git_dir(git_dir, &path_str);
-    if sub_root.join(".git").is_dir() && !sub_git_dir.is_dir() {
-        copy_dir_recursive(&sub_root.join(".git"), &sub_git_dir)?;
-    }
-    if sub_root.exists() {
-        fs::remove_dir_all(&sub_root)?;
-    }
-    unset_core_worktree_recursive(&sub_git_dir)?;
-    prune_empty_dirs(original_cwd, worktree_root, sub_root.parent());
-    Ok(())
-}
-
 fn submodule_admin_git_dir(super_git_dir: &Path, name: &str) -> PathBuf {
     let mut path = super_git_dir.join("modules");
     for component in name.split('/') {
@@ -1262,75 +1242,5 @@ fn connect_submodule_worktree(sub_root: &Path, sub_git_dir: &Path) -> Result<()>
         format!("gitdir: {}\n", sub_git_dir.display()),
     )?;
     crate::commands::submodule::set_submodule_core_worktree(sub_root, sub_git_dir)?;
-    Ok(())
-}
-
-fn unset_core_worktree(git_dir: &Path) -> Result<()> {
-    let config = git_dir.join("config");
-    let Ok(mut text) = fs::read_to_string(&config) else {
-        return Ok(());
-    };
-    remove_config_key_in_place(&mut text, "core", "worktree");
-    fs::write(config, text)?;
-    Ok(())
-}
-
-fn unset_core_worktree_recursive(git_dir: &Path) -> Result<()> {
-    unset_core_worktree(git_dir)?;
-    let modules = git_dir.join("modules");
-    let Ok(entries) = fs::read_dir(&modules) else {
-        return Ok(());
-    };
-    for entry in entries {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            unset_core_worktree_recursive(&entry.path())?;
-        }
-    }
-    Ok(())
-}
-
-fn remove_config_key_in_place(text: &mut String, section: &str, key: &str) {
-    let mut current_section = String::new();
-    let mut out = String::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            current_section = trimmed
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .split_whitespace()
-                .next()
-                .unwrap_or_default()
-                .trim_matches('"')
-                .to_ascii_lowercase();
-        }
-        let line_key = trimmed
-            .split_once('=')
-            .map(|(left, _)| left.trim().to_ascii_lowercase());
-        if current_section == section && line_key.as_deref() == Some(key) {
-            continue;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    *text = out;
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path)?;
-        } else {
-            if let Some(parent) = dst_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(&src_path, &dst_path)?;
-        }
-    }
     Ok(())
 }

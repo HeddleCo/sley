@@ -1724,7 +1724,9 @@ pub fn read_repository_index(git_dir: impl AsRef<Path>, format: ObjectFormat) ->
     read_index_file_expanded(&index_path, git_dir, format)
 }
 
-fn read_index_file_expanded(
+/// Read an explicit index and expand its shared base without consulting
+/// `GIT_INDEX_FILE`, for example when descending into a submodule.
+pub fn read_index_file_expanded(
     index_path: &Path,
     git_dir: &Path,
     format: ObjectFormat,

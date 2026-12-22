@@ -35,6 +35,8 @@ use std::{env, fs};
 // the crate-root scope in via `use super::*` and is re-exported below so every
 // `sley_worktree::X` path (public API and intra-crate) resolves unchanged.
 // This is a pure code move: no function body was altered.
+mod absorb;
+pub use absorb::{absorb_git_dir_into_superproject, remove_submodule_worktree};
 pub mod admin;
 mod attributes;
 mod checkout;

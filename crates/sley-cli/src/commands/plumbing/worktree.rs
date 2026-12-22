@@ -140,7 +140,7 @@ pub(crate) fn cmd_rm(cli_session: &crate::session::CliSession, args: &[String]) 
         })
         .collect::<Vec<_>>();
     let config_parameters_env = effective_config_parameters_env();
-    let result = sley_worktree::remove_index_and_worktree_paths(
+    sley_worktree::remove_index_and_worktree_paths_with_report(
         cli_session.original_cwd.as_deref(),
         worktree_root,
         git_dir,
@@ -155,18 +155,22 @@ pub(crate) fn cmd_rm(cli_session: &crate::session::CliSession, args: &[String]) 
             sparse,
         },
         config_parameters_env.as_deref(),
-    )?;
-    if !quiet {
-        let mut stdout = io::stdout().lock();
-        for path in result.removed {
-            if let Err(err) = writeln!(stdout, "rm '{}'", String::from_utf8_lossy(&path)) {
-                if err.kind() == io::ErrorKind::BrokenPipe {
-                    std::process::exit(141);
-                }
-                return Err(err.into());
+        |removed| {
+            if quiet {
+                return Ok(());
             }
-        }
-    }
+            let mut stdout = io::stdout().lock();
+            for path in removed {
+                if let Err(err) = writeln!(stdout, "rm '{}'", String::from_utf8_lossy(path)) {
+                    if err.kind() == io::ErrorKind::BrokenPipe {
+                        std::process::exit(141);
+                    }
+                    return Err(err.into());
+                }
+            }
+            Ok(())
+        },
+    )?;
     Ok(())
 }
 
