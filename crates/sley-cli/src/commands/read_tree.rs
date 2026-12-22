@@ -640,7 +640,7 @@ pub(crate) fn reset_index_and_worktree_to_commit(
     recurse_submodules: bool,
 ) -> Result<()> {
     let db = FileObjectDatabase::from_git_dir(git_dir, format);
-    let config = read_repo_config(git_dir).unwrap_or_default();
+    let config = commands::remote::read_effective_repo_config(git_dir, worktree_root)?;
     let tree = commands::merge_rebase::commit_tree_oid(&db, format, commit)?;
     let mut diagnostics = CliReadTreeDiagnostics;
     let entries = map_read_tree_transition_result(sley_worktree::plan_read_tree_transition(
@@ -667,7 +667,7 @@ pub(crate) fn reset_index_and_worktree_to_commit(
                 && sley_index::is_gitlink(entry.mode)
                 && !target_paths.contains(entry.path.as_bytes())
         }) {
-            remove_submodule_worktree(
+            sley_worktree::clear_submodule_worktree(
                 original_cwd,
                 worktree_root,
                 git_dir,
@@ -848,7 +848,7 @@ fn merge_trees(
     let mut wt = ReadTreeWorktree {
         original_cwd: original_cwd.map(Path::to_path_buf),
         submodules: load_superproject_submodules(&worktree_root),
-        repo_config: read_repo_config(git_dir).unwrap_or_default(),
+        repo_config: config.clone(),
         tree_attributes,
         worktree_root,
         git_dir: git_dir.to_path_buf(),

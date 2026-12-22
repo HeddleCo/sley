@@ -247,15 +247,32 @@ pub fn remove_submodule_worktree(
     modules: Option<&SubmoduleConfigSet>,
     config: &GitConfig,
 ) -> Result<()> {
+    if safe_worktree_path(worktree_root, path).is_none() {
+        return Ok(());
+    }
+    clear_submodule_worktree(original_cwd, worktree_root, git_dir, path, modules, config)?;
+    remove_worktree_path(original_cwd, worktree_root, path)
+}
+
+/// Clear the tracked contents of an active submodule. Hard reset already
+/// removes the directory in its normal pass over deleted index paths.
+pub fn clear_submodule_worktree(
+    original_cwd: Option<&Path>,
+    worktree_root: &Path,
+    git_dir: &Path,
+    path: &[u8],
+    modules: Option<&SubmoduleConfigSet>,
+    config: &GitConfig,
+) -> Result<()> {
     let Some(sub_root) = safe_worktree_path(worktree_root, path) else {
         return Ok(());
     };
     let path_str = String::from_utf8_lossy(path);
     let Some(sm) = modules.and_then(|set| set.from_path(&path_str)) else {
-        return remove_worktree_path(original_cwd, worktree_root, path);
+        return Ok(());
     };
     if !crate::unpack_worktree::is_submodule_active(config, &sm.name, &path_str) {
-        return remove_worktree_path(original_cwd, worktree_root, path);
+        return Ok(());
     }
     absorb_git_dir_into_superproject(git_dir, worktree_root, &path_str, Some(&sm.name), "", false)?;
     if let Some(dir) = sley_diff_merge::gitlink_git_dir(&sub_root) {
@@ -263,14 +280,16 @@ pub fn remove_submodule_worktree(
         let dir = fs::canonicalize(dir)?;
         clear_tracked_checkout(original_cwd, &sub_root, &dir)?;
     }
-    remove_worktree_path(original_cwd, worktree_root, path)
+    Ok(())
 }
 
 // The recursive unpack transition is a read-tree to the empty tree. Leave
 // untracked files and inactive children alone, including their repositories.
 fn clear_tracked_checkout(original_cwd: Option<&Path>, root: &Path, git_dir: &Path) -> Result<()> {
-    let config = sley_config::read_repo_config_file_only(git_dir)?;
-    let format = config.repository_object_format()?;
+    let format = sley_config::read_repo_config_file_only(git_dir)?.repository_object_format()?;
+    // Resolve activation afresh in this repository. The effective reader includes
+    // command overrides, without inheriting the parent's local config.
+    let config = sley_config::read_effective_worktree_config(git_dir, None)?;
     let modules = load_superproject_submodules(root);
     let index_path = git_dir.join("index");
     if index_path.try_exists()? {

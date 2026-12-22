@@ -2,11 +2,20 @@
 use sley_testkit::{hermetic_git_command_with_identity, oracle_git, sley_bin};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
 fn run(program: &str, root: &Path, args: &[&str]) -> Output {
-    hermetic_git_command_with_identity(program)
+    run_with_global(program, root, args, None)
+}
+
+fn run_with_global(program: &str, root: &Path, args: &[&str], global: Option<&Path>) -> Output {
+    let mut command = hermetic_git_command_with_identity(program);
+    if let Some(global) = global {
+        command.env("GIT_CONFIG_GLOBAL", global);
+    }
+    command
         .env("LC_ALL", "C")
         .current_dir(root)
         .args(args)
@@ -33,12 +42,21 @@ fn init(root: &Path) {
 }
 
 fn child(root: &Path, name: &str) {
-    let sub = root.join("child");
+    embedded_at(root, "child", name);
+}
+
+fn embedded_at(root: &Path, path: &str, name: &str) {
+    let sub = root.join(path);
     init(&sub);
     fs::write(sub.join(".git/unknown"), b"opaque\0data").expect("write opaque data");
-    fs::write(
-        root.join(".gitmodules"),
-        format!("[submodule \"{name}\"]\n\tpath = child\n\turl = ./local\n"),
+    let mut modules = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.join(".gitmodules"))
+        .expect("open .gitmodules");
+    writeln!(
+        modules,
+        "[submodule \"{name}\"]\n\tpath = {path}\n\turl = ./local"
     )
     .expect("write .gitmodules");
     commit(root);
@@ -95,6 +113,30 @@ fn snapshot(root: &Path, dir: &Path, tree: &mut Tree) {
 }
 
 fn compare(setup: impl Fn(&Path), cwd: &str, args: &[&str]) {
+    compare_with_global(setup, cwd, args, None);
+}
+
+fn compare_with_global(setup: impl Fn(&Path), cwd: &str, args: &[&str], global: Option<&str>) {
+    compare_commands(args, |program, repo| {
+        setup(repo);
+        let config = global.map(|contents| {
+            let file = repo.with_file_name("global.gitconfig");
+            fs::write(&file, contents).expect("write isolated config fixture");
+            file
+        });
+        let out = run_with_global(program, &repo.join(cwd), args, config.as_deref());
+        vec![(out, fixture_tree(repo))]
+    });
+}
+
+fn fixture_tree(repo: &Path) -> Tree {
+    let root = repo.parent().expect("fixture root");
+    let mut tree = Tree::new();
+    snapshot(root, root, &mut tree);
+    tree
+}
+
+fn compare_commands(args: &[&str], commands: impl Fn(&str, &Path) -> Vec<(Output, Tree)>) {
     let root = std::env::temp_dir().join(format!(
         "sley-remove-{}-{}",
         std::process::id(),
@@ -104,10 +146,7 @@ fn compare(setup: impl Fn(&Path), cwd: &str, args: &[&str]) {
         fs::create_dir(&root).expect("create fixture");
         let repo = root.join("repo");
         init(&repo);
-        setup(&repo);
-        let out = run(program, &repo.join(cwd), args);
-        let mut tree = Tree::new();
-        snapshot(&root, &root, &mut tree);
+        let results = commands(program, &repo);
         // A removed worktree cannot be chdir'd into. Supply a worktree explicitly.
         let moved = repo.join(".git/modules/child");
         if moved.join("refs/stash").is_file() {
@@ -125,20 +164,22 @@ fn compare(setup: impl Fn(&Path), cwd: &str, args: &[&str]) {
             }
         }
         fs::remove_dir_all(&root).expect("remove fixture");
-        (out, tree)
+        results
     };
-    let (expected, want) = case(oracle_git());
-    let (actual, got) = case(sley_bin!());
-
-    for path in want.keys().chain(got.keys()) {
-        assert_eq!(
-            got.get(path),
-            want.get(path),
-            "{args:?} at {}",
-            path.display()
-        );
+    let expected = case(oracle_git());
+    let actual = case(sley_bin!());
+    assert_eq!(actual.len(), expected.len());
+    for ((out, got), (want_out, want)) in actual.into_iter().zip(expected) {
+        for path in want.keys().chain(got.keys()) {
+            assert_eq!(
+                got.get(path),
+                want.get(path),
+                "{args:?} at {}",
+                path.display()
+            );
+        }
+        assert_eq!(out, want_out, "{args:?}");
     }
-    assert_eq!(actual, expected, "{args:?}");
 }
 
 fn embedded(repo: &Path) {
@@ -216,6 +257,46 @@ fn rm_failed_rename_preserves_whole_source() {
         "",
         &["rm", "-f", "child"],
     );
+}
+
+#[test]
+fn rm_second_destination_occupied_preserves_checkouts_and_allows_retry() {
+    let args = &["rm", "first", "second"];
+    compare_commands(args, |program, repo| {
+        embedded_at(repo, "first", "first");
+        embedded_at(repo, "second", "second");
+        let index = fs::read(repo.join(".git/index")).expect("original index");
+        let dest = repo.join(".git/modules/second");
+        fs::create_dir_all(&dest).expect("create second destination");
+        fs::write(dest.join("occupied"), "here").expect("occupy destination");
+
+        let refused = run(program, repo, args);
+        assert!(!refused.status.success(), "{refused:?}");
+        assert_eq!(fs::read(repo.join(".git/index")).expect("index"), index);
+        for path in ["first", "second"] {
+            assert_eq!(
+                fs::read(repo.join(path).join("file")).expect("checkout"),
+                b"unpublished\n"
+            );
+        }
+        assert!(repo.join("first/.git").is_file());
+        assert!(repo.join("second/.git").is_dir());
+        assert_eq!(
+            fs::read(repo.join(".git/modules/first/unknown")).expect("opaque data"),
+            b"opaque\0data"
+        );
+        assert_eq!(
+            git(repo, &["--git-dir=.git/modules/first", "show", "HEAD:file"]),
+            b"unpublished\n"
+        );
+        let after_refusal = fixture_tree(repo);
+
+        fs::remove_file(dest.join("occupied")).expect("unblock second destination");
+        let retry = run(program, repo, args);
+        assert!(retry.status.success(), "{retry:?}");
+        assert!(!repo.join("first").exists() && !repo.join("second").exists());
+        vec![(refused, after_refusal), (retry, fixture_tree(repo))]
+    });
 }
 
 #[test]
@@ -589,4 +670,122 @@ fn rm_symlink_back_into_checkout() {
             args,
         );
     }
+}
+
+// Keep the names distinct so submodule.child.active only selects the outer repository.
+fn activation_fixture(repo: &Path) {
+    git(repo, &["branch", "prior"]);
+    embedded(repo);
+    embedded_at(&repo.join("child"), "grand", "grand");
+    commit(repo);
+}
+
+const CHECKOUT: &[&str] = &["checkout", "--recurse-submodules", "prior"];
+const READ_TREE: &[&str] = &[
+    "read-tree",
+    "-u",
+    "--recurse-submodules",
+    "-m",
+    "HEAD",
+    "prior",
+];
+const RESET: &[&str] = &["reset", "--hard", "--recurse-submodules", "prior"];
+const GLOBAL_ACTIVE: &str = "[submodule]\n\tactive = .\n";
+
+fn activation_override(command: &[&str], setting: &str) {
+    let args = [&["-c", setting][..], command].concat();
+    compare(activation_fixture, "", &args);
+}
+
+#[test]
+fn activation_checkout_all() {
+    activation_override(CHECKOUT, "submodule.active=.");
+}
+
+#[test]
+fn activation_checkout_global() {
+    compare_with_global(activation_fixture, "", CHECKOUT, Some(GLOBAL_ACTIVE));
+}
+
+#[test]
+fn activation_checkout_child_only() {
+    activation_override(CHECKOUT, "submodule.child.active=true");
+}
+
+#[test]
+fn activation_checkout_superproject_config_is_local() {
+    compare(
+        |repo| {
+            activation_fixture(repo);
+            git(repo, &["config", "submodule.active", "."]);
+        },
+        "",
+        CHECKOUT,
+    );
+}
+
+#[test]
+fn activation_read_tree_all() {
+    activation_override(READ_TREE, "submodule.active=.");
+}
+
+#[test]
+fn activation_read_tree_child_only() {
+    activation_override(READ_TREE, "submodule.child.active=true");
+}
+
+#[test]
+fn activation_reset_all() {
+    activation_override(RESET, "submodule.active=.");
+}
+
+#[test]
+fn activation_reset_child_only() {
+    activation_override(RESET, "submodule.child.active=true");
+}
+
+#[test]
+fn activation_read_tree_global() {
+    compare_with_global(activation_fixture, "", READ_TREE, Some(GLOBAL_ACTIVE));
+}
+
+#[test]
+fn activation_reset_global() {
+    compare_with_global(activation_fixture, "", RESET, Some(GLOBAL_ACTIVE));
+}
+
+#[test]
+fn activation_checkout_child_worktree_config() {
+    compare(
+        |repo| {
+            activation_fixture(repo);
+            let child = repo.join("child");
+            git(&child, &["config", "extensions.worktreeConfig", "true"]);
+            git(&child, &["config", "--worktree", "submodule.active", "."]);
+        },
+        "",
+        &[
+            "-c",
+            "submodule.child.active=true",
+            "checkout",
+            "--recurse-submodules",
+            "prior",
+        ],
+    );
+}
+
+#[test]
+fn activation_deinit_does_not_persist_overrides() {
+    compare(
+        activation_fixture,
+        "",
+        &[
+            "-c",
+            "submodule.active=.",
+            "submodule",
+            "deinit",
+            "-f",
+            "child",
+        ],
+    );
 }

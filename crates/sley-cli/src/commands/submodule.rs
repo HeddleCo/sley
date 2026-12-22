@@ -1477,7 +1477,7 @@ fn cmd_submodule_deinit(
         }
         filter_submodule_configs(cwd, worktree_root, &submodules, &options.paths)?
     };
-    let mut config = read_repo_config(git_dir)?;
+    let mut config = read_repo_config_on_disk(git_dir)?;
     let mut changed = false;
     for submodule in selected {
         let configured_url = config
@@ -2566,7 +2566,7 @@ fn unset_submodule_core_worktree(git_dir: &Path, submodule: &SubmoduleConfigEntr
     if !modules_git_dir.join("config").is_file() {
         return Ok(());
     }
-    let mut config = read_repo_config(&modules_git_dir)?;
+    let mut config = read_repo_config_on_disk(&modules_git_dir)?;
     unset_config_value(&mut config, "core", None, "worktree");
     write_repo_config(&modules_git_dir, &config)
 }
