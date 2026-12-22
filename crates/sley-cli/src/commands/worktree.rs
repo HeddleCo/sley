@@ -562,7 +562,10 @@ pub(crate) fn cmd_worktree_remove(
         eprintln!("use 'remove -f -f' to override or unlock first");
         crate::cli_exit(128)
     })?;
-    if plan.force == 0 && worktree_remove_has_local_changes(&common_git_dir, &admin, format)? {
+    if plan.force == 0
+        && plan.worktree_path.exists()
+        && worktree_remove_has_local_changes(&common_git_dir, &admin, format)?
+    {
         eprintln!(
             "fatal: '{}' contains modified or untracked files, use --force to delete it",
             options.path
@@ -574,6 +577,7 @@ pub(crate) fn cmd_worktree_remove(
     }
     if plan.admin_dir.exists() {
         fs::remove_dir_all(&plan.admin_dir)?;
+        remove_empty_worktrees_dir(&common_git_dir);
     }
     Ok(WorktreeAdminOutcome::Removed {
         path: plan.worktree_path,
@@ -2174,11 +2178,19 @@ fn worktree_index_entry(
     }
 }
 
+fn refuse_worktree_with_submodules() -> GitError {
+    eprintln!("fatal: working trees containing submodules cannot be moved or removed");
+    crate::cli_exit(128)
+}
+
 fn worktree_remove_has_local_changes(
     common_git_dir: &Path,
     admin: &LinkedWorktreeAdmin,
     format: ObjectFormat,
 ) -> Result<bool> {
+    if admin.admin_dir.join("modules").is_dir() {
+        return Err(refuse_worktree_with_submodules());
+    }
     let mut index = read_repository_index(&admin.admin_dir, format)?.unwrap_or(Index {
         version: 2,
         entries: Vec::new(),
@@ -2191,6 +2203,17 @@ fn worktree_remove_has_local_changes(
     // expansion merely because it checked whether removal is safe.
     let db = FileObjectDatabase::from_git_dir(common_git_dir, format);
     sley_worktree::expand_sparse_index_view(&mut index, &db, format)?;
+    if index.entries.iter().any(|entry| {
+        sley_index::is_gitlink(entry.mode)
+            && sley_diff_merge::gitlink_git_dir(
+                &admin
+                    .path
+                    .join(String::from_utf8_lossy(&entry.path).as_ref()),
+            )
+            .is_some_and(|dir| is_git_dir_candidate(&dir))
+    }) {
+        return Err(refuse_worktree_with_submodules());
+    }
     let head = worktree_head_tree_entries(common_git_dir, &admin.admin_dir, format)?;
     let mut tracked = BTreeSet::new();
     for entry in &index.entries {

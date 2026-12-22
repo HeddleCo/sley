@@ -22,6 +22,29 @@ pub fn remove_index_and_worktree_paths(
     options: RemoveOptions,
     config_parameters_env: Option<&str>,
 ) -> Result<RemoveResult> {
+    remove_index_and_worktree_paths_with_report(
+        original_cwd,
+        worktree_root,
+        git_dir,
+        format,
+        paths,
+        options,
+        config_parameters_env,
+        |_| Ok(()),
+    )
+}
+
+/// Report selected paths after validation, before a checkout removal can fail.
+pub fn remove_index_and_worktree_paths_with_report(
+    original_cwd: Option<&std::path::Path>,
+    worktree_root: impl AsRef<Path>,
+    git_dir: impl AsRef<Path>,
+    format: ObjectFormat,
+    paths: &[PathBuf],
+    options: RemoveOptions,
+    config_parameters_env: Option<&str>,
+    report: impl FnOnce(&[Vec<u8>]) -> Result<()>,
+) -> Result<RemoveResult> {
     let precompose = crate::precompose_for_git_dir(git_dir.as_ref());
 
     let cwd = env::current_dir()?;
@@ -110,11 +133,6 @@ pub fn remove_index_and_worktree_paths(
     // submodule setups. Use the single `sley_index::is_gitlink` rule — no new
     // predicate. (Unmerged gitlinks have no stage-0 entry and are not submodule
     // removals here, matching git, which keys `is_submodule` off the matched ce.)
-    let stage0_gitlink_paths: BTreeSet<Vec<u8>> = index_entry_list
-        .iter()
-        .filter(|entry| entry.stage() == Stage::Normal && sley_index::is_gitlink(entry.mode))
-        .map(|entry| entry.path.as_bytes().to_vec())
-        .collect();
     let gitlink_paths: BTreeSet<Vec<u8>> = index_entry_list
         .iter()
         .filter(|entry| sley_index::is_gitlink(entry.mode))
@@ -426,6 +444,45 @@ pub fn remove_index_and_worktree_paths(
         display.into_iter().collect::<Vec<_>>()
     };
 
+    let selected_gitlinks = selected
+        .iter()
+        .filter(|path| gitlink_paths.contains(*path))
+        .cloned()
+        .collect::<Vec<_>>();
+    if !options.cached
+        && !selected_gitlinks.is_empty()
+        && !selected.contains(b".gitmodules".as_slice())
+    {
+        ensure_gitmodules_clean_for_submodule_rm(
+            worktree_root,
+            git_dir,
+            format,
+            &index_entry_list,
+            &selected_gitlinks,
+            &config_parameters_env,
+        )?;
+    }
+    // Git absorbs before the local-change check (even for a dry run).
+    // Finish every migration before unlinking any selected path.
+    if !options.cached && !selected_gitlinks.is_empty() {
+        let mapping = index_entry_list
+            .iter()
+            .find(|entry| entry.stage() == Stage::Normal && entry.path == b".gitmodules")
+            .map(|entry| &entry.oid)
+            .or_else(|| {
+                head_entries
+                    .get(b".gitmodules".as_slice())
+                    .map(|entry| &entry.oid)
+            });
+        crate::absorb::rm_absorb_gitlinks(
+            git_dir,
+            worktree_root,
+            &selected_gitlinks,
+            &db,
+            mapping,
+        )?;
+    }
+
     // `git rm` runs the local-modification safety check unless `-f` is given —
     // even for `--cached`. The check (a faithful port of builtin/rm.c's
     // `check_local_mod`) buckets each selected path into one of three error
@@ -579,28 +636,10 @@ pub fn remove_index_and_worktree_paths(
         }
     }
 
+    let removed = display_removed_paths();
+    report(&removed)?;
     if options.dry_run {
-        return Ok(RemoveResult {
-            removed: display_removed_paths(),
-        });
-    }
-    let selected_gitlinks = selected
-        .iter()
-        .filter(|path| gitlink_paths.contains(*path))
-        .cloned()
-        .collect::<Vec<_>>();
-    if !options.cached
-        && !selected_gitlinks.is_empty()
-        && !selected.contains(b".gitmodules".as_slice())
-    {
-        ensure_gitmodules_clean_for_submodule_rm(
-            worktree_root,
-            git_dir,
-            format,
-            &index_entry_list,
-            &selected_gitlinks,
-            &config_parameters_env,
-        )?;
+        return Ok(RemoveResult { removed });
     }
     // Mirror builtin/rm.c's ordering: remove the worktree files BEFORE writing
     // the new index. If the very first removal fails (and nothing has been
@@ -611,13 +650,11 @@ pub fn remove_index_and_worktree_paths(
         let mut removed_any = false;
         for path in &selected {
             let is_gitlink = gitlink_paths.contains(path);
-            let is_stage0_gitlink = stage0_gitlink_paths.contains(path);
             match remove_tracked_worktree_path(
                 original_cwd,
                 worktree_root,
                 path,
                 is_gitlink,
-                is_stage0_gitlink,
                 options.force,
             )? {
                 true => removed_any = true,
@@ -690,9 +727,7 @@ pub fn remove_index_and_worktree_paths(
             mode,
         )?;
     }
-    Ok(RemoveResult {
-        removed: display_removed_paths(),
-    })
+    Ok(RemoveResult { removed })
 }
 
 struct RemoveCompiledPathspec {
@@ -874,10 +909,7 @@ fn remove_pathspec_intersects_sparse_directory(
 /// removal loop. For a plain path this is `remove_path`: unlink the file and
 /// prune now-empty parent directories. For a gitlink (`is_gitlink`, mode
 /// 160000) it is the submodule branch — git removes the populated submodule
-/// *directory* with `remove_dir_recursively` (NOT `unlink`, which fails EISDIR),
-/// descending into and deleting the nested `.git` because the `git rm` call site
-/// passes `flag` *without* `REMOVE_DIR_KEEP_NESTED_GIT`; it `die`s only if that
-/// recursive removal genuinely fails.
+/// after the absorption pass has preserved its Git directory.
 ///
 /// Returns `Ok(true)` when the path was removed, `Ok(false)` when a *plain* path
 /// could not be unlinked because it is a directory (the caller decides whether
@@ -887,7 +919,6 @@ pub(crate) fn remove_tracked_worktree_path(
     root: &Path,
     path: &[u8],
     is_gitlink: bool,
-    is_stage0_gitlink: bool,
     force: bool,
 ) -> Result<bool> {
     let file = worktree_path(root, path)?;
@@ -904,33 +935,20 @@ pub(crate) fn remove_tracked_worktree_path(
         Err(err) => return Err(err.into()),
         Ok(meta) if meta.is_dir() => {
             if is_gitlink {
-                if file.join(".git").is_dir() && !is_stage0_gitlink {
+                // Never recursively delete an embedded repository that was not relocated.
+                if file.join(".git").is_dir() {
                     return Ok(false);
                 }
-                if !force && original_cwd_is_inside(original_cwd, &file) {
-                    let nested_git = file.join(".git");
-                    if nested_git.is_dir() {
-                        let _ = fs::remove_dir_all(nested_git);
-                    }
-                    return Ok(false);
-                }
-                if contains_nested_git_dir(&file) {
+                let protected =
+                    original_cwd.filter(|_| !force && original_cwd_is_inside(original_cwd, &file));
+                if remove_checkout(&file, protected).is_err() || protected.is_some() {
                     sley_core::diagnostic!(
                         Stderr,
                         true,
-                        "Migrating git directory of '{}' from",
+                        "fatal: could not remove '{}'",
                         String::from_utf8_lossy(path)
                     );
-                }
-                // Submodule removal. Mirror builtin/rm.c's `is_submodule` branch:
-                // `remove_dir_recursively(&buf, force ? REMOVE_DIR_PURGE_ORIGINAL_CWD : 0)`.
-                // No `REMOVE_DIR_KEEP_NESTED_GIT` flag, so the whole subtree —
-                // including the nested `.git` of the populated submodule — is
-                // removed. git `die`s ("could not remove '<path>'") if the
-                // recursive removal fails; propagate the IO error to match.
-                fs::remove_dir_all(&file)?;
-                if fs::symlink_metadata(&file).is_ok() {
-                    fs::remove_dir(&file)?;
+                    return Err(GitError::Rejected(sley_core::RejectionKind::Refused));
                 }
                 prune_empty_parents(original_cwd, root, file.parent())?;
                 return Ok(true);
@@ -962,7 +980,15 @@ pub(crate) fn rm_submodule_has_local_changes(
     let head_changed = sley_diff_merge::gitlink_head_oid(&submodule_root, format)
         .zip(expected_oids)
         .is_some_and(|(head, expected)| !expected.contains(&head));
-    head_changed || submodule_dirt(&submodule_root) != 0
+    // A destination symlink may have redirected the migration back into
+    // the checkout. Git sees the relocated directory as untracked content.
+    let inside = read_gitdir_link(&submodule_root.join(".git"))
+        .ok()
+        .flatten()
+        .and_then(|dir| fs::canonicalize(dir).ok())
+        .zip(fs::canonicalize(&submodule_root).ok())
+        .is_some_and(|(dir, root)| dir.starts_with(root));
+    head_changed || inside || submodule_dirt(&submodule_root) != 0
 }
 
 pub(crate) fn remove_submodule_sections_from_gitmodules(
@@ -1321,27 +1347,48 @@ pub(crate) fn apply_moved_gitlink_gitdirs(moves: &[GitlinkGitdirMove]) -> Result
             format!("gitdir: {gitdir_value}\n"),
         )?;
 
-        let config_path = gitdir_move.git_dir.join("config");
-        let config_bytes = match fs::read(&config_path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(err) => return Err(err.into()),
-        };
         let worktree_relative =
             relative_path_between(&gitdir_move.git_dir, &gitdir_move.destination_root);
-        let worktree_value = gitfile_path_value(&worktree_relative);
-        let mut editor =
-            sley_config::raw_edit::RawConfigEditor::new(config_bytes, "core", None, "worktree");
-        match editor.set_multivar(Some(&worktree_value), None, None, false) {
-            sley_config::raw_edit::RawEditOutcome::Changed => {
-                sley_config::raw_edit::write_config_file_locked(
-                    &config_path,
-                    &editor.into_bytes(),
-                    sley_config::raw_edit::ConfigFileWriteOptions::default(),
-                )
-                .map_err(GitError::from)?;
+        let mut worktree = gitfile_path_value(&worktree_relative);
+        // Git retains the final slash when the path consists only of "../" steps.
+        if worktree_relative.ends_with("..") {
+            worktree.push('/');
+        }
+        set_gitlink_worktree(&gitdir_move.git_dir, Some(&worktree))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn set_gitlink_worktree(git_dir: &Path, worktree: Option<&str>) -> Result<()> {
+    use sley_config::raw_edit::{
+        ConfigFileWriteError, RawConfigEditor, RawEditOutcome, write_config_file_locked,
+    };
+    let path = git_dir.join("config");
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let mut editor = RawConfigEditor::new(bytes, "core", None, "worktree");
+    if editor.set_multivar(worktree, None, None, false) == RawEditOutcome::Changed {
+        match write_config_file_locked(&path, &editor.into_bytes(), Default::default()) {
+            Ok(()) => (),
+            Err(ConfigFileWriteError::ExistingLock(_)) if worktree.is_some() => {
+                sley_core::diagnostic!(
+                    Stderr,
+                    true,
+                    "error: could not lock config file {}: File exists",
+                    path.display()
+                );
+                sley_core::diagnostic!(
+                    Stderr,
+                    true,
+                    "fatal: could not set 'core.worktree' to '{}'",
+                    worktree.unwrap_or_default()
+                );
+                return Err(GitError::Rejected(sley_core::RejectionKind::Refused));
             }
-            sley_config::raw_edit::RawEditOutcome::NothingSet => {}
+            Err(err) => return Err(err.into()),
         }
     }
     Ok(())
@@ -1367,20 +1414,25 @@ pub(crate) fn gitfile_path_value(path: &Path) -> String {
     if absolute { format!("/{path}") } else { path }
 }
 
-pub(crate) fn contains_nested_git_dir(root: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(root) else {
-        return false;
+// Preserve the original working directory and its ancestors, but clear
+// their contents, including the gitfile left by absorption.
+fn remove_checkout(path: &Path, protected: Option<&Path>) -> std::io::Result<()> {
+    let Some(cwd) = protected else {
+        return fs::remove_dir_all(path);
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if entry.file_name() == ".git" && path.is_dir() {
-            return true;
-        }
-        if path.is_dir() && contains_nested_git_dir(&path) {
-            return true;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            let child = entry.path();
+            remove_checkout(
+                &child,
+                original_cwd_is_inside(Some(cwd), &child).then_some(cwd),
+            )?;
+        } else {
+            fs::remove_file(entry.path())?;
         }
     }
-    false
+    Ok(())
 }
 
 /// Print one batched `git rm` safety error block (mirrors builtin/rm.c's
@@ -1648,7 +1700,15 @@ pub fn move_index_and_worktree_path(
         return Err(GitError::Rejected(sley_core::RejectionKind::Refused));
     }
     if destination_absolute.exists() {
-        if !options.force {
+        let directory = fs::symlink_metadata(&destination_absolute)?.is_dir();
+        if !options.force || directory {
+            let reason = if directory && source_absolute.is_dir() {
+                "destination already exists"
+            } else if directory {
+                "Cannot overwrite"
+            } else {
+                "destination exists"
+            };
             if options.skip_errors {
                 return Ok(MoveResult {
                     source: source_path,
@@ -1660,7 +1720,7 @@ pub fn move_index_and_worktree_path(
             }
             if options.dry_run {
                 let fatal = format!(
-                    "fatal: destination exists, source={}, destination={}",
+                    "fatal: {reason}, source={}, destination={}",
                     String::from_utf8_lossy(&source_path),
                     String::from_utf8_lossy(&destination_path)
                 );
@@ -1675,15 +1735,13 @@ pub fn move_index_and_worktree_path(
             sley_core::diagnostic!(
                 Stderr,
                 true,
-                "fatal: destination exists, source={}, destination={}",
+                "fatal: {reason}, source={}, destination={}",
                 String::from_utf8_lossy(&source_path),
                 String::from_utf8_lossy(&destination_path)
             );
             return Err(GitError::Rejected(sley_core::RejectionKind::Refused));
         }
-        if !options.dry_run && destination_absolute.is_dir() {
-            fs::remove_dir_all(&destination_absolute)?;
-        } else if !options.dry_run {
+        if !options.dry_run {
             fs::remove_file(&destination_absolute)?;
         }
     }
@@ -2012,9 +2070,18 @@ fn sparse_single_file_move(
                 }
                 dirty_paths.push(destination_path.clone());
             } else {
-                // Clean in-cone -> out-of-cone: drop the worktree file, keep only
-                // the (now skip-worktree) index entry.
-                crate::checkout::remove_existing_worktree_path(original_cwd, source_absolute)?;
+                // Git unlinks a clean out-of-cone source. A populated gitlink
+                // is a directory, so unlink leaves its checkout in place.
+                if sley_index::is_gitlink(destination_entry.mode) && source_absolute.is_dir() {
+                    sley_core::diagnostic!(
+                        Stderr,
+                        true,
+                        "warning: unable to unlink '{}': Is a directory",
+                        String::from_utf8_lossy(&source_path)
+                    );
+                } else {
+                    crate::checkout::remove_existing_worktree_path(original_cwd, source_absolute)?;
+                }
                 if fs::symlink_metadata(destination_absolute).is_ok() {
                     crate::checkout::remove_existing_worktree_path(
                         original_cwd,
@@ -2056,8 +2123,10 @@ fn sparse_single_file_move(
     }
     // Otherwise (out-of-cone -> out-of-cone, or any non-cone move of an absent
     // source) the index entry simply moves and keeps its skip-worktree bit.
+    if !destination_entry.is_skip_worktree() {
+        apply_moved_gitlink_gitdirs(gitlink_gitdir_moves)?;
+    }
     index.entries.push(destination_entry);
-    apply_moved_gitlink_gitdirs(gitlink_gitdir_moves)?;
     if let Some(edited) = gitmodules_move {
         apply_prepared_gitmodules_move(worktree_root, git_dir, format, &mut index.entries, edited)?;
     }

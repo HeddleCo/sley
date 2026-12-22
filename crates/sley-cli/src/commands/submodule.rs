@@ -1477,7 +1477,7 @@ fn cmd_submodule_deinit(
         }
         filter_submodule_configs(cwd, worktree_root, &submodules, &options.paths)?
     };
-    let mut config = read_repo_config(git_dir)?;
+    let mut config = read_repo_config_on_disk(git_dir)?;
     let mut changed = false;
     for submodule in selected {
         let configured_url = config
@@ -1496,7 +1496,18 @@ fn cmd_submodule_deinit(
         }
         let submodule_root = worktree_root.join(&submodule.path);
         if submodule_root.join(".git").is_dir() {
-            absorb_submodule_git_dir(git_dir, worktree_root, submodule, true)?;
+            eprintln!(
+                "warning: Submodule work tree '{}' contains a .git directory. This will be replaced with a .git file by using absorbgitdirs.",
+                submodule.path
+            );
+            sley_worktree::absorb_git_dir_into_superproject(
+                git_dir,
+                worktree_root,
+                &submodule.path,
+                Some(&submodule.name),
+                "",
+                false,
+            )?;
         }
         let had_worktree_dir = submodule_root.is_dir();
         clear_submodule_worktree(&submodule_root)?;
@@ -1707,7 +1718,7 @@ fn cmd_submodule_absorbgitdirs(
             .iter()
             .find(|sub| sub.path == path)
             .map(|sub| sub.name.as_str());
-        absorb_git_dir_into_superproject(
+        sley_worktree::absorb_git_dir_into_superproject(
             git_dir,
             worktree_root,
             &path,
@@ -1770,135 +1781,6 @@ fn index_gitlink_paths(
         return Err(crate::cli_exit(1));
     }
     Ok(result)
-}
-
-/// Port of `absorb_git_dir_into_superproject` (`submodule.c`): migrate an
-/// embedded `<path>/.git` directory into the superproject, re-link a gitfile that
-/// went stale after the superproject itself was absorbed, then recurse into the
-/// submodule for nested gitlinks. `name` is the `.gitmodules` mapping (None when
-/// the gitlink is unmapped — fatal only when a migration is actually needed).
-fn absorb_git_dir_into_superproject(
-    git_dir: &Path,
-    worktree_root: &Path,
-    path: &str,
-    name: Option<&str>,
-    super_prefix: &str,
-    quiet: bool,
-) -> Result<()> {
-    let sub_root = worktree_root.join(path);
-    let dot_git = sub_root.join(".git");
-    let display = format!("{super_prefix}{path}");
-
-    if dot_git.is_dir() {
-        // Populated with an embedded git dir. Already inside the superproject's
-        // git dir? Then it is absorbed; otherwise relocate it.
-        let common = common_git_dir_for_git_dir(git_dir)?;
-        let real_dot = fs::canonicalize(&dot_git)?;
-        let real_common = fs::canonicalize(&common)?;
-        if !real_dot.starts_with(&real_common) {
-            let Some(name) = name else {
-                eprintln!("fatal: could not lookup name for submodule '{path}'");
-                return Err(crate::cli_exit(128));
-            };
-            relocate_submodule_git_dir(git_dir, &sub_root, name, &display, quiet)?;
-        }
-    } else if dot_git.is_file() {
-        // A gitfile that no longer resolves (the superproject moved and the link
-        // was not rewritten) must be re-pointed at the relocated git dir.
-        if !gitfile_resolves(&dot_git) {
-            let Some(name) = name else {
-                eprintln!("fatal: could not lookup name for submodule '{path}'");
-                return Err(crate::cli_exit(128));
-            };
-            let modules_git_dir = git_dir.join("modules").join(name);
-            connect_work_tree_and_git_dir(&sub_root, &modules_git_dir)?;
-        }
-    } else {
-        // Unpopulated (no `.git`): nothing to absorb and nothing to recurse into.
-        return Ok(());
-    }
-
-    recurse_submodule_absorbgitdirs(&sub_root, &display, quiet)?;
-    Ok(())
-}
-
-/// Whether a `gitdir:` pointer file resolves to an existing git directory.
-fn gitfile_resolves(dot_git: &Path) -> bool {
-    matches!(read_gitdir_file(dot_git), Ok(Some(target)) if is_git_dir_candidate(&target))
-}
-
-/// git's `relocate_single_git_dir_into_superproject`: move the embedded
-/// `<sub>/.git` dir to `<git_dir>/modules/<name>`, print the migration banner,
-/// then re-link the worktree (`connect_work_tree_and_git_dir`).
-fn relocate_submodule_git_dir(
-    git_dir: &Path,
-    sub_root: &Path,
-    name: &str,
-    display: &str,
-    quiet: bool,
-) -> Result<()> {
-    let dot_git = sub_root.join(".git");
-    let modules_git_dir = git_dir.join("modules").join(name);
-    let Some(parent) = modules_git_dir.parent() else {
-        return Err(GitError::InvalidPath(format!(
-            "invalid submodule gitdir path {}",
-            modules_git_dir.display()
-        )));
-    };
-    fs::create_dir_all(parent)?;
-    let from_display = fs::canonicalize(&dot_git)?;
-    let to_display = if modules_git_dir.exists() {
-        fs::canonicalize(&modules_git_dir)?
-    } else {
-        fs::canonicalize(parent)?.join(
-            modules_git_dir
-                .file_name()
-                .ok_or_else(|| GitError::InvalidPath("invalid submodule gitdir".into()))?,
-        )
-    };
-    if !quiet {
-        eprintln!("Migrating git directory of '{display}' from");
-        eprintln!("'{}' to", from_display.display());
-        eprintln!("'{}'", to_display.display());
-    }
-    fs::rename(&dot_git, &modules_git_dir)?;
-    connect_work_tree_and_git_dir(sub_root, &modules_git_dir)
-}
-
-/// git's `connect_work_tree_and_git_dir`: write the `<sub>/.git` gitfile pointing
-/// at the (now relocated) git dir and record the matching `core.worktree`.
-fn connect_work_tree_and_git_dir(sub_root: &Path, modules_git_dir: &Path) -> Result<()> {
-    let dot_git = sub_root.join(".git");
-    let gitdir_link = relative_path_from_absolute_components(sub_root, modules_git_dir)?;
-    fs::write(&dot_git, format!("gitdir: {gitdir_link}\n"))?;
-    let mut config = read_repo_config(modules_git_dir)?;
-    let worktree = relative_path_from_absolute_components(modules_git_dir, sub_root)?;
-    set_config_value(&mut config, "core", None, "worktree", &worktree);
-    write_repo_config(modules_git_dir, &config)
-}
-
-/// git's `absorb_git_dir_into_superproject_recurse`: self-invoke
-/// `submodule absorbgitdirs --super-prefix=<display>/` inside the populated
-/// submodule so nested gitlinks are absorbed with anchored displaypaths.
-fn recurse_submodule_absorbgitdirs(sub_root: &Path, display: &str, quiet: bool) -> Result<()> {
-    let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("sley"));
-    let mut command = ProcessCommand::new(exe);
-    command.arg("submodule");
-    if quiet {
-        command.arg("--quiet");
-    }
-    command.arg("absorbgitdirs");
-    command.arg(format!("--super-prefix={display}/"));
-    io::stdout().flush()?;
-    let status = command
-        .current_dir(sub_root)
-        .status()
-        .map_err(GitError::from)?;
-    if status.success() {
-        return Ok(());
-    }
-    let code = status.code().unwrap_or(128);
-    Err(crate::cli_exit(code))
 }
 
 fn cmd_submodule_foreach(
@@ -2684,7 +2566,7 @@ fn unset_submodule_core_worktree(git_dir: &Path, submodule: &SubmoduleConfigEntr
     if !modules_git_dir.join("config").is_file() {
         return Ok(());
     }
-    let mut config = read_repo_config(&modules_git_dir)?;
+    let mut config = read_repo_config_on_disk(&modules_git_dir)?;
     unset_config_value(&mut config, "core", None, "worktree");
     write_repo_config(&modules_git_dir, &config)
 }
@@ -2781,25 +2663,6 @@ fn submodule_worktree_has_local_changes(
         }
     }
     submodule_worktree_has_untracked_entries(&submodule_root, &submodule_root, &tracked)
-}
-
-fn absorb_submodule_git_dir(
-    git_dir: &Path,
-    worktree_root: &Path,
-    submodule: &SubmoduleConfigEntry,
-    quiet: bool,
-) -> Result<()> {
-    let submodule_root = worktree_root.join(&submodule.path);
-    if !submodule_root.join(".git").is_dir() {
-        return Ok(());
-    }
-    relocate_submodule_git_dir(
-        git_dir,
-        &submodule_root,
-        &submodule.name,
-        &submodule.path,
-        quiet,
-    )
 }
 
 fn run_submodule_foreach_tree(
