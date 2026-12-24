@@ -1002,7 +1002,8 @@ impl FileObjectDatabase {
         // the read before the pack was consulted.
         let mut first_error = None;
         let mut selected_pack = None;
-        match self.find_pack_containing(oid) {
+        let found = self.find_pack_containing(oid);
+        match found.and_then(|found| self.recheck_pack(oid, found)) {
             Ok(Some(pack_lookup)) => {
                 match self.read_packed_object_header_at_lookup(oid, &pack_lookup, context) {
                     Ok(header) => return Ok(Some(header)),
@@ -1473,13 +1474,56 @@ impl FileObjectDatabase {
         self.find_in_pack_registry(refreshed, oid)
     }
 
+    /// `found` as it is if its pack can still be opened. A repack may have renamed
+    /// or removed the pack since its index was loaded. Then the pack list is read
+    /// again and `oid` is looked up there, or every read of the pack would fail.
+    /// Any other problem, also with listing the folder, is left to the read itself.
+    pub(crate) fn recheck_pack(
+        &self,
+        oid: &ObjectId,
+        found: Option<PackLookup>,
+    ) -> Result<Option<PackLookup>> {
+        let gone = |lookup: &PackLookup| {
+            matches!(
+                lookup.pack_reader(self),
+                Err(GitError::IoKind {
+                    kind: std::io::ErrorKind::NotFound,
+                    ..
+                })
+            )
+        };
+        if !found.as_ref().is_some_and(gone) {
+            return Ok(found);
+        }
+        if !self.pack_dir.exists() {
+            return Ok(None);
+        }
+        // A multi-pack-index can name a pack that is gone while the list is current.
+        let Ok(registry) = self.cached_pack_registry(&self.pack_dir, false) else {
+            return Ok(found);
+        };
+        if let Some(lookup) = self.find_in_pack_registry(registry, oid)?
+            && !gone(&lookup)
+        {
+            return Ok(Some(lookup));
+        }
+        let Ok(refreshed) = self.cached_pack_registry(&self.pack_dir, true) else {
+            return Ok(found);
+        };
+        self.find_in_pack_registry(refreshed, oid)
+    }
+
     pub(crate) fn packed_object_storage_info(
         &self,
         oid: &ObjectId,
     ) -> Result<Option<ObjectStorageInfo>> {
-        let Some(pack_lookup) = self.find_pack_containing(oid)? else {
+        let Some(found) = self.find_pack_containing(oid)? else {
             return Ok(None);
         };
+        // Without another copy, the index alone still answers.
+        let pack_lookup = self
+            .recheck_pack(oid, Some(found.clone()))?
+            .unwrap_or(found);
         let index = pack_lookup.pack_index(self).ok();
         let pack = match pack_lookup.pack_reader(self) {
             Ok(pack) => Some(pack),
@@ -1729,7 +1773,8 @@ impl ObjectReader for FileObjectDatabase {
     }
 
     fn reusable_delta_base(&self, oid: &ObjectId) -> Result<Option<ObjectId>> {
-        let Some(pack_lookup) = self.find_pack_containing(oid)? else {
+        let found = self.find_pack_containing(oid)?;
+        let Some(pack_lookup) = self.recheck_pack(oid, found)? else {
             return Ok(None);
         };
         let pack = pack_lookup.pack_reader(self)?;

@@ -301,11 +301,13 @@ impl<'a> Reader<'a> {
             if let Some(object) = self.cached(store, &oid) {
                 return Ok(Start::Resolved(object));
             }
-            let location = self.copy(store, oid, lookup);
-            let Location::Copy { source, .. } = location else {
-                return Err(invariant("pack copy location"));
-            };
-            return Ok(Start::Attempt(location, Stage::Primary { source }));
+            if let Some(lookup) = db.recheck_pack(&oid, Some(lookup))? {
+                let location = self.copy(store, oid, lookup);
+                let Location::Copy { source, .. } = location else {
+                    return Err(invariant("pack copy location"));
+                };
+                return Ok(Start::Attempt(location, Stage::Primary { source }));
+            }
         }
         self.without_pack_copy(store, oid)
     }
@@ -347,7 +349,8 @@ impl<'a> Reader<'a> {
         if let Some(object) = self.cached(store, &oid) {
             return Ok(Start::Resolved(object));
         }
-        if let Some(lookup) = self.store(store).find_pack_containing(&oid)? {
+        let found = self.store(store).find_pack_containing(&oid)?;
+        if let Some(lookup) = self.store(store).recheck_pack(&oid, found)? {
             return Ok(Start::Attempt(
                 self.copy(store, oid, lookup),
                 Stage::Reselected,
