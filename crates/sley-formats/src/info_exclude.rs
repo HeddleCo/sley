@@ -47,7 +47,9 @@ pub fn add_info_exclude_line(common_dir: &Path, line: &[u8]) -> Result<()> {
         }
     }
     let mut file = options.create(!there).open(&path)?;
-    file.try_lock().map_err(Error::from)?;
+    // NFS locks a file that is open only for reading only as shared.
+    let shared = there.then(|| file.try_lock_shared());
+    (shared.unwrap_or_else(|| file.try_lock())).map_err(Error::from)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     if !holds(&bytes, line) {
@@ -58,7 +60,9 @@ pub fn add_info_exclude_line(common_dir: &Path, line: &[u8]) -> Result<()> {
         let crlf = bytes.windows(2).any(|pair| pair == b"\r\n");
         let end: &[u8] = if crlf { b"\r\n" } else { b"\n" };
         let ended = bytes.is_empty() || bytes.ends_with(b"\n");
-        let text = [if ended { b"" } else { end }, line, end].concat();
+        // Git drops a CR at the end of the file, but only one.
+        let gap = if bytes.ends_with(b"\r") { b"\n" } else { end };
+        let text = [if ended { b"" } else { gap }, line, end].concat();
         let written = file.write(&text)?;
         if written < text.len() {
             // A piece of a line is a rule too. Cut it off if it is still the end.

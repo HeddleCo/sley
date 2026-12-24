@@ -56,12 +56,14 @@ fn add_when_free(git_dir: &Path, line: &[u8]) {
 
 #[test]
 fn git_reads_the_line_and_every_earlier_one() {
-    let cases: [(&[u8], &[u8]); 7] = [
+    let cases: [(&[u8], &[u8]); 9] = [
         (b"", b".cache/\n"),
         (b"old\n", b"old\n.cache/\n"),
         (b"old", b"old\n.cache/\n"),
         (b"old\r\n", b"old\r\n.cache/\r\n"),
         (b"# text\r\nold", b"# text\r\nold\r\n.cache/\r\n"),
+        (b"# text\r\nold\r", b"# text\r\nold\r\n.cache/\r\n"),
+        (b"old\r", b"old\r\n.cache/\n"),
         (b"old\n/.cache/x\n", b"old\n/.cache/x\n.cache/\n"),
         (b"old\n#.cache/\n", b"old\n#.cache/\n.cache/\n"),
     ];
@@ -81,11 +83,10 @@ fn git_reads_the_line_and_every_earlier_one() {
         assert_eq!(fs::read(&path).expect("exclude"), after);
         assert!(has_info_exclude_line(&git_dir, LINE).expect("read"));
         let untracked = git(root, &["status", "--porcelain", "-uall"]);
-        let hides_old = before.starts_with(b"old") || before.ends_with(b"old");
-        let expected = if hides_old {
-            "?? seen\n"
-        } else {
+        let expected = if before.is_empty() {
             "?? old\n?? seen\n"
+        } else {
+            "?? seen\n"
         };
         assert_eq!(untracked, expected, "{before:?}");
 
@@ -125,6 +126,35 @@ fn a_crlf_line_is_found() {
     assert!(has_info_exclude_line(&git_dir, LINE).expect("read"));
     add_when_free(&git_dir, LINE);
     assert_eq!(fs::read(path).expect("exclude"), b"old\r\n.cache/\r\nlast");
+}
+
+/// A writer that dies right before its last LF leaves such an ending.
+#[test]
+fn a_last_line_with_only_a_cr_stays_when_another_is_added() {
+    let (_temp, git_dir) = repository();
+    let path = exclude(&git_dir, b"old\r\n.cache/\r");
+    add_when_free(&git_dir, LINE);
+    assert_eq!(fs::read(&path).expect("exclude"), b"old\r\n.cache/\r");
+    add_when_free(&git_dir, b"other/");
+    assert!(has_info_exclude_line(&git_dir, LINE).expect("read"));
+    assert_eq!(
+        fs::read(&path).expect("exclude"),
+        b"old\r\n.cache/\r\nother/\r\n"
+    );
+}
+
+#[test]
+fn callers_that_find_the_line_do_not_block_each_other() {
+    let (_temp, git_dir) = repository();
+    let path = exclude(&git_dir, b".cache/\n");
+    let other = fs::File::open(&path).expect("open");
+    other.lock_shared().expect("lock");
+    add_info_exclude_line(&git_dir, LINE).expect("the line is there");
+    assert_eq!(
+        kind(add_info_exclude_line(&git_dir, b"new/")),
+        Some(ErrorKind::WouldBlock)
+    );
+    assert_eq!(fs::read(&path).expect("exclude"), b".cache/\n");
 }
 
 #[test]
