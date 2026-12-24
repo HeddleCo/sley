@@ -10,7 +10,9 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod discovery;
+mod info_exclude;
 mod worktree_refs;
+pub use info_exclude::{add_info_exclude_line, has_info_exclude_line};
 pub use worktree_refs::{
     SharedSymrefWorktree, common_git_dir_for_git_dir, find_shared_symref,
     worktree_holding_rebase_update_ref, worktree_refs_in_use,
