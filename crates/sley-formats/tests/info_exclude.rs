@@ -89,7 +89,7 @@ fn git_reads_the_line_and_every_earlier_one() {
         };
         assert_eq!(untracked, expected, "{before:?}");
 
-        add_info_exclude_line(&git_dir, LINE).expect("add again");
+        add_when_free(&git_dir, LINE);
         assert_eq!(fs::read(&path).expect("exclude"), after);
     }
 }
@@ -123,7 +123,7 @@ fn a_crlf_line_is_found() {
     let (_temp, git_dir) = repository();
     let path = exclude(&git_dir, b"old\r\n.cache/\r\nlast");
     assert!(has_info_exclude_line(&git_dir, LINE).expect("read"));
-    add_info_exclude_line(&git_dir, LINE).expect("already there");
+    add_when_free(&git_dir, LINE);
     assert_eq!(fs::read(path).expect("exclude"), b"old\r\n.cache/\r\nlast");
 }
 
@@ -166,7 +166,7 @@ fn writers_at_the_same_time_add_each_line_once() {
 #[test]
 fn a_line_that_the_last_writer_added_is_not_added_again() {
     let (_temp, git_dir) = repository();
-    for round in 0..200 {
+    for round in 0..60 {
         let path = exclude(&git_dir, b"old\n");
         let mut holder = (fs::OpenOptions::new().append(true))
             .open(&path)
@@ -182,13 +182,48 @@ fn a_line_that_the_last_writer_added_is_not_added_again() {
             });
             refused.wait();
             // Meet the waiting writer at a different point each time.
-            for _ in 0..round * 50 {
+            for _ in 0..round * 170 {
                 std::hint::spin_loop();
             }
             holder.write_all(b".cache/\n").expect("write");
             drop(holder);
         });
         assert_eq!(fs::read(&path).expect("exclude"), b"old\n.cache/\n");
+    }
+}
+
+/// The test plays a writer whose line end didn't fit any more. Until it has cut its
+/// piece off, the file reads as if the line were there.
+#[test]
+fn a_line_that_can_still_be_cut_off_does_not_count() {
+    let (_temp, git_dir) = repository();
+    // A long file, so that the cut falls between the first look and the lock.
+    let before = b"old\n".repeat(1 << 18);
+    for round in 0..5 {
+        let path = exclude(&git_dir, &before);
+        let mut writer = (fs::OpenOptions::new().append(true))
+            .open(&path)
+            .expect("open");
+        writer.lock().expect("lock");
+        writer.write_all(LINE).expect("write");
+        assert!(has_info_exclude_line(&git_dir, LINE).expect("read"));
+        assert_eq!(
+            kind(add_info_exclude_line(&git_dir, LINE)),
+            Some(ErrorKind::WouldBlock)
+        );
+        let waiting = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                waiting.wait();
+                add_when_free(&git_dir, LINE);
+            });
+            waiting.wait();
+            std::thread::sleep(std::time::Duration::from_millis(round * 5));
+            writer.set_len(before.len() as u64).expect("cut off");
+            drop(writer);
+        });
+        let after = [&before[..], b".cache/\n"].concat();
+        assert!(fs::read(&path).expect("exclude") == after, "round {round}");
     }
 }
 
@@ -259,7 +294,7 @@ mod unix {
         fs::write(&target, ".cache/\n").expect("target");
         symlink(&target, info.join("exclude")).expect("link");
         assert!(has_info_exclude_line(&git_dir, LINE).expect("read"));
-        add_info_exclude_line(&git_dir, LINE).expect("already there");
+        add_when_free(&git_dir, LINE);
         assert_eq!(fs::read(&target).expect("target"), b".cache/\n");
     }
 
@@ -318,7 +353,7 @@ mod unix {
         let (_temp, git_dir) = repository();
         let path = exclude(&git_dir, b".cache/\n");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).expect("mode");
-        add_info_exclude_line(&git_dir, LINE).expect("already there");
+        add_when_free(&git_dir, LINE);
         assert_eq!(fs::read(&path).expect("exclude"), b".cache/\n");
     }
 }
