@@ -1,0 +1,5 @@
+# Pinned on purpose: a floating stable brings new Clippy findings into unrelated
+# pull requests. Raise the version on its own and fix the findings there.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
