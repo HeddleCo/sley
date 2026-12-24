@@ -353,7 +353,7 @@ mod unix {
             return;
         }
         // The limit is 512 bytes, so 4 bytes fit after the first text. After the
-        // second only the CR does, which would change the last rule to `old\r`.
+        // second only the CR does.
         let short = [b"#".repeat(503), b"\nold\n".to_vec()].concat();
         let crlf = [b"#".repeat(506), b"\r\nold".to_vec()].concat();
         for before in [short, crlf] {
