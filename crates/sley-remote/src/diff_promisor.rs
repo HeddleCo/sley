@@ -379,7 +379,7 @@ fn hydrate_promisor_oid_via_http(
     }
     let client = crate::new_http_client_with_config(&policy.transport, Some(config));
     let mut credentials = crate::CredentialHelperProvider::new(None);
-    let discovered = crate::http_service_advertisements(
+    let (discovered, target) = crate::http_service_advertisements_with_target(
         &client,
         &remote,
         format,
@@ -391,7 +391,7 @@ fn hydrate_promisor_oid_via_http(
         client: &client,
         git_dir,
         format,
-        remote: &remote,
+        remote: &target.remote,
         wants: vec![oid],
         haves: None,
         shallow: Vec::new(),
@@ -412,6 +412,7 @@ fn hydrate_promisor_oid_via_http(
         omit_haves: true,
     };
     let mut progress = crate::SilentProgress;
+    let mut credentials = target.credentials(&mut credentials);
     if let Some(handshake) = discovered.handshake.as_ref() {
         crate::install_fetch_pack_via_http_protocol_v2_fetch(
             policy,

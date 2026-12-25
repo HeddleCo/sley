@@ -1462,6 +1462,18 @@ pub trait HttpClient {
     /// Issue a `GET` for `url`, sending the additional `headers`.
     fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse>;
 
+    /// Issue the `GET` that starts a smart-HTTP exchange, and say where the
+    /// answer came from. Later requests go straight to that address. The default
+    /// is for clients that do not follow redirects or do not report them.
+    fn get_discovery(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpDiscovery> {
+        Ok(HttpDiscovery {
+            response: self.get(url, headers)?,
+            moved_to: None,
+            left_server: false,
+            left_https: false,
+        })
+    }
+
     /// Download a protocol-v2 packfile URI. The default is a normal streaming
     /// GET; the built-in client overrides this to use parallel byte ranges when
     /// the origin supports them.
@@ -1507,6 +1519,19 @@ pub trait HttpClient {
     fn limits(&self) -> TransportLimits {
         TransportLimits::default()
     }
+}
+
+/// The answer to [`HttpClient::get_discovery`].
+pub struct HttpDiscovery {
+    pub response: HttpResponse,
+    /// The address that answered, when a redirect led away from the requested
+    /// one.
+    pub moved_to: Option<String>,
+    /// A redirect led to another scheme, host or port. The answering server
+    /// has then not seen the login that came with the request.
+    pub left_server: bool,
+    /// A redirect led from `https` to an unencrypted address.
+    pub left_https: bool,
 }
 
 /// Explicit transport environment policy, resolved by the caller once.
@@ -1788,6 +1813,21 @@ impl HttpClient for UreqHttpClient {
         self.request_with_redirects("GET", url, headers, None)
     }
 
+    fn get_discovery(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpDiscovery> {
+        let (response, hops) = self.follow_redirects(
+            "GET",
+            RedirectHops::new(url, headers, false),
+            None,
+            self.transport_policy.from_user,
+        )?;
+        Ok(HttpDiscovery {
+            response,
+            left_server: hops.left_first_server,
+            left_https: hops.left_https,
+            moved_to: (hops.url != url).then_some(hops.url),
+        })
+    }
+
     fn get_packfile(&self, url: &str) -> Result<HttpResponse> {
         const MIN_PARALLEL_BYTES: u64 = 4 * 1024 * 1024;
         const RANGE_CONNECTIONS: u64 = 8;
@@ -1919,7 +1959,8 @@ impl HttpClient for UreqHttpClient {
                 &self.transport_policy,
                 self.protocol_config.as_ref(),
             )?;
-            return self.request_with_redirects_from_user("GET", hops, None, false);
+            let (response, hops) = self.follow_redirects("GET", hops, None, false)?;
+            return hops.answer(response);
         }
         Ok(HttpResponse {
             status: parts.status,
@@ -2003,21 +2044,23 @@ impl UreqHttpClient {
         body: Option<&[u8]>,
     ) -> Result<HttpResponse> {
         // Initial request is from_user (CURLOPT_PROTOCOLS).
-        self.request_with_redirects_from_user(
+        let (response, hops) = self.follow_redirects(
             method,
             RedirectHops::new(url, headers, body.is_some()),
             body,
             self.transport_policy.from_user,
-        )
+        )?;
+        hops.answer(response)
     }
 
-    fn request_with_redirects_from_user(
+    /// The last answer, and where the redirects led.
+    fn follow_redirects<'h>(
         &self,
         method: &str,
-        mut hops: RedirectHops<'_>,
+        mut hops: RedirectHops<'h>,
         body: Option<&[u8]>,
         initial_from_user: bool,
-    ) -> Result<HttpResponse> {
+    ) -> Result<(HttpResponse, RedirectHops<'h>)> {
         const MAX_REDIRECTS: usize = 20;
         let mut method = method.to_string();
         let mut body = body.map(|b| b.to_vec());
@@ -2077,23 +2120,14 @@ impl UreqHttpClient {
                 from_user = false;
                 continue;
             }
-            // Reporting this as an ordinary 401 would make the caller discard a
-            // saved login that this server never saw.
-            if parts.status == 401 && hops.withheld {
-                return Err(http_url_error(format!(
-                    "HTTP request to {} was redirected to {}, which asks for a login; the \
-                     login for the first server was not sent there. If you trust the new server, \
-                     use its address instead",
-                    hops.first_url, hops.url
-                )));
-            }
-            return Ok(HttpResponse {
+            let response = HttpResponse {
                 status: parts.status,
                 content_type: parts.content_type,
                 content_length: parts.content_length,
                 content_range: parts.content_range,
                 body: parts.body,
-            });
+            };
+            return Ok((response, hops));
         }
         Err(http_url_error(format!(
             "HTTP request to {} failed: too many redirects",
@@ -2167,6 +2201,8 @@ struct RedirectHops<'a> {
     left_first_server: bool,
     /// Something that may be a login was held back.
     withheld: bool,
+    /// A redirect led from `https` to another scheme.
+    left_https: bool,
 }
 
 #[cfg(feature = "http-client")]
@@ -2179,14 +2215,15 @@ impl<'a> RedirectHops<'a> {
             has_body,
             left_first_server: false,
             withheld: false,
+            left_https: false,
         }
     }
 
     /// Move on to `next`. A request with a body stops when that is another
     /// server, whatever the redirect says about repeating the body.
     fn follow(&mut self, next: String) -> Result<()> {
-        let origin = HttpOrigin::parse(&next);
-        if origin.is_none() || origin != HttpOrigin::parse(&self.url) {
+        let (from, to) = (HttpOrigin::parse(&self.url), HttpOrigin::parse(&next));
+        if to.is_none() || to != from {
             if self.has_body {
                 return Err(http_url_error(format!(
                     "HTTP request to {} was redirected to another server, {next}; the request \
@@ -2195,6 +2232,8 @@ impl<'a> RedirectHops<'a> {
                 )));
             }
             self.left_first_server = true;
+            self.left_https |= from.is_some_and(|origin| origin.scheme == "https")
+                && to.is_none_or(|origin| origin.scheme != "https");
             let before = self.headers.len();
             self.headers.retain(|(name, _)| describes_request(name));
             self.withheld |= self.headers.len() < before
@@ -2209,6 +2248,23 @@ impl<'a> RedirectHops<'a> {
             next
         };
         Ok(())
+    }
+}
+
+#[cfg(feature = "http-client")]
+impl RedirectHops<'_> {
+    /// `response` as the answer to the first request. Passing on a 401 here
+    /// would make the caller discard a saved login that this server never saw.
+    fn answer(self, response: HttpResponse) -> Result<HttpResponse> {
+        if response.status == 401 && self.withheld {
+            return Err(http_url_error(format!(
+                "HTTP request to {} was redirected to {}, which asks for a login; the login for \
+                 the first server was not sent there. If you trust the new server, use its \
+                 address instead",
+                self.first_url, self.url
+            )));
+        }
+        Ok(response)
     }
 }
 

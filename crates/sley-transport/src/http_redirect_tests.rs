@@ -431,7 +431,10 @@ fn another_scheme_gets_only_harmless_headers() {
         _ => reply(200, ""),
     });
 
-    for (start, target) in [(plain.url("/start"), &secure), (secure_start, &plain)] {
+    for (start, target, down) in [
+        (plain.url("/start"), &secure, false),
+        (secure_start, &plain, true),
+    ] {
         let response = client.get(&start, &all_headers());
         assert_eq!(response.expect("redirected GET").status, 200);
         let requests = target.requests();
@@ -440,6 +443,45 @@ fn another_scheme_gets_only_harmless_headers() {
             .find(|request| request.starts_with("get /end "))
             .expect("the redirect was followed");
         assert_only_harmless(end);
+        let discovery = client.get_discovery(&start, &[]).expect("discovery");
+        assert_eq!(discovery.left_https, down, "{start}");
+    }
+}
+
+#[test]
+fn discovery_says_where_the_answer_came_from() {
+    let (mut first, mut second) = (Server::bind(), Server::bind());
+    let (there, end) = (second.url("/there"), second.url("/end"));
+    first.start(None, move |path| match path {
+        "/away" => redirect(301, &there),
+        "/same" => redirect(301, "/end"),
+        _ => reply(200, ""),
+    });
+    second.start(None, |path| match path {
+        "/there" => redirect(301, "/end"),
+        _ => reply(401, ""),
+    });
+    let client = UreqHttpClient::new();
+    let ask = |path: &str| {
+        client
+            .get_discovery(&first.url(path), &all_headers())
+            .expect("discovery")
+    };
+
+    let plain = ask("/end");
+    assert_eq!((plain.moved_to, plain.left_server), (None, false));
+    let same = ask("/same");
+    assert_eq!(
+        (same.moved_to, same.left_server),
+        (Some(first.url("/end")), false)
+    );
+    // Here a 401 is an answer: the caller can ask for a login of that server.
+    let away = ask("/away");
+    assert_eq!(away.response.status, 401);
+    assert_eq!((away.moved_to, away.left_server), (Some(end), true));
+    assert!(!away.left_https);
+    for request in second.requests() {
+        assert_only_harmless(&request);
     }
 }
 

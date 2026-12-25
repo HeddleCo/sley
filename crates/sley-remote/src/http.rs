@@ -45,8 +45,8 @@ use sley_protocol::{
     write_upload_pack_negotiation_request, write_upload_pack_request,
 };
 use sley_transport::{
-    GitProtocolHeader, HttpClient, HttpResponse, RemoteTransport, RemoteUrl,
-    ServiceDiscoveryPayload, ServiceDiscoveryResponse, encode_git_protocol_header,
+    GitCredential, GitProtocolHeader, HttpClient, HttpDiscovery, HttpResponse, RemoteTransport,
+    RemoteUrl, ServiceDiscoveryPayload, ServiceDiscoveryResponse, encode_git_protocol_header,
     git_credential_basic_authorization, http_smart_info_refs_url, http_smart_rpc_url,
     parse_remote_url, read_service_discovery_response,
 };
@@ -309,6 +309,107 @@ pub struct HttpServiceAdvertisements {
     pub handshake: Option<TransportHandshake>,
 }
 
+/// Where the requests after service discovery go. As in Git, only discovery
+/// follows a redirect to another address; everything later goes there directly.
+/// The remote saved in the repository does not change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpTarget {
+    pub remote: RemoteUrl,
+    moved: bool,
+    /// A redirect led from `https` to `http`, where a login could be read on
+    /// the way. Stays set when a later one leads back to `https`: whoever sits
+    /// on the unencrypted part chooses where that goes.
+    login_refused: bool,
+}
+
+impl HttpTarget {
+    fn new(remote: &RemoteUrl) -> Self {
+        Self {
+            remote: remote.clone(),
+            moved: false,
+            login_refused: false,
+        }
+    }
+
+    /// The target after the discovery request to `asked` was answered.
+    fn after(self, asked: &str, answer: &HttpDiscovery) -> Result<Self> {
+        let Some(moved_to) = &answer.moved_to else {
+            return Ok(self);
+        };
+        // The new address must name the same file of a repository, or there is
+        // no telling where that repository is.
+        let base = asked
+            .rfind("/info/refs?")
+            .and_then(|tail| moved_to.strip_suffix(&asked[tail..]))
+            .ok_or_else(|| {
+                GitError::Command(format!(
+                    "unable to update url base from redirection: asked for {}, redirected to {}",
+                    sley_core::redact_url_for_display(asked),
+                    sley_core::redact_url_for_display(moved_to)
+                ))
+            })?;
+        let mut remote = parse_remote_url(base)?;
+        if !answer.left_server {
+            remote.user = self.remote.user;
+            remote.password = self.remote.password;
+        }
+        Ok(Self {
+            login_refused: self.login_refused || answer.left_https,
+            remote,
+            moved: true,
+        })
+    }
+
+    /// Tell the person where a redirect led, in Git's words.
+    pub fn warn_if_moved(&self) -> Result<()> {
+        if self.moved {
+            let url = http_smart_info_refs_url(&self.remote, GitService::UploadPack)?;
+            let base = url.split("info/refs?").next().unwrap_or(&url);
+            sley_core::diagnostic!(Stderr, true, "warning: redirecting to {base}");
+        }
+        Ok(())
+    }
+
+    /// `credentials`, unless a login must not be sent to this target.
+    pub fn credentials<'a>(
+        &self,
+        credentials: &'a mut dyn CredentialProvider,
+    ) -> HttpTargetCredentials<'a> {
+        HttpTargetCredentials {
+            inner: credentials,
+            refused: self.login_refused,
+        }
+    }
+}
+
+/// The logins that may be used for an [`HttpTarget`].
+pub struct HttpTargetCredentials<'a> {
+    inner: &'a mut dyn CredentialProvider,
+    refused: bool,
+}
+
+impl CredentialProvider for HttpTargetCredentials<'_> {
+    fn fill(&mut self, request: GitCredential) -> Result<Option<GitCredential>> {
+        if self.refused {
+            return Err(GitError::Command(format!(
+                "{}://{} asks for a login, but an https address redirected there over \
+                 unencrypted http; no login was sent",
+                request.protocol.as_deref().unwrap_or("http"),
+                request.host.as_deref().unwrap_or("the new server")
+            )));
+        }
+        self.inner.fill(request)
+    }
+
+    fn approve(&mut self, credential: &GitCredential) -> Result<()> {
+        self.inner.approve(credential)
+    }
+
+    fn reject(&mut self, credential: &GitCredential) -> Result<()> {
+        self.inner.reject(credential)
+    }
+}
+
 /// Upload-pack discovery for a repository whose object format is not known yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpUploadPackDiscovery {
@@ -551,6 +652,9 @@ fn http_protocol_v2_ls_refs_advertisements<C: HttpClient + ?Sized>(
 
 /// Fetch and parse the ref advertisements for `service` from the smart-HTTP
 /// info/refs endpoint, authenticating and validating status + content type.
+///
+/// Requests that follow need [`http_service_advertisements_with_target`]: when
+/// the repository has moved to another server, they stop at the old address.
 pub fn http_service_advertisements<C: HttpClient + ?Sized>(
     client: &C,
     remote: &RemoteUrl,
@@ -559,6 +663,19 @@ pub fn http_service_advertisements<C: HttpClient + ?Sized>(
     credentials: &mut dyn CredentialProvider,
     config: Option<&GitConfig>,
 ) -> Result<HttpServiceAdvertisements> {
+    http_service_advertisements_with_target(client, remote, format, service, credentials, config)
+        .map(|(discovered, _)| discovered)
+}
+
+/// [`http_service_advertisements`], and where the requests that follow go.
+pub fn http_service_advertisements_with_target<C: HttpClient + ?Sized>(
+    client: &C,
+    remote: &RemoteUrl,
+    format: ObjectFormat,
+    service: GitService,
+    credentials: &mut dyn CredentialProvider,
+    config: Option<&GitConfig>,
+) -> Result<(HttpServiceAdvertisements, HttpTarget)> {
     http_service_advertisements_with_expected_format(
         client,
         remote,
@@ -576,18 +693,24 @@ fn http_service_advertisements_with_expected_format<C: HttpClient + ?Sized>(
     service: GitService,
     credentials: &mut dyn CredentialProvider,
     config: Option<&GitConfig>,
-) -> Result<HttpServiceAdvertisements> {
+) -> Result<(HttpServiceAdvertisements, HttpTarget)> {
     // Git's smart-HTTP packet stream is owned by the logical remote-curl
     // helper, whose packet trace identity is `git` even though Sley performs
     // the same operation in-process. Keep this observable boundary without
     // spawning `git-remote-http(s)` or consulting an installed Git.
     let _packet_trace_identity = sley_protocol::scoped_packet_trace_identity("git");
     let git_protocol = http_git_protocol_header_value_for_service(config, service)?;
-    let url = http_smart_info_refs_url(remote, service)?;
-    let mut response = http_send_with_auth(remote, credentials, |auth| {
-        client.get(&url, &http_request_headers(auth, git_protocol.as_deref()))
-    })?;
-    http_check_status(&response, &url)?;
+    let (mut response, target) = http_discover(
+        client,
+        remote,
+        service,
+        credentials,
+        git_protocol.as_deref(),
+    )?;
+    http_check_status(
+        &response,
+        &http_smart_info_refs_url(&target.remote, service)?,
+    )?;
     http_validate_content_type(&response, &smart_http_advertisement_content_type(service)?)?;
     // The advertisement ceiling follows the same config the protocol version
     // does, so an operator who has to raise it does not also have to rebuild.
@@ -607,26 +730,83 @@ fn http_service_advertisements_with_expected_format<C: HttpClient + ?Sized>(
         )));
     }
     match discovery.payload {
-        ServiceDiscoveryPayload::AdvertisedRefs(set) => Ok(HttpServiceAdvertisements {
-            set,
-            handshake: None,
-        }),
+        ServiceDiscoveryPayload::AdvertisedRefs(set) => Ok((
+            HttpServiceAdvertisements {
+                set,
+                handshake: None,
+            },
+            target,
+        )),
         ServiceDiscoveryPayload::ProtocolV2(handshake) => {
             let set = http_protocol_v2_ls_refs_advertisements(
                 client,
-                remote,
+                &target.remote,
                 object_format,
                 service,
                 handshake.clone(),
-                credentials,
+                &mut target.credentials(credentials),
                 git_protocol.as_deref(),
             )?;
-            Ok(HttpServiceAdvertisements {
+            let discovered = HttpServiceAdvertisements {
                 set,
                 handshake: Some(handshake),
-            })
+            };
+            Ok((discovered, target))
         }
     }
+}
+
+/// Send the first request of a smart-HTTP exchange, following redirects.
+///
+/// A login is only ever asked for, sent to, and saved or discarded for the
+/// server that answers. When a redirect leads to another server, that one is
+/// asked again with a login of its own.
+fn http_discover<C: HttpClient + ?Sized>(
+    client: &C,
+    remote: &RemoteUrl,
+    service: GitService,
+    credentials: &mut dyn CredentialProvider,
+    git_protocol: Option<&str>,
+) -> Result<(HttpResponse, HttpTarget)> {
+    // As many times as Git does.
+    const MAX_ATTEMPTS: usize = 3;
+    let mut target = HttpTarget::new(remote);
+    let mut header = http_url_credential(remote)
+        .map(|credential| git_credential_basic_authorization(&credential))
+        .transpose()?
+        .flatten();
+    let mut sent = None;
+    for _ in 0..MAX_ATTEMPTS {
+        let url = http_smart_info_refs_url(&target.remote, service)?;
+        let answer =
+            client.get_discovery(&url, &http_request_headers(header.as_deref(), git_protocol))?;
+        target = target.after(&url, &answer)?;
+        // Only the server that saw a login can say whether it is right.
+        let judged: Option<GitCredential> = sent.take().filter(|_| !answer.left_server);
+        if answer.response.status != 401 {
+            if let Some(credential) = judged {
+                credentials.approve(&credential)?;
+            }
+            return Ok((answer.response, target));
+        }
+        if let Some(credential) = judged {
+            credentials.reject(&credential)?;
+            return Ok((answer.response, target));
+        }
+        let request = credential_request_for_url(&target.remote);
+        let Some(filled) = target.credentials(credentials).fill(request)? else {
+            return Ok((answer.response, target));
+        };
+        header = git_credential_basic_authorization(&filled)?;
+        if header.is_none() {
+            return Ok((answer.response, target));
+        }
+        sent = Some(filled);
+    }
+    Err(GitError::Command(format!(
+        "authentication failed: {} keeps redirecting to other servers",
+        sley_core::redact_url_for_display(&http_smart_info_refs_url(remote, service)?)
+    )))
 }
 
 fn service_discovery_object_format(discovery: &ServiceDiscoveryResponse) -> Result<ObjectFormat> {
@@ -645,13 +825,26 @@ fn service_discovery_object_format(discovery: &ServiceDiscoveryResponse) -> Resu
 }
 
 /// Discover upload-pack capabilities and object format before creating a clone.
+///
+/// Requests that follow need [`http_discover_upload_pack_with_target`].
 pub fn http_discover_upload_pack<C: HttpClient + ?Sized>(
     client: &C,
     remote: &RemoteUrl,
     credentials: &mut dyn CredentialProvider,
     config: Option<&GitConfig>,
 ) -> Result<HttpUploadPackDiscovery> {
-    let advertisements = http_service_advertisements_with_expected_format(
+    http_discover_upload_pack_with_target(client, remote, credentials, config)
+        .map(|(discovered, _)| discovered)
+}
+
+/// [`http_discover_upload_pack`], and where the requests that follow go.
+pub fn http_discover_upload_pack_with_target<C: HttpClient + ?Sized>(
+    client: &C,
+    remote: &RemoteUrl,
+    credentials: &mut dyn CredentialProvider,
+    config: Option<&GitConfig>,
+) -> Result<(HttpUploadPackDiscovery, HttpTarget)> {
+    let (advertisements, target) = http_service_advertisements_with_expected_format(
         client,
         remote,
         None,
@@ -662,11 +855,12 @@ pub fn http_discover_upload_pack<C: HttpClient + ?Sized>(
     let features =
         http_upload_pack_features(&advertisements.set.refs, advertisements.handshake.as_ref())?;
     let object_format = features.object_format.unwrap_or(ObjectFormat::Sha1);
-    Ok(HttpUploadPackDiscovery {
+    let discovered = HttpUploadPackDiscovery {
         advertisements,
         features,
         object_format,
-    })
+    };
+    Ok((discovered, target))
 }
 
 /// Read a smart-HTTP service-discovery response under an explicit ceiling.
@@ -728,7 +922,7 @@ pub fn http_upload_pack_advertisements<C: HttpClient + ?Sized>(
     credentials: &mut dyn CredentialProvider,
     config: Option<&GitConfig>,
 ) -> Result<(Vec<RefAdvertisement>, UploadPackFeatures)> {
-    let discovered = http_service_advertisements(
+    let (discovered, target) = http_service_advertisements_with_target(
         client,
         remote,
         format,
@@ -736,6 +930,7 @@ pub fn http_upload_pack_advertisements<C: HttpClient + ?Sized>(
         credentials,
         config,
     )?;
+    target.warn_if_moved()?;
     let features = http_upload_pack_features(&discovered.set.refs, discovered.handshake.as_ref())?;
     Ok((discovered.set.refs, features))
 }
@@ -1080,7 +1275,9 @@ pub fn negotiate_only_http<C: HttpClient + ?Sized>(
     credentials: &mut dyn CredentialProvider,
     config: Option<&GitConfig>,
 ) -> Result<Vec<ObjectId>> {
-    let discovery = http_discover_upload_pack(client, remote, credentials, config)?;
+    let (discovery, target) =
+        http_discover_upload_pack_with_target(client, remote, credentials, config)?;
+    target.warn_if_moved()?;
     let Some(handshake) = discovery.advertisements.handshake.as_ref() else {
         sley_core::diagnostic!(
             Stderr,
@@ -1143,11 +1340,11 @@ pub fn negotiate_only_http<C: HttpClient + ?Sized>(
     let git_protocol = http_git_protocol_header_value(config)?;
     let mut response = http_protocol_v2_fetch_post(
         client,
-        remote,
+        &target.remote,
         format,
         handshake,
         fetch,
-        credentials,
+        &mut target.credentials(credentials),
         HttpRpcOptions {
             git_protocol: git_protocol.as_deref(),
             post_buffer: 1_048_576,
@@ -2923,6 +3120,9 @@ mod tests {
             delayed_rounds.len()
         );
     }
+
+    #[path = "redirect_tests.rs"]
+    mod redirect_tests;
 
     #[cfg(unix)]
     #[path = "thin_pack_tests.rs"]
