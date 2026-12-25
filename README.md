@@ -1,5 +1,17 @@
 # sley
 
+> **0.14.3:** sley no longer sends your login to a different server when it's
+> redirected. Please update. In your `Cargo.toml`, keeping the features you use:
+>
+> ```toml
+> sley = { version = "=0.14.3", default-features = false, features = ["remote"] }
+> ```
+>
+> If you use your own `HttpClient`, updating isn't enough: your client must not
+> send logins on to another server. If you built sley from this repository,
+> fetch it and build it again.
+> [Release notes](docs/SLEY_0.14.3_RELEASE_NOTES.md)
+
 An embeddable Rust Git-equivalent library with a Git-compatible CLI and an
 upstream conformance harness.
 
@@ -129,9 +141,9 @@ Hosted imports with a caller-supplied HTTP client (for example, a Reqwest
 adapter) need only:
 
 ```toml
-sley = { version = "=0.14.2", default-features = false, features = ["remote"] }
+sley = { version = "=0.14.3", default-features = false, features = ["remote"] }
 # Or use the orchestration crate directly:
-sley-remote = { version = "=0.14.2", default-features = false, features = ["http"] }
+sley-remote = { version = "=0.14.3", default-features = false, features = ["http"] }
 ```
 
 Implement `sley::remote::HttpClient` and pass `Some(&client)` to
