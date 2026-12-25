@@ -396,10 +396,25 @@ pub fn redact_url_for_display(url: &str) -> String {
         out.push_str(&rest[..scheme_start]);
 
         let authority_start = scheme_end + 3;
-        let authority_end = rest[authority_start..]
-            .find(|ch: char| ['/', '?', '#', ' ', '\t', '\r', '\n'].contains(&ch))
-            .map(|idx| authority_start + idx)
-            .unwrap_or(rest.len());
+        let end_from = |from: usize| {
+            rest[from..]
+                .find(['/', '?', '#', ' ', '\t', '\r', '\n'])
+                .map_or(rest.len(), |idx| from + idx)
+        };
+        let mut authority_end = end_from(authority_start);
+        // A space or a slash in a password ends the authority too early. What
+        // follows the colon is then neither a port nor the end of an IPv6 host.
+        let authority = &rest[authority_start..authority_end];
+        if !authority.contains('@')
+            && let Some((_, tail)) = authority.rsplit_once(':')
+            && !tail.is_empty()
+            && !tail.ends_with(']')
+            && !tail.bytes().all(|byte| byte.is_ascii_digit())
+            && let Some(line) = rest[authority_end..].split(['\r', '\n']).next()
+            && let Some(at) = line.split("://").next().and_then(|text| text.find('@'))
+        {
+            authority_end = end_from(authority_end + at);
+        }
         let authority = &rest[authority_start..authority_end];
         if let Some(at) = authority.rfind('@') {
             out.push_str(&rest[scheme_start..authority_start]);
@@ -2843,6 +2858,29 @@ mod tests {
             redact_url_for_display("https://user:pass@host/repo.git"),
             "https://<redacted>@host/repo.git"
         );
+    }
+
+    #[test]
+    fn redact_url_for_display_strips_a_password_that_breaks_the_address() {
+        for url in [
+            "https://user:pa ss@host/repo.git",
+            "https://user:pa/ss@host/repo.git",
+        ] {
+            let shown = redact_url_for_display(&format!("request to {url} failed"));
+            assert!(
+                shown.starts_with("request to https://<redacted>@"),
+                "{shown}"
+            );
+            assert!(shown.ends_with("host/repo.git failed"), "{shown}");
+            assert!(!shown.contains("user") && !shown.contains("pa"), "{shown}");
+        }
+        for text in [
+            "https://host:8443/@scope/package",
+            "https://[::1]/a@b",
+            "https://host/a:b@c",
+        ] {
+            assert_eq!(redact_url_for_display(text), text);
+        }
     }
 
     #[test]

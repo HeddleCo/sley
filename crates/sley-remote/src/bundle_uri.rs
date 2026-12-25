@@ -351,7 +351,8 @@ pub fn prefetch_advertised_bundle_uris_with_client(
                 sley_core::diagnostic!(
                     Stderr,
                     true,
-                    "warning: failed to download bundle from URI '{uri}'"
+                    "warning: failed to download bundle from URI '{}'",
+                    sley_core::redact_url_for_display(uri)
                 );
             }
         }
@@ -493,10 +494,15 @@ fn unique_bundle_temp_path() -> PathBuf {
 ///
 /// The response is streamed to disk so large bundles are never buffered in
 /// memory. A partial destination is removed on every error.
-fn download_http_bundle_uri(client: &dyn HttpClient, uri: &str, dest: &Path) -> Result<()> {
+pub(crate) fn download_http_bundle_uri(
+    client: &dyn HttpClient,
+    uri: &str,
+    dest: &Path,
+) -> Result<()> {
     if uri.contains(' ') || uri.contains('\n') {
         return Err(GitError::InvalidFormat(format!(
-            "bundle-uri: URI is malformed: '{uri}'"
+            "bundle-uri: URI is malformed: '{}'",
+            sley_core::redact_url_for_display(uri)
         )));
     }
     let dest_display = dest.to_string_lossy();

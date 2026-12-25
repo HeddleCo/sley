@@ -270,12 +270,14 @@ pub fn http_check_status(response: &HttpResponse, url: &str) -> Result<()> {
         Ok(())
     } else if response.status == 401 {
         Err(GitError::Command(format!(
-            "authentication failed for {url}"
+            "authentication failed for {}",
+            sley_core::redact_url_for_display(url)
         )))
     } else {
         Err(GitError::Command(format!(
-            "unexpected HTTP status {} for {url}",
-            response.status
+            "unexpected HTTP status {} for {}",
+            response.status,
+            sley_core::redact_url_for_display(url)
         )))
     }
 }
