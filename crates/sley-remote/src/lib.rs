@@ -106,7 +106,7 @@ pub use http::{
 pub use http::{HttpOperationBatch, new_http_client, new_http_client_with_config};
 #[cfg(feature = "default-http-client")]
 pub use sley_transport::UreqHttpClient;
-pub use sley_transport::{HttpClient, HttpResponse};
+pub use sley_transport::{HttpClient, HttpDiscovery, HttpResponse};
 
 mod ssh;
 pub use ssh::{

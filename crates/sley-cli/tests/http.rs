@@ -1253,6 +1253,13 @@ fn moved_repository_clones_fetches_and_pushes_without_the_old_login() {
         assert_eq!(warnings(&run(sley(), &clone, &["fetch", "origin"])), 1);
         assert_eq!(warnings(&run(sley(), &clone, &["fetch", "-q"])), 0);
         assert_eq!(warnings(&run(sley(), &root, &["ls-remote", &url])), 1);
+        // A bare clone may use a login, so its second discovery starts at the
+        // given address again and sees for itself where the redirects lead.
+        let seen = || old_requests.lock().expect("request log lock").len();
+        let before = seen();
+        let bare_clone = ["clone", "--bare", &url, "bare"];
+        assert_eq!(warnings(&run(sley(), &root, &bare_clone)), 1);
+        assert_eq!(seen() - before, 2);
         let push = [
             "push",
             "origin",

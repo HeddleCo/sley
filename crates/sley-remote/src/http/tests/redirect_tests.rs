@@ -267,6 +267,69 @@ fn servers_that_send_each_other_the_request_do_not_go_on_forever() {
     assert!(!helper.0.iter().any(|note| note.starts_with("reject")));
 }
 
+/// Nobody there to give a login.
+struct Nobody;
+
+impl CredentialProvider for Nobody {
+    fn fill(&mut self, _request: GitCredential) -> Result<Option<GitCredential>> {
+        Err(GitError::Command("unable to get password from user".into()))
+    }
+
+    fn approve(&mut self, _credential: &GitCredential) -> Result<()> {
+        Ok(())
+    }
+
+    fn reject(&mut self, _credential: &GitCredential) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_redirected_401_says_that_the_login_was_held_back() {
+    let ask = |remote: &str, credentials: &mut dyn CredentialProvider| {
+        let script = Script::new(&[moved(401, NEW)]);
+        http_service_advertisements(
+            &script,
+            &parse_remote_url(remote).expect("remote"),
+            ObjectFormat::Sha1,
+            GitService::UploadPack,
+            credentials,
+            None,
+        )
+        .expect_err("a 401")
+        .to_string()
+    };
+    for credentials in [
+        &mut crate::NoCredentials as &mut dyn CredentialProvider,
+        &mut Nobody,
+    ] {
+        let error = ask("http://made:up@old.test/repo.git", credentials);
+        assert!(error.contains("was not sent there"), "{error}");
+        assert!(error.contains("https://new.test/moved.git"), "{error}");
+        assert!(!error.contains("made:up"), "{error}");
+        // Nothing was held back here.
+        let error = ask("http://old.test/repo.git", credentials);
+        assert!(!error.contains("was not sent there"), "{error}");
+    }
+}
+
+#[test]
+fn an_unencrypted_step_counts_when_the_redirects_end_where_they_began() {
+    let there_and_back = |status| {
+        Script::new(&[Answer {
+            left_https: true,
+            ..answer(status)
+        }])
+    };
+    let mut helper = Helper::default();
+    let remote = "https://old.test/repo.git";
+
+    let (_, target) = discover(&there_and_back(200), remote, &mut helper).expect("discovery");
+    assert!(target.refuse_unencrypted_push().is_err());
+    assert!(discover(&there_and_back(401), remote, &mut helper).is_err());
+    assert_eq!(helper.0, Vec::<String>::new());
+}
+
 /// A server that has moved: only its discovery answers, and names the new one.
 struct Moved(GitHttpBackendClient);
 
@@ -454,5 +517,6 @@ fn a_push_never_goes_from_https_down_to_http() {
 
     let stopped = observe(true).expect("the push must stop");
     assert!(stopped.contains("http://new.test"), "{stopped}");
+    assert!(stopped.contains("nothing was pushed"), "{stopped}");
     assert_eq!(observe(false), None);
 }

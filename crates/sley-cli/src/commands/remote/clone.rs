@@ -2076,10 +2076,11 @@ fn clone_network_repository(
         )));
     }
 
-    let mut remote = parse_remote_url(&ls_remote_resolved_url(
+    let given = parse_remote_url(&ls_remote_resolved_url(
         options.context,
         options.repository,
     )?)?;
+    let mut remote = given.clone();
     let transport_config = transport_policy_config_for_clone(options.context.cwd())?;
     if matches!(transport, CloneNetworkTransport::Ssh) {
         trace_configured_local_protocol_version(Some(&transport_config));
@@ -2101,7 +2102,9 @@ fn clone_network_repository(
                 target.warn_if_moved()?;
             }
             // The clone goes straight to where the redirect led. The address
-            // saved for the remote stays the one the person gave.
+            // saved for the remote stays the one the person gave. Only for
+            // requests without a login: this address doesn't say whether a
+            // redirect led to it over unencrypted http.
             remote = target.remote;
             NetworkCloneDiscovery {
                 advertisements: discovered.advertisements.set.refs,
@@ -2174,13 +2177,8 @@ fn clone_network_repository(
                 options.destination_display.display()
             );
         }
-        return clone_bare_network_repository(
-            &options,
-            transport,
-            remote,
-            format,
-            &checkout_branch,
-        );
+        // This fetch may use a login, so it follows the redirect itself.
+        return clone_bare_network_repository(&options, transport, given, format, &checkout_branch);
     }
 
     if !options.quiet {

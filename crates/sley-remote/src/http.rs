@@ -314,6 +314,9 @@ pub struct HttpServiceAdvertisements {
 /// The remote saved in the repository does not change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpTarget {
+    /// The address for the requests that follow. Send logins only through
+    /// [`HttpTarget::credentials`]. Don't start a new fetch or push from this
+    /// address: it doesn't say whether a redirect led to it over `http`.
     pub remote: RemoteUrl,
     moved: bool,
     /// A redirect led from `https` to `http`, where a login or source code
@@ -332,7 +335,9 @@ impl HttpTarget {
     }
 
     /// The target after the discovery request to `asked` was answered.
-    fn after(self, asked: &str, answer: &HttpDiscovery) -> Result<Self> {
+    fn after(mut self, asked: &str, answer: &HttpDiscovery) -> Result<Self> {
+        // Also when the redirects end at the address that was asked.
+        self.unencrypted |= answer.left_https;
         let Some(moved_to) = &answer.moved_to else {
             return Ok(self);
         };
@@ -354,7 +359,7 @@ impl HttpTarget {
             remote.password = self.remote.password;
         }
         Ok(Self {
-            unencrypted: self.unencrypted || answer.left_https,
+            unencrypted: self.unencrypted,
             remote,
             moved: true,
         })
@@ -377,7 +382,7 @@ impl HttpTarget {
             let new = crate::credentials::credential_request_for_url(&self.remote);
             return Err(GitError::Command(format!(
                 "push stopped: the https address of the remote redirects over unencrypted http \
-                 to {}://{}; nothing was sent there",
+                 to {}://{}; nothing was pushed",
                 new.protocol.unwrap_or_default(),
                 new.host.unwrap_or_default()
             )));
@@ -791,11 +796,13 @@ fn http_discover<C: HttpClient + ?Sized>(
         .transpose()?
         .flatten();
     let mut sent = None;
+    let mut held_back = false;
     for _ in 0..MAX_ATTEMPTS {
         let url = http_smart_info_refs_url(&target.remote, service)?;
         let answer =
             client.get_discovery(&url, &http_request_headers(header.as_deref(), git_protocol))?;
         target = target.after(&url, &answer)?;
+        held_back |= header.is_some() && answer.left_server;
         // Only the server that saw a login can say whether it is right.
         let judged: Option<GitCredential> = sent.take().filter(|_| !answer.left_server);
         if answer.response.status != 401 {
@@ -809,18 +816,54 @@ fn http_discover<C: HttpClient + ?Sized>(
             return Ok((answer.response, target));
         }
         let request = credential_request_for_url(&target.remote);
-        let Some(filled) = target.credentials(credentials).fill(request)? else {
-            return Ok((answer.response, target));
+        let filled = match target.credentials(credentials).fill(request) {
+            // Nobody gave a login. "Unable to get password" alone would not
+            // tell the person what became of the one they have.
+            Err(GitError::Command(reason)) if held_back && !target.unencrypted => {
+                return Err(login_held_back(remote, &target, service, &reason)?);
+            }
+            filled => filled?,
         };
-        header = git_credential_basic_authorization(&filled)?;
+        header = match &filled {
+            Some(filled) => git_credential_basic_authorization(filled)?,
+            None => None,
+        };
         if header.is_none() {
+            if held_back {
+                return Err(login_held_back(
+                    remote,
+                    &target,
+                    service,
+                    "no login for it",
+                )?);
+            }
             return Ok((answer.response, target));
         }
-        sent = Some(filled);
+        sent = filled;
     }
     Err(GitError::Command(format!(
         "authentication failed: {} keeps redirecting to other servers",
         sley_core::redact_url_for_display(&http_smart_info_refs_url(remote, service)?)
+    )))
+}
+
+/// The error when a login was kept from a new server that wants one.
+fn login_held_back(
+    remote: &RemoteUrl,
+    target: &HttpTarget,
+    service: GitService,
+    reason: &str,
+) -> Result<GitError> {
+    let shown = |remote: &RemoteUrl| -> Result<String> {
+        let url = http_smart_info_refs_url(remote, service)?;
+        Ok(sley_core::redact_url_for_display(&url))
+    };
+    Ok(GitError::Command(format!(
+        "HTTP request to {} was redirected to {}, which asks for a login ({reason}); the login \
+         for the first server was not sent there. If you trust the new server, use its address \
+         instead",
+        shown(remote)?,
+        shown(&target.remote)?
     )))
 }
 
