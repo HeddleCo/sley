@@ -396,7 +396,7 @@ fn errors_do_not_print_a_login_from_an_address() {
 
     for text in texts {
         assert!(!text.contains("up-secret"), "{text}");
-        assert!(text.starts_with("HTTP request to "), "{text}");
+        assert!(text.starts_with("io error: HTTP request to "), "{text}");
     }
 }
 
