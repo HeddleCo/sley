@@ -457,7 +457,7 @@ fn hydrate_oids_via_http(
     }
     let client = sley_transport::UreqHttpClient::new();
     let mut credentials = sley_remote::CredentialHelperProvider::new(None);
-    let discovered = sley_remote::http_service_advertisements(
+    let (discovered, target) = sley_remote::http_service_advertisements_with_target(
         &client,
         &remote,
         format,
@@ -469,7 +469,7 @@ fn hydrate_oids_via_http(
         client: &client,
         git_dir,
         format,
-        remote: &remote,
+        remote: &target.remote,
         wants: wants.to_vec(),
         haves: None,
         shallow: Vec::new(),
@@ -488,6 +488,7 @@ fn hydrate_oids_via_http(
         omit_haves: true,
     };
     let mut progress = sley_remote::SilentProgress;
+    let mut credentials = target.credentials(&mut credentials);
     if let Some(handshake) = discovered.handshake.as_ref() {
         sley_remote::install_fetch_pack_via_http_protocol_v2_fetch(
             policy,

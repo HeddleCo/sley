@@ -1462,6 +1462,18 @@ pub trait HttpClient {
     /// Issue a `GET` for `url`, sending the additional `headers`.
     fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse>;
 
+    /// Issue the `GET` that starts a smart-HTTP exchange, and say where the
+    /// answer came from. Later requests go straight to that address. The default
+    /// is for clients that do not follow redirects or do not report them.
+    fn get_discovery(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpDiscovery> {
+        Ok(HttpDiscovery {
+            response: self.get(url, headers)?,
+            moved_to: None,
+            left_server: false,
+            left_https: false,
+        })
+    }
+
     /// Download a protocol-v2 packfile URI. The default is a normal streaming
     /// GET; the built-in client overrides this to use parallel byte ranges when
     /// the origin supports them.
@@ -1507,6 +1519,19 @@ pub trait HttpClient {
     fn limits(&self) -> TransportLimits {
         TransportLimits::default()
     }
+}
+
+/// The answer to [`HttpClient::get_discovery`].
+pub struct HttpDiscovery {
+    pub response: HttpResponse,
+    /// The address that answered, when a redirect led away from the requested
+    /// one.
+    pub moved_to: Option<String>,
+    /// A redirect led to another scheme, host or port. The answering server
+    /// has then not seen the login that came with the request.
+    pub left_server: bool,
+    /// A redirect led from `https` to an unencrypted address.
+    pub left_https: bool,
 }
 
 /// Explicit transport environment policy, resolved by the caller once.
@@ -1788,6 +1813,21 @@ impl HttpClient for UreqHttpClient {
         self.request_with_redirects("GET", url, headers, None)
     }
 
+    fn get_discovery(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpDiscovery> {
+        let (response, hops) = self.follow_redirects(
+            "GET",
+            RedirectHops::new(url, headers, false),
+            None,
+            self.transport_policy.from_user,
+        )?;
+        Ok(HttpDiscovery {
+            response,
+            left_server: hops.left_first_server,
+            left_https: hops.left_https,
+            moved_to: (hops.url != url).then_some(hops.url),
+        })
+    }
+
     fn get_packfile(&self, url: &str) -> Result<HttpResponse> {
         const MIN_PARALLEL_BYTES: u64 = 4 * 1024 * 1024;
         const RANGE_CONNECTIONS: u64 = 8;
@@ -1836,9 +1876,10 @@ impl HttpClient for UreqHttpClient {
             handles
                 .into_iter()
                 .map(|handle| {
-                    handle.join().map_err(|_| GitError::IoKind {
-                        kind: std::io::ErrorKind::Other,
-                        message: format!("HTTP range request to {url} failed: worker panicked"),
+                    handle.join().map_err(|_| {
+                        http_url_error(format!(
+                            "HTTP range request to {url} failed: worker panicked"
+                        ))
                     })?
                 })
                 .collect::<Result<Vec<_>>>()
@@ -1880,6 +1921,7 @@ impl HttpClient for UreqHttpClient {
     ) -> Result<HttpResponse> {
         // Streaming posts cannot rewind for multi-hop redirect body replay;
         // follow redirects only after the first response (body already sent).
+        let mut hops = RedirectHops::new(url, headers, true);
         trace_curl_request("POST", url, headers, true);
         let mut request = self.agent.post(url).header("Content-Type", content_type);
         for (name, value) in headers {
@@ -1900,15 +1942,25 @@ impl HttpClient for UreqHttpClient {
         let parts = http_response_parts_from_ureq(response);
         if (300..400).contains(&parts.status) {
             let next = resolve_redirect_url(url, parts.location.as_deref())?;
+            hops.follow(next)?;
+            // The buffered POST repeats its body here; a stream is used up.
+            if !matches!(parts.status, 302 | 303) {
+                return Err(http_url_error(format!(
+                    "HTTP request to {url} was redirected to {}; the request body was sent as a \
+                     stream and can't be sent again. Use the new address instead",
+                    hops.url
+                )));
+            }
             // Subsequent hops are GETs without a body (body already consumed)
             // and are not from-user (CURLOPT_REDIR_PROTOCOLS).
             check_http_layer_scheme_allowed(
-                &next,
+                &hops.url,
                 false,
                 &self.transport_policy,
                 self.protocol_config.as_ref(),
             )?;
-            return self.request_with_redirects_from_user("GET", &next, headers, None, false);
+            let (response, hops) = self.follow_redirects("GET", hops, None, false)?;
+            return hops.answer(response);
         }
         Ok(HttpResponse {
             status: parts.status,
@@ -1943,24 +1995,18 @@ fn download_packfile_range(
     let range = format!("bytes={start}-{end}");
     let mut response = client.get(url, &[("Range", &range)])?;
     if response.status != 206 {
-        return Err(GitError::IoKind {
-            kind: std::io::ErrorKind::Other,
-            message: format!(
-                "HTTP range request to {url} returned status {}",
-                response.status
-            ),
-        });
+        return Err(http_url_error(format!(
+            "HTTP range request to {url} returned status {}",
+            response.status
+        )));
     }
     let expected = end - start + 1;
     let mut file = tempfile::tempfile()?;
     let written = std::io::copy(&mut response.body.by_ref().take(expected + 1), &mut file)?;
     if written != expected {
-        return Err(GitError::IoKind {
-            kind: std::io::ErrorKind::Other,
-            message: format!(
-                "HTTP range request to {url} returned {written} bytes, expected {expected}"
-            ),
-        });
+        return Err(http_url_error(format!(
+            "HTTP range request to {url} returned {written} bytes, expected {expected}"
+        )));
     }
     file.seek(SeekFrom::Start(0))?;
     Ok((index, file))
@@ -1998,25 +2044,24 @@ impl UreqHttpClient {
         body: Option<&[u8]>,
     ) -> Result<HttpResponse> {
         // Initial request is from_user (CURLOPT_PROTOCOLS).
-        self.request_with_redirects_from_user(
+        let (response, hops) = self.follow_redirects(
             method,
-            url,
-            headers,
+            RedirectHops::new(url, headers, body.is_some()),
             body,
             self.transport_policy.from_user,
-        )
+        )?;
+        hops.answer(response)
     }
 
-    fn request_with_redirects_from_user(
+    /// The last answer, and where the redirects led.
+    fn follow_redirects<'h>(
         &self,
         method: &str,
-        url: &str,
-        headers: &[(&str, &str)],
+        mut hops: RedirectHops<'h>,
         body: Option<&[u8]>,
         initial_from_user: bool,
-    ) -> Result<HttpResponse> {
+    ) -> Result<(HttpResponse, RedirectHops<'h>)> {
         const MAX_REDIRECTS: usize = 20;
-        let mut current = url.to_string();
         let mut method = method.to_string();
         let mut body = body.map(|b| b.to_vec());
         // Initial request: from_user=true (CURLOPT_PROTOCOLS). Redirect hops:
@@ -2025,17 +2070,17 @@ impl UreqHttpClient {
         let mut from_user = initial_from_user;
         for _ in 0..=MAX_REDIRECTS {
             check_http_layer_scheme_allowed(
-                &current,
+                &hops.url,
                 from_user,
                 &self.transport_policy,
                 self.protocol_config.as_ref(),
             )?;
             let chunked = false;
-            trace_curl_request(&method, &current, headers, chunked);
+            trace_curl_request(&method, &hops.url, &hops.headers, chunked);
             let response = match method.as_str() {
                 "GET" => {
-                    let mut request = self.agent.get(&current);
-                    for (name, value) in headers {
+                    let mut request = self.agent.get(&hops.url);
+                    for (name, value) in &hops.headers {
                         // Content-Type on GET is harmless but skip if present.
                         if name.eq_ignore_ascii_case("Content-Type") {
                             continue;
@@ -2044,51 +2089,195 @@ impl UreqHttpClient {
                     }
                     request
                         .call()
-                        .map_err(|err| http_transport_error(&current, &err))?
+                        .map_err(|err| http_transport_error(&hops.url, &err))?
                 }
                 "POST" => {
-                    let mut request = self.agent.post(&current);
-                    for (name, value) in headers {
+                    let mut request = self.agent.post(&hops.url);
+                    for (name, value) in &hops.headers {
                         request = request.header(*name, *value);
                     }
                     let payload = body.as_deref().unwrap_or(b"");
                     request
                         .send(payload)
-                        .map_err(|err| http_transport_error(&current, &err))?
+                        .map_err(|err| http_transport_error(&hops.url, &err))?
                 }
                 other => {
-                    return Err(GitError::IoKind {
-                        kind: std::io::ErrorKind::Other,
-                        message: format!(
-                            "HTTP request to {current} failed: unsupported method {other}"
-                        ),
-                    });
+                    return Err(http_url_error(format!(
+                        "HTTP request to {} failed: unsupported method {other}",
+                        hops.url
+                    )));
                 }
             };
             let parts = http_response_parts_from_ureq(response);
             if (300..400).contains(&parts.status) {
-                let next = resolve_redirect_url(&current, parts.location.as_deref())?;
+                let next = resolve_redirect_url(&hops.url, parts.location.as_deref())?;
+                hops.follow(next)?;
                 // 303 and (for POST) 302 become GET without body, matching curl.
                 if method == "POST" && (parts.status == 302 || parts.status == 303) {
                     method = "GET".to_string();
                     body = None;
                 }
-                current = next;
                 from_user = false;
                 continue;
             }
-            return Ok(HttpResponse {
+            let response = HttpResponse {
                 status: parts.status,
                 content_type: parts.content_type,
                 content_length: parts.content_length,
                 content_range: parts.content_range,
                 body: parts.body,
-            });
+            };
+            return Ok((response, hops));
         }
-        Err(GitError::IoKind {
-            kind: std::io::ErrorKind::Other,
-            message: format!("HTTP request to {url} failed: too many redirects"),
+        Err(http_url_error(format!(
+            "HTTP request to {} failed: too many redirects",
+            hops.first_url
+        )))
+    }
+}
+
+/// Request headers that may follow a redirect to another server. They describe
+/// the request and say nothing about who sends it. Every other header may hold
+/// a login or a token, whatever its name, and stays with the first server.
+#[cfg(feature = "http-client")]
+const CROSS_SERVER_HEADERS: [&str; 8] = [
+    "Accept",
+    "Accept-Encoding",
+    "Accept-Language",
+    "Content-Encoding",
+    "Content-Type",
+    "Git-Protocol",
+    "Range",
+    "User-Agent",
+];
+
+#[cfg(feature = "http-client")]
+fn describes_request(name: &str) -> bool {
+    CROSS_SERVER_HEADERS
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+}
+
+/// The scheme, host and port that decide whether two URLs name the same server.
+#[cfg(feature = "http-client")]
+#[derive(PartialEq, Eq)]
+struct HttpOrigin {
+    scheme: String,
+    host: String,
+    port: Option<u16>,
+}
+
+#[cfg(feature = "http-client")]
+impl HttpOrigin {
+    /// Parsed by the same parser that ureq dials with, so both always agree on
+    /// the host. `None` when the URL is not one ureq could dial.
+    fn parse(url: &str) -> Option<Self> {
+        let uri = url.parse::<ureq::http::Uri>().ok()?;
+        let scheme = uri.scheme_str()?.to_ascii_lowercase();
+        let port = uri.port_u16().or(match scheme.as_str() {
+            "http" => Some(80),
+            "https" => Some(443),
+            _ => None,
+        });
+        Some(Self {
+            host: uri.host()?.to_ascii_lowercase(),
+            scheme,
+            port,
         })
+    }
+}
+
+/// Where a redirected request goes next, and what it may still carry.
+#[cfg(feature = "http-client")]
+struct RedirectHops<'a> {
+    first_url: String,
+    url: String,
+    headers: Vec<(&'a str, &'a str)>,
+    /// The first request had a body. A redirect within the server may turn it
+    /// into a GET; its answer must still not come from another server.
+    has_body: bool,
+    /// The request has left the first server. Never reset: a redirect back
+    /// comes from another server and must not bring the login into play again.
+    left_first_server: bool,
+    /// Something that may be a login was held back.
+    withheld: bool,
+    /// A redirect led from `https` to another scheme.
+    left_https: bool,
+}
+
+#[cfg(feature = "http-client")]
+impl<'a> RedirectHops<'a> {
+    fn new(url: &str, headers: &[(&'a str, &'a str)], has_body: bool) -> Self {
+        Self {
+            first_url: url.to_string(),
+            url: url.to_string(),
+            headers: headers.to_vec(),
+            has_body,
+            left_first_server: false,
+            withheld: false,
+            left_https: false,
+        }
+    }
+
+    /// Move on to `next`. A request with a body stops when that is another
+    /// server, whatever the redirect says about repeating the body.
+    fn follow(&mut self, next: String) -> Result<()> {
+        let (from, to) = (HttpOrigin::parse(&self.url), HttpOrigin::parse(&next));
+        if to.is_none() || to != from {
+            if self.has_body {
+                return Err(http_url_error(format!(
+                    "HTTP request to {} was redirected to another server, {next}; the request \
+                     body was not sent there. If you trust the new server, use its address instead",
+                    self.url
+                )));
+            }
+            self.left_first_server = true;
+            self.left_https |= from.is_some_and(|origin| origin.scheme == "https")
+                && to.is_none_or(|origin| origin.scheme != "https");
+            let before = self.headers.len();
+            self.headers.retain(|(name, _)| describes_request(name));
+            self.withheld |= self.headers.len() < before
+                || [&self.first_url, &self.url]
+                    .into_iter()
+                    .any(|url| without_userinfo(url) != *url);
+        }
+        // ureq turns a login inside a URL into an Authorization header.
+        self.url = if self.left_first_server {
+            without_userinfo(&next)
+        } else {
+            next
+        };
+        Ok(())
+    }
+}
+
+#[cfg(feature = "http-client")]
+impl RedirectHops<'_> {
+    /// `response` as the answer to the first request. Passing on a 401 here
+    /// would make the caller discard a saved login that this server never saw.
+    fn answer(self, response: HttpResponse) -> Result<HttpResponse> {
+        if response.status == 401 && self.withheld {
+            return Err(http_url_error(format!(
+                "HTTP request to {} was redirected to {}, which asks for a login; the login for \
+                 the first server was not sent there. If you trust the new server, use its \
+                 address instead",
+                self.first_url, self.url
+            )));
+        }
+        Ok(response)
+    }
+}
+
+/// `url` without the `user:password@` part of its authority.
+#[cfg(feature = "http-client")]
+fn without_userinfo(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    match rest[..authority_end].rfind('@') {
+        Some(at) => format!("{scheme}://{}", &rest[at + 1..]),
+        None => url.to_string(),
     }
 }
 
@@ -2141,16 +2330,22 @@ fn http_response_parts_from_ureq(response: ureq::http::Response<ureq::Body>) -> 
 #[cfg(feature = "http-client")]
 fn resolve_redirect_url(current: &str, location: Option<&str>) -> Result<String> {
     let Some(location) = location.filter(|value| !value.is_empty()) else {
-        return Err(GitError::IoKind {
-            kind: std::io::ErrorKind::Other,
-            message: format!("HTTP request to {current} failed: redirect with no Location"),
-        });
+        return Err(http_url_error(format!(
+            "HTTP request to {current} failed: redirect with no Location"
+        )));
     };
-    if location.contains("://") {
+    // A "://" in the query of a relative redirect does not make it absolute.
+    if location
+        .split_once("://")
+        .is_some_and(|(scheme, _)| !scheme.contains(['/', '?', '#']))
+    {
         return Ok(location.to_string());
     }
     // Relative redirect: join against the current URL's origin + directory.
     if let Some(scheme_end) = current.find("://") {
+        if location.starts_with("//") {
+            return Ok(format!("{}:{location}", &current[..scheme_end]));
+        }
         let after_scheme = &current[scheme_end + 3..];
         if location.starts_with('/') {
             let host_end = after_scheme.find('/').unwrap_or(after_scheme.len());
@@ -2274,8 +2469,8 @@ fn parse_http_protocol_allow(value: &str) -> Option<HttpProtocolAllow> {
 /// Emit the stable request-side portion of Git's curl trace for Sley's native
 /// HTTP client. The transfer remains in-process; this preserves the public
 /// `GIT_TRACE_CURL` observability surface without manufacturing a helper
-/// process. Response payloads and authorization values are intentionally not
-/// logged.
+/// process. Response payloads are not logged, and headers that may hold a login
+/// are named without their value.
 #[cfg(feature = "http-client")]
 fn trace_curl_request(method: &str, url: &str, headers: &[(&str, &str)], chunked: bool) {
     let Some(mut sink) = curl_trace_sink() else {
@@ -2291,9 +2486,11 @@ fn curl_request_trace(method: &str, url: &str, headers: &[(&str, &str)], chunked
     let display_url = sley_core::redact_url_for_display(url);
     let mut rendered = format!("=> Send header: {method} {display_url}\n");
     for (name, value) in headers {
-        if name.eq_ignore_ascii_case("authorization") {
-            continue;
-        }
+        let value = if describes_request(name) {
+            value
+        } else {
+            "<redacted>"
+        };
         rendered.push_str(&format!("=> Send header: {name}: {value}\n"));
     }
     if chunked {
@@ -2349,9 +2546,15 @@ fn curl_trace_enabled() -> bool {
 /// including the offending `url` in the message.
 #[cfg(feature = "http-client")]
 fn http_transport_error(url: &str, err: &ureq::Error) -> GitError {
+    http_url_error(format!("HTTP request to {url} failed: {err}"))
+}
+
+/// An error whose text names a URL, without any login inside that URL.
+#[cfg(feature = "http-client")]
+fn http_url_error(message: String) -> GitError {
     GitError::IoKind {
         kind: std::io::ErrorKind::Other,
-        message: format!("HTTP request to {url} failed: {err}"),
+        message: sley_core::redact_url_for_display(&message),
     }
 }
 
@@ -3569,13 +3772,24 @@ mod tests {
             &[
                 ("Git-Protocol", "version=2"),
                 ("Authorization", "Basic c2VjcmV0"),
+                ("Cookie", "secret"),
+                ("Proxy-Authorization", "Basic c2VjcmV0"),
+                ("X-Company-Gate", "secret"),
             ],
             true,
         );
         assert!(trace.contains("Send header: POST https://<redacted>@example.test/"));
         assert!(trace.contains("Send header: Git-Protocol: version=2"));
         assert!(trace.contains("Send header: Transfer-Encoding: chunked"));
-        assert!(!trace.contains("Authorization"));
+        for name in [
+            "Authorization",
+            "Cookie",
+            "Proxy-Authorization",
+            "X-Company-Gate",
+        ] {
+            assert!(trace.contains(&format!("Send header: {name}: <redacted>\n")));
+        }
+        assert!(!trace.contains("c2VjcmV0"));
         assert!(!trace.contains("secret"));
     }
 
@@ -3592,6 +3806,9 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, feature = "http-client"))]
+mod http_redirect_tests;
 
 #[cfg(all(test, feature = "http-client"))]
 mod http_timeout_tests {

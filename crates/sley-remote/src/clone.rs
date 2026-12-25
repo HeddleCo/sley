@@ -799,7 +799,7 @@ fn fetch_http_partial_clone_checkout_blobs(
             default_client.as_ref()
         }
     };
-    let discovered = crate::http::http_service_advertisements(
+    let (discovered, target) = crate::http::http_service_advertisements_with_target(
         client,
         remote,
         request.format,
@@ -815,7 +815,7 @@ fn fetch_http_partial_clone_checkout_blobs(
         client,
         git_dir,
         format: request.format,
-        remote,
+        remote: &target.remote,
         wants,
         haves: None,
         shallow: Vec::new(),
@@ -838,12 +838,13 @@ fn fetch_http_partial_clone_checkout_blobs(
     // install path does not surface transfer progress), so a silent sink is
     // sufficient here.
     let mut progress = crate::SilentProgress;
+    let mut credentials = target.credentials(credentials);
     if let Some(handshake) = discovered.handshake.as_ref() {
         crate::http::install_fetch_pack_via_http_protocol_v2_fetch(
             &request.options.policy,
             pack_request,
             handshake,
-            credentials,
+            &mut credentials,
             &mut progress,
             cancel,
         )?;
@@ -851,7 +852,7 @@ fn fetch_http_partial_clone_checkout_blobs(
         crate::http::install_fetch_pack_via_http_upload_pack(
             &request.options.policy,
             pack_request,
-            credentials,
+            &mut credentials,
             &mut progress,
             cancel,
         )?;

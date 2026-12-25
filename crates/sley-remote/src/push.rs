@@ -54,6 +54,8 @@ use sley_protocol::{
 #[cfg(feature = "http")]
 use sley_protocol::read_to_end_bounded;
 
+#[cfg(feature = "http")]
+use crate::http::{HttpServiceAdvertisements, HttpTarget};
 use crate::pack::push_pack_roots;
 #[cfg(feature = "http")]
 use crate::pack::write_receive_pack_body_with_cancel;
@@ -472,6 +474,7 @@ pub struct HttpReceivePackObservationRequest<'a> {
 #[cfg(feature = "http")]
 pub struct HttpReceivePackObservation<'client> {
     remote_url: RemoteUrl,
+    target: HttpTarget,
     format: ObjectFormat,
     features: ReceivePackFeatures,
     refs: Vec<RefAdvertisement>,
@@ -534,7 +537,7 @@ enum PushExecution {
     #[cfg(feature = "http")]
     Http {
         http_batch: Option<Box<dyn HttpClient + Send + Sync>>,
-        remote_url: RemoteUrl,
+        target: HttpTarget,
         features: ReceivePackFeatures,
         advertisements: Vec<RefAdvertisement>,
         pack_objects: Vec<ObjectId>,
@@ -633,28 +636,28 @@ pub fn observe_http_receive_pack<'client>(
         &request.policy.transport,
     )
     .map_err(crate::protocol::transport_policy_git_error)?;
-    let (discovered, http_client) = match http_client {
+    let ((discovered, target), http_client) = match http_client {
         Some(client) => (
-            crate::http::http_service_advertisements(
+            discover_for_push(
                 client,
                 request.remote_url,
                 request.format,
-                GitService::ReceivePack,
                 credentials,
-                Some(request.config),
+                request.config,
+                true,
             )?,
             HttpObservationClient::Borrowed(client),
         ),
         None => {
             let batch =
                 crate::http::default_http_client(&request.policy.transport, Some(request.config))?;
-            let discovered = crate::http::http_service_advertisements(
+            let discovered = discover_for_push(
                 batch.as_ref(),
                 request.remote_url,
                 request.format,
-                GitService::ReceivePack,
                 credentials,
-                Some(request.config),
+                request.config,
+                true,
             )?;
             (discovered, HttpObservationClient::Owned(batch))
         }
@@ -663,6 +666,7 @@ pub fn observe_http_receive_pack<'client>(
     verify_remote_object_format(&features, request.format)?;
     Ok(HttpReceivePackObservation {
         remote_url: request.remote_url.clone(),
+        target,
         format: request.format,
         features,
         refs: discovered.set.refs,
@@ -710,8 +714,12 @@ where
     if commands.is_empty() {
         return Ok(PushOutcome::default());
     }
+    if !request.plan.options.quiet {
+        observation.target.warn_if_moved()?;
+    }
     let HttpReceivePackObservation {
-        remote_url,
+        remote_url: _,
+        target,
         format: _,
         features,
         refs,
@@ -728,7 +736,7 @@ where
         services.cancel,
         client,
         commands,
-        remote_url,
+        target,
         features,
         refs,
         request.plan.pack_objects.clone(),
@@ -887,15 +895,15 @@ fn plan_push_actions_impl(
     match request.destination {
         #[cfg(feature = "http")]
         PushDestination::Http(remote_url) => {
-            let (discovered, http_batch) = match http_client {
+            let ((discovered, target), http_batch) = match http_client {
                 Some(client) => (
-                    crate::http::http_service_advertisements(
+                    discover_for_push(
                         client,
                         remote_url,
                         request.format,
-                        GitService::ReceivePack,
                         services.credentials,
-                        Some(request.config),
+                        request.config,
+                        request.plan.options.quiet,
                     )?,
                     None,
                 ),
@@ -904,13 +912,13 @@ fn plan_push_actions_impl(
                         &request.plan.options.policy.transport,
                         Some(request.config),
                     )?;
-                    let discovered = crate::http::http_service_advertisements(
+                    let discovered = discover_for_push(
                         batch.as_ref(),
                         remote_url,
                         request.format,
-                        GitService::ReceivePack,
                         services.credentials,
-                        Some(request.config),
+                        request.config,
+                        request.plan.options.quiet,
                     )?;
                     (discovered, Some(batch))
                 }
@@ -930,7 +938,7 @@ fn plan_push_actions_impl(
             } else {
                 PushExecution::Http {
                     http_batch,
-                    remote_url: remote_url.clone(),
+                    target,
                     features,
                     advertisements: advertisement_set.refs,
                     pack_objects: request.plan.pack_objects.clone(),
@@ -1075,7 +1083,7 @@ fn execute_push_plan_impl(
         #[cfg(feature = "http")]
         PushExecution::Http {
             http_batch,
-            remote_url,
+            target,
             features,
             advertisements,
             pack_objects,
@@ -1102,7 +1110,7 @@ fn execute_push_plan_impl(
                 ctx.cancel,
                 client,
                 plan.commands,
-                remote_url,
+                target,
                 features,
                 advertisements,
                 pack_objects,
@@ -1201,13 +1209,13 @@ fn plan_push_http(request: PushHttpRequest<'_>) -> Result<PushPlan> {
         credentials,
     } = request;
     let http_batch = crate::http::default_http_client(&options.policy.transport, Some(config))?;
-    let discovered = crate::http::http_service_advertisements(
+    let (discovered, target) = discover_for_push(
         http_batch.as_ref(),
         remote_url,
         format,
-        GitService::ReceivePack,
         credentials,
-        Some(config),
+        config,
+        options.quiet,
     )?;
     let advertisement_set = discovered.set;
     let features = advertised_receive_pack_features(&advertisement_set.refs)?;
@@ -1261,7 +1269,7 @@ fn plan_push_http(request: PushHttpRequest<'_>) -> Result<PushPlan> {
     } else {
         PushExecution::Http {
             http_batch: Some(http_batch),
-            remote_url: remote_url.clone(),
+            target,
             features,
             advertisements: advertisement_set.refs,
             pack_objects: Vec::new(),
@@ -1272,6 +1280,32 @@ fn plan_push_http(request: PushHttpRequest<'_>) -> Result<PushPlan> {
         preflight_rejections,
         execution,
     })
+}
+
+/// The service discovery of a push. A push follows a redirect like a fetch, but
+/// never from `https` down to `http`.
+#[cfg(feature = "http")]
+fn discover_for_push<C: HttpClient + ?Sized>(
+    client: &C,
+    remote_url: &RemoteUrl,
+    format: ObjectFormat,
+    credentials: &mut dyn CredentialProvider,
+    config: &GitConfig,
+    quiet: bool,
+) -> Result<(HttpServiceAdvertisements, HttpTarget)> {
+    let (discovered, target) = crate::http::http_service_advertisements_with_target(
+        client,
+        remote_url,
+        format,
+        GitService::ReceivePack,
+        credentials,
+        Some(config),
+    )?;
+    target.refuse_unencrypted_push()?;
+    if !quiet {
+        target.warn_if_moved()?;
+    }
+    Ok((discovered, target))
 }
 
 #[cfg(feature = "http")]
@@ -1286,7 +1320,7 @@ fn execute_push_http<R>(
     cancel: CancelFlag<'_>,
     client: &dyn HttpClient,
     commands: Vec<ReceivePackCommand>,
-    remote_url: RemoteUrl,
+    target: HttpTarget,
     features: ReceivePackFeatures,
     advertisements: Vec<RefAdvertisement>,
     pack_objects: Vec<ObjectId>,
@@ -1311,25 +1345,27 @@ where
         ),
         thin: options.thin.wants_thin(),
     };
-    let url = http_smart_rpc_url(&remote_url, GitService::ReceivePack)?;
+    let url = http_smart_rpc_url(&target.remote, GitService::ReceivePack)?;
     let content_type = smart_http_rpc_request_content_type(GitService::ReceivePack)?;
     let post_buffer = http_post_buffer(config);
     let git_protocol = crate::http::http_git_protocol_header_value_for_service(
         Some(config),
         GitService::ReceivePack,
     )?;
-    let mut response = crate::http::http_send_with_auth(&remote_url, credentials, |auth| {
-        let headers = crate::http::http_request_headers(auth, git_protocol.as_deref());
-        send_receive_pack_body(
-            client,
-            &url,
-            &content_type,
-            &headers,
-            &pack_request,
-            post_buffer,
-            cancel,
-        )
-    })?;
+    let mut credentials = target.credentials(credentials);
+    let mut response =
+        crate::http::http_send_with_auth(&target.remote, &mut credentials, |auth| {
+            let headers = crate::http::http_request_headers(auth, git_protocol.as_deref());
+            send_receive_pack_body(
+                client,
+                &url,
+                &content_type,
+                &headers,
+                &pack_request,
+                post_buffer,
+                cancel,
+            )
+        })?;
     crate::http::http_check_status(&response, &url)?;
     crate::http::http_validate_content_type(
         &response,

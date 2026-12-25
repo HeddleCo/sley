@@ -86,11 +86,13 @@ pub use http_backend::{
 mod http;
 #[cfg(feature = "http")]
 pub use http::{
-    HttpFetchPackRequest, HttpServiceAdvertisements, HttpUploadPackDiscovery,
-    NegotiatedPackResponse, http_advertised_refs, http_advertised_refs_with_limits,
-    http_authorization_headers, http_check_status, http_discover_upload_pack,
+    HttpFetchPackRequest, HttpServiceAdvertisements, HttpTarget, HttpTargetCredentials,
+    HttpUploadPackDiscovery, NegotiatedPackResponse, http_advertised_refs,
+    http_advertised_refs_with_limits, http_authorization_headers, http_check_status,
+    http_discover_upload_pack, http_discover_upload_pack_with_target,
     http_protocol_v2_fetch_response, http_send_with_auth, http_service_advertisements,
-    http_upload_pack_advertisements, http_upload_pack_features, http_validate_content_type,
+    http_service_advertisements_with_target, http_upload_pack_advertisements,
+    http_upload_pack_features, http_validate_content_type,
     install_fetch_pack_via_http_protocol_v2_fetch,
     install_fetch_pack_via_http_protocol_v2_fetch_with_want_refs,
     install_fetch_pack_via_http_upload_pack, negotiate_fetch_pack_via_http_protocol_v2,
@@ -104,7 +106,7 @@ pub use http::{
 pub use http::{HttpOperationBatch, new_http_client, new_http_client_with_config};
 #[cfg(feature = "default-http-client")]
 pub use sley_transport::UreqHttpClient;
-pub use sley_transport::{HttpClient, HttpResponse};
+pub use sley_transport::{HttpClient, HttpDiscovery, HttpResponse};
 
 mod ssh;
 pub use ssh::{

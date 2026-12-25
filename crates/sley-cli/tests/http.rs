@@ -1189,3 +1189,103 @@ fn clone_http_shallow_matches_upstream() {
     };
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A server that answers every request with a redirect to the same path on
+/// `target`, and keeps the head of each request.
+fn redirecting_server(target: String) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind redirecting server");
+    let port = listener.local_addr().expect("redirecting address").port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&requests);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut head = String::new();
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            while !head.ends_with("\r\n\r\n") && reader.read_line(&mut head).unwrap_or(0) > 0 {}
+            let path = head.split(' ').nth(1).unwrap_or("/").to_string();
+            log.lock().expect("request log lock").push(head);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 301 Moved\r\nLocation: {target}{path}\r\nContent-Length: 0\r\n\
+                 Connection: close\r\n\r\n"
+            );
+        }
+    });
+    (format!("127.0.0.1:{port}"), requests)
+}
+
+/// A repository that moved to another server keeps working: only the first
+/// request goes to the old address, and its login never reaches the new one.
+#[test]
+fn moved_repository_clones_fetches_and_pushes_without_the_old_login() {
+    let Some(http_backend) = git_http_backend() else {
+        return;
+    };
+    let root = unique_temp_dir("http-moved");
+    let project_root = root.join("srv");
+    std::fs::create_dir_all(&project_root).expect("create project root");
+    {
+        let bare = create_upstream_repo(&project_root);
+        run_success(
+            sley_testkit::oracle_git(),
+            &bare,
+            &["config", "http.receivepack", "true"],
+        );
+        let server = HttpBackendServer::start(&project_root, &http_backend);
+        let (old, old_requests) = redirecting_server(server.url(""));
+        let url = format!("http://made:up@{old}/repo.git");
+        let warning = format!("warning: redirecting to {}/", server.url("/repo.git"));
+        let warnings = |output: &Output| {
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stderr)
+                .matches(&warning)
+                .count()
+        };
+
+        assert_eq!(warnings(&run(sley(), &root, &["clone", &url, "clone"])), 1);
+        let clone = root.join("clone");
+        let new_head = add_upstream_commit(&project_root, &bare);
+        assert_eq!(warnings(&run(sley(), &clone, &["fetch", "origin"])), 1);
+        assert_eq!(warnings(&run(sley(), &clone, &["fetch", "-q"])), 0);
+        assert_eq!(warnings(&run(sley(), &root, &["ls-remote", &url])), 1);
+        // A bare clone may use a login, so its second discovery starts at the
+        // given address again and sees for itself where the redirects lead.
+        let seen = || old_requests.lock().expect("request log lock").len();
+        let before = seen();
+        let bare_clone = ["clone", "--bare", &url, "bare"];
+        assert_eq!(warnings(&run(sley(), &root, &bare_clone)), 1);
+        assert_eq!(seen() - before, 2);
+        let push = [
+            "push",
+            "origin",
+            "refs/remotes/origin/main:refs/heads/pushed",
+        ];
+        assert_eq!(warnings(&run(sley(), &clone, &push)), 1);
+
+        let git =
+            |args: &[&str]| trimmed_utf8(run_success(sley_testkit::oracle_git(), &clone, args));
+        assert_eq!(git(&["rev-parse", "refs/remotes/origin/main"]), new_head);
+        assert_eq!(git(&["config", "remote.origin.url"]), url);
+        assert_eq!(
+            trimmed_utf8(run_success(
+                sley_testkit::oracle_git(),
+                &bare,
+                &["rev-parse", "refs/heads/pushed"],
+            )),
+            new_head
+        );
+        for head in old_requests.lock().expect("request log lock").iter() {
+            assert!(head.starts_with("GET /repo.git/info/refs?"), "{head}");
+            assert!(head.to_ascii_lowercase().contains("authorization: basic "));
+        }
+        for request in server.requests() {
+            assert!(!request.has_header("Authorization"), "{request:?}");
+        }
+    };
+    let _ = std::fs::remove_dir_all(&root);
+}

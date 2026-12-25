@@ -538,7 +538,7 @@ fn fetch_impl(
                 }
             };
             let git_protocol = crate::http::http_git_protocol_header_value(Some(request.config))?;
-            let discovered = crate::http::http_service_advertisements(
+            let (discovered, target) = crate::http::http_service_advertisements_with_target(
                 client,
                 remote,
                 request.format,
@@ -546,6 +546,9 @@ fn fetch_impl(
                 services.credentials,
                 Some(request.config),
             )?;
+            if !options.quiet {
+                target.warn_if_moved()?;
+            }
             let advertisements = discovered.set.refs;
             let features = crate::http::http_upload_pack_features(
                 &advertisements,
@@ -632,7 +635,7 @@ fn fetch_impl(
                 client,
                 git_dir: transfer_git_dir,
                 format: request.format,
-                remote,
+                remote: &target.remote,
                 wants,
                 haves: pack_haves,
                 shallow: existing_shallow,
@@ -650,6 +653,7 @@ fn fetch_impl(
                 post_buffer: crate::http::http_post_buffer(Some(request.config)),
                 omit_haves: false,
             };
+            let mut credentials = target.credentials(services.credentials);
             let shallow_info = if discovered.set.protocol == ProtocolVersion::V2 {
                 let handshake = discovered.handshake.as_ref().ok_or_else(|| {
                     GitError::InvalidFormat(
@@ -665,7 +669,7 @@ fn fetch_impl(
                         pack_request,
                         want_refs,
                         handshake,
-                        services.credentials,
+                        &mut credentials,
                         ctx.progress,
                         ctx.cancel,
                     )?;
@@ -682,7 +686,7 @@ fn fetch_impl(
                 crate::http::install_fetch_pack_via_http_upload_pack(
                     &request.options.policy,
                     pack_request,
-                    services.credentials,
+                    &mut credentials,
                     ctx.progress,
                     ctx.cancel,
                 )?
