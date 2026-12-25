@@ -322,12 +322,9 @@ has no live Rust caller or workflow/gate invocation remaining:
 The historical architecture audit, July reviews, and completed/pre-alpha plans
 retain old names as records of their revisions; the audit points here for the
 implemented migration. The old capability file link is pinned to the audited
-revision. `scripts/split_remote_cmds.py` is an uninvoked historical extraction
-script whose input `remote_cmds.rs` no longer exists; its embedded old exit name
-is not a live generator/build path. It is retained within the task's restriction
-on editing orchestration scripts. The live parity checklist and API doc links
-were updated. No floor, prerequisite, selection, comparison rule, or test was
-removed to accommodate these deletions.
+revision. The live parity checklist and API doc links were updated. No floor,
+prerequisite, selection, comparison rule, or test was removed to accommodate
+these deletions.
 
 The [finished verification record](program/SLEY_0.10_VERIFICATION.md) includes
 the full workspace run, negative isolation controls, exact namespace/Unicode
