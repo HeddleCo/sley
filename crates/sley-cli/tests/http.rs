@@ -1218,7 +1218,7 @@ fn redirecting_server(target: String) -> (String, Arc<Mutex<Vec<String>>>) {
 /// A repository that moved to another server keeps working: only the first
 /// request goes to the old address, and its login never reaches the new one.
 #[test]
-fn moved_repository_clones_and_fetches_without_the_old_login() {
+fn moved_repository_clones_fetches_and_pushes_without_the_old_login() {
     let Some(http_backend) = git_http_backend() else {
         return;
     };
@@ -1227,6 +1227,11 @@ fn moved_repository_clones_and_fetches_without_the_old_login() {
     std::fs::create_dir_all(&project_root).expect("create project root");
     {
         let bare = create_upstream_repo(&project_root);
+        run_success(
+            sley_testkit::oracle_git(),
+            &bare,
+            &["config", "http.receivepack", "true"],
+        );
         let server = HttpBackendServer::start(&project_root, &http_backend);
         let (old, old_requests) = redirecting_server(server.url(""));
         let url = format!("http://made:up@{old}/repo.git");
@@ -1248,11 +1253,25 @@ fn moved_repository_clones_and_fetches_without_the_old_login() {
         assert_eq!(warnings(&run(sley(), &clone, &["fetch", "origin"])), 1);
         assert_eq!(warnings(&run(sley(), &clone, &["fetch", "-q"])), 0);
         assert_eq!(warnings(&run(sley(), &root, &["ls-remote", &url])), 1);
+        let push = [
+            "push",
+            "origin",
+            "refs/remotes/origin/main:refs/heads/pushed",
+        ];
+        assert_eq!(warnings(&run(sley(), &clone, &push)), 1);
 
         let git =
             |args: &[&str]| trimmed_utf8(run_success(sley_testkit::oracle_git(), &clone, args));
         assert_eq!(git(&["rev-parse", "refs/remotes/origin/main"]), new_head);
         assert_eq!(git(&["config", "remote.origin.url"]), url);
+        assert_eq!(
+            trimmed_utf8(run_success(
+                sley_testkit::oracle_git(),
+                &bare,
+                &["rev-parse", "refs/heads/pushed"],
+            )),
+            new_head
+        );
         for head in old_requests.lock().expect("request log lock").iter() {
             assert!(head.starts_with("GET /repo.git/info/refs?"), "{head}");
             assert!(head.to_ascii_lowercase().contains("authorization: basic "));

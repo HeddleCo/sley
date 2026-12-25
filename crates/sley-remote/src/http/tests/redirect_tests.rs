@@ -58,7 +58,7 @@ impl HttpClient for Script {
         let answer = self.answers.borrow_mut().pop().expect("a scripted answer");
         let mut body = Vec::new();
         for line in [
-            "# service=git-upload-pack\n".to_string(),
+            format!("# service={}\n", url.rsplit('=').next().unwrap_or_default()),
             String::new(),
             format!("{} refs/heads/main\0ofs-delta\n", "1".repeat(40)),
             String::new(),
@@ -69,7 +69,10 @@ impl HttpClient for Script {
         Ok(HttpDiscovery {
             response: HttpResponse {
                 status: answer.status,
-                content_type: Some("application/x-git-upload-pack-advertisement".into()),
+                content_type: Some(format!(
+                    "application/x-{}-advertisement",
+                    url.rsplit('=').next().unwrap_or_default()
+                )),
                 content_length: None,
                 content_range: None,
                 body: Box::new(std::io::Cursor::new(body)),
@@ -423,4 +426,33 @@ mod with_the_built_in_client {
         assert!(after.len() >= 4);
         after.iter().for_each(|head| harmless(head));
     }
+}
+
+#[test]
+fn a_push_never_goes_from_https_down_to_http() {
+    let observe = |left_https| {
+        let script = Script::new(&[Answer {
+            left_https,
+            ..moved(
+                200,
+                "http://new.test/moved.git/info/refs?service=git-receive-pack",
+            )
+        }]);
+        crate::observe_http_receive_pack(
+            crate::HttpReceivePackObservationRequest {
+                policy: &Default::default(),
+                remote_url: &parse_remote_url("https://old.test/repo.git").expect("remote"),
+                format: ObjectFormat::Sha1,
+                config: &GitConfig::default(),
+            },
+            &mut Helper::default(),
+            Some(&script),
+        )
+        .err()
+        .map(|error| error.to_string())
+    };
+
+    let stopped = observe(true).expect("the push must stop");
+    assert!(stopped.contains("http://new.test"), "{stopped}");
+    assert_eq!(observe(false), None);
 }

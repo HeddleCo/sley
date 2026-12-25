@@ -316,10 +316,10 @@ pub struct HttpServiceAdvertisements {
 pub struct HttpTarget {
     pub remote: RemoteUrl,
     moved: bool,
-    /// A redirect led from `https` to `http`, where a login could be read on
-    /// the way. Stays set when a later one leads back to `https`: whoever sits
+    /// A redirect led from `https` to `http`, where a login or source code
+    /// could be read on the way. Stays set when a later one leads back to `https`: whoever sits
     /// on the unencrypted part chooses where that goes.
-    login_refused: bool,
+    unencrypted: bool,
 }
 
 impl HttpTarget {
@@ -327,7 +327,7 @@ impl HttpTarget {
         Self {
             remote: remote.clone(),
             moved: false,
-            login_refused: false,
+            unencrypted: false,
         }
     }
 
@@ -354,7 +354,7 @@ impl HttpTarget {
             remote.password = self.remote.password;
         }
         Ok(Self {
-            login_refused: self.login_refused || answer.left_https,
+            unencrypted: self.unencrypted || answer.left_https,
             remote,
             moved: true,
         })
@@ -370,6 +370,21 @@ impl HttpTarget {
         Ok(())
     }
 
+    /// A push would send the source code over a connection that anyone on the
+    /// way can read or redirect, although the person asked for `https`.
+    pub(crate) fn refuse_unencrypted_push(&self) -> Result<()> {
+        if self.unencrypted {
+            let new = crate::credentials::credential_request_for_url(&self.remote);
+            return Err(GitError::Command(format!(
+                "push stopped: the https address of the remote redirects over unencrypted http \
+                 to {}://{}; nothing was sent there",
+                new.protocol.unwrap_or_default(),
+                new.host.unwrap_or_default()
+            )));
+        }
+        Ok(())
+    }
+
     /// `credentials`, unless a login must not be sent to this target.
     pub fn credentials<'a>(
         &self,
@@ -377,7 +392,7 @@ impl HttpTarget {
     ) -> HttpTargetCredentials<'a> {
         HttpTargetCredentials {
             inner: credentials,
-            refused: self.login_refused,
+            refused: self.unencrypted,
         }
     }
 }
