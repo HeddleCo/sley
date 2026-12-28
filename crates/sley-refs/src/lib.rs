@@ -1861,7 +1861,12 @@ impl FileRefStore {
         let mut loose_refs = BTreeMap::new();
         let refs_dir = self.storage_dir.join("refs");
         if refs_dir.exists() {
-            self.collect_loose_refs(&refs_dir, "refs", &mut loose_refs, MissingLooseAction::Skip)?;
+            self.collect_loose_refs(
+                &refs_dir,
+                "refs",
+                &mut loose_refs,
+                MissingLooseAction::Error,
+            )?;
         }
         let loose_refs = loose_refs
             .into_values()
@@ -1913,7 +1918,12 @@ impl FileRefStore {
         let mut loose_refs = BTreeMap::new();
         let refs_dir = self.storage_dir.join("refs");
         if refs_dir.exists() {
-            self.collect_loose_refs(&refs_dir, "refs", &mut loose_refs, MissingLooseAction::Skip)?;
+            self.collect_loose_refs(
+                &refs_dir,
+                "refs",
+                &mut loose_refs,
+                MissingLooseAction::Error,
+            )?;
         }
         let count = loose_refs
             .values()
@@ -3125,20 +3135,21 @@ impl FileRefStore {
     ) -> Result<Option<std::io::Error>> {
         let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Some(err)),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound
+                    && on_missing == MissingLooseAction::AbortPass =>
+            {
+                return Ok(Some(err));
+            }
             Err(err) => return Err(err.into()),
         };
-        let mut first_missing = None;
         for entry in entries {
             let entry = entry?;
             let path = entry.path();
             let name = format!("{prefix}/{}", entry.file_name().to_string_lossy());
             if path.is_dir() {
                 if let Some(err) = self.collect_loose_refs(&path, &name, refs, on_missing)? {
-                    if on_missing == MissingLooseAction::AbortPass {
-                        return Ok(Some(err));
-                    }
-                    first_missing.get_or_insert(err);
+                    return Ok(Some(err));
                 }
             } else if !name.ends_with(".lock") {
                 #[cfg(test)]
@@ -3157,12 +3168,10 @@ impl FileRefStore {
                         {
                             continue;
                         }
-                        if err.kind() == std::io::ErrorKind::NotFound {
-                            if on_missing == MissingLooseAction::AbortPass {
-                                return Ok(Some(err));
-                            }
-                            first_missing.get_or_insert(err);
-                            continue;
+                        if err.kind() == std::io::ErrorKind::NotFound
+                            && on_missing == MissingLooseAction::AbortPass
+                        {
+                            return Ok(Some(err));
                         }
                         return Err(err.into());
                     }
@@ -3184,7 +3193,7 @@ impl FileRefStore {
                 }
             }
         }
-        Ok(first_missing)
+        Ok(None)
     }
 
     fn collect_loose_ref_snapshot(
@@ -3473,7 +3482,7 @@ impl FileRefStore {
         match fs::metadata(&dir) {
             Ok(meta) if meta.is_dir() => {
                 let mut refs = BTreeMap::new();
-                self.collect_loose_refs(&dir, loose_prefix, &mut refs, MissingLooseAction::Skip)?;
+                self.collect_loose_refs(&dir, loose_prefix, &mut refs, MissingLooseAction::Error)?;
                 Ok(!refs.is_empty())
             }
             Ok(_) => Ok(false),
@@ -5197,7 +5206,7 @@ impl FileRefStore {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MissingLooseAction {
     AbortPass,
-    Skip,
+    Error,
 }
 
 struct LockedRefState {
@@ -10880,23 +10889,31 @@ ce013625030ba8dba906f756967f9e9ca394464a refs/tags/v1\n\
             fs::set_permissions(&ref_path, fs::Permissions::from_mode(0o000))
                 .expect("chmod 000 should succeed");
 
-            reset_packed_refs_reads_for_test();
-            let err = store
-                .list_refs_with_prefix("refs/heads/")
-                .expect_err("permission error must fail immediately");
-            fs::set_permissions(&ref_path, fs::Permissions::from_mode(0o644))
-                .expect("restore permissions for cleanup");
-            assert!(
-                matches!(
-                    err,
-                    GitError::IoKind {
-                        kind: std::io::ErrorKind::PermissionDenied,
-                        ..
-                    }
-                ),
-                "expected PermissionDenied, got {err:?}"
-            );
-            assert_eq!(packed_refs_reads_for_test(), 1);
+            if fs::File::open(&ref_path).is_ok() {
+                fs::set_permissions(&ref_path, fs::Permissions::from_mode(0o644))
+                    .expect("restore permissions for cleanup");
+                eprintln!(
+                    "skipping list_refs PermissionDenied check: process can read mode 000 files (likely root)"
+                );
+            } else {
+                reset_packed_refs_reads_for_test();
+                let err = store
+                    .list_refs_with_prefix("refs/heads/")
+                    .expect_err("permission error must fail immediately");
+                fs::set_permissions(&ref_path, fs::Permissions::from_mode(0o644))
+                    .expect("restore permissions for cleanup");
+                assert!(
+                    matches!(
+                        err,
+                        GitError::IoKind {
+                            kind: std::io::ErrorKind::PermissionDenied,
+                            ..
+                        }
+                    ),
+                    "expected PermissionDenied, got {err:?}"
+                );
+                assert_eq!(packed_refs_reads_for_test(), 1);
+            }
             fs::remove_dir_all(git_dir).expect("test operation should succeed");
         }
     }
@@ -10957,12 +10974,37 @@ ce013625030ba8dba906f756967f9e9ca394464a refs/tags/v1\n\
         );
         drop(_guard);
 
-        // Non-NotFound errors (bad content, permission denied) stay errors at once.
+        // Non-NotFound errors (bad content, IsADirectory, permission denied) stay errors at once.
         fs::write(git_dir.join("refs/heads/corrupt"), b"not-an-oid\n")
             .expect("write corrupt loose ref");
         assert!(
             store.read_ref("refs/heads/corrupt").is_err(),
             "corrupt loose ref must remain an error"
+        );
+
+        // Replacing the loose file with a directory between symlink_metadata and fs::read
+        // yields a non-NotFound read error even when running as root.
+        seed_loose_refs(&store, &[("refs/heads/swapped-dir", oid_packed)]);
+        let swapped_path = git_dir.join("refs/heads/swapped-dir");
+        let _guard = install_before_loose_ref_read_hook(move |path| {
+            if path == swapped_path {
+                fs::remove_file(path).expect("remove loose file");
+                fs::create_dir(path).expect("replace with directory");
+            }
+        });
+        let err = store
+            .read_ref("refs/heads/swapped-dir")
+            .expect_err("non-NotFound read error on loose ref must remain an error");
+        drop(_guard);
+        assert!(
+            !matches!(
+                err,
+                GitError::IoKind {
+                    kind: std::io::ErrorKind::NotFound,
+                    ..
+                }
+            ),
+            "expected non-NotFound error, got {err:?}"
         );
 
         #[cfg(unix)]
@@ -10973,21 +11015,29 @@ ce013625030ba8dba906f756967f9e9ca394464a refs/tags/v1\n\
             let unreadable_path = git_dir.join("refs/heads/unreadable");
             fs::set_permissions(&unreadable_path, fs::Permissions::from_mode(0o000))
                 .expect("chmod 000 should succeed");
-            let err = store
-                .read_ref("refs/heads/unreadable")
-                .expect_err("permission error on loose ref must remain an error");
-            fs::set_permissions(&unreadable_path, fs::Permissions::from_mode(0o644))
-                .expect("restore permissions for cleanup");
-            assert!(
-                matches!(
-                    err,
-                    GitError::IoKind {
-                        kind: std::io::ErrorKind::PermissionDenied,
-                        ..
-                    }
-                ),
-                "expected PermissionDenied, got {err:?}"
-            );
+            if fs::File::open(&unreadable_path).is_ok() {
+                fs::set_permissions(&unreadable_path, fs::Permissions::from_mode(0o644))
+                    .expect("restore permissions for cleanup");
+                eprintln!(
+                    "skipping read_ref PermissionDenied check: process can read mode 000 files (likely root)"
+                );
+            } else {
+                let err = store
+                    .read_ref("refs/heads/unreadable")
+                    .expect_err("permission error on loose ref must remain an error");
+                fs::set_permissions(&unreadable_path, fs::Permissions::from_mode(0o644))
+                    .expect("restore permissions for cleanup");
+                assert!(
+                    matches!(
+                        err,
+                        GitError::IoKind {
+                            kind: std::io::ErrorKind::PermissionDenied,
+                            ..
+                        }
+                    ),
+                    "expected PermissionDenied, got {err:?}"
+                );
+            }
         }
 
         fs::remove_dir_all(git_dir).expect("test operation should succeed");
@@ -11029,6 +11079,98 @@ ce013625030ba8dba906f756967f9e9ca394464a refs/tags/v1\n\
             "expected NotADirectory, got {err:?}"
         );
         assert_eq!(packed_refs_reads_for_test(), 1);
+        fs::remove_dir_all(git_dir).expect("test operation should succeed");
+    }
+
+    #[test]
+    fn pack_refs_fails_instead_of_overwriting_when_another_packer_prunes_loose_ref() {
+        let git_dir = temp_git_dir();
+        let store = FileRefStore::new(&git_dir, ObjectFormat::Sha1);
+        let oid_a = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "ce013625030ba8dba906f756967f9e9ca394464a",
+        )
+        .expect("valid sha1");
+        let oid_b = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+        )
+        .expect("valid sha1");
+        seed_loose_refs(&store, &[("refs/heads/a", oid_a), ("refs/heads/b", oid_b)]);
+
+        // Packer 2 reads an empty packed-refs, then Packer 1 packs and prunes all
+        // loose refs before Packer 2 reads its first loose file. Packer 2 must fail
+        // with NotFound rather than skipping the vanished loose refs and overwriting
+        // packed-refs with its stale empty snapshot.
+        let packer_one = store.clone();
+        let mut packer_one_ran = false;
+        let _guard = install_before_loose_ref_read_hook(move |_| {
+            if !packer_one_ran {
+                packer_one_ran = true;
+                packer_one
+                    .pack_refs(true)
+                    .expect("first packer should succeed");
+            }
+        });
+
+        let err = store
+            .pack_refs(true)
+            .expect_err("second packer must fail when a loose ref vanishes mid-scan");
+        drop(_guard);
+        assert!(
+            matches!(
+                err,
+                GitError::IoKind {
+                    kind: std::io::ErrorKind::NotFound,
+                    ..
+                }
+            ),
+            "expected NotFound error, got {err:?}"
+        );
+        assert_eq!(
+            store
+                .list_refs()
+                .expect("packed refs from first packer must remain intact"),
+            vec![
+                Ref {
+                    name: "refs/heads/a".into(),
+                    target: RefTarget::Direct(oid_a),
+                },
+                Ref {
+                    name: "refs/heads/b".into(),
+                    target: RefTarget::Direct(oid_b),
+                },
+            ]
+        );
+
+        // `pack_refs_auto_required` must also stop on NotFound rather than under-counting.
+        let oid_c = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+        )
+        .expect("valid sha1");
+        seed_loose_refs(&store, &[("refs/heads/c", oid_c)]);
+        let c_path = git_dir.join("refs/heads/c");
+        let _guard = install_before_loose_ref_read_hook(move |path| {
+            if path == c_path {
+                fs::remove_file(path).expect("unlinking loose ref inside hook should succeed");
+            }
+        });
+        let err = store
+            .pack_refs_auto_required(|_| true)
+            .expect_err("pack_refs_auto_required must fail when a loose ref vanishes mid-scan");
+        drop(_guard);
+        assert!(
+            matches!(
+                err,
+                GitError::IoKind {
+                    kind: std::io::ErrorKind::NotFound,
+                    ..
+                }
+            ),
+            "expected NotFound error, got {err:?}"
+        );
+
         fs::remove_dir_all(git_dir).expect("test operation should succeed");
     }
 
