@@ -414,6 +414,38 @@ pub fn standard_ignore_match(
     Ok(ignores.match_for(path, is_dir).map(IgnorePattern::to_match))
 }
 
+/// A reusable matcher for standard worktree ignores (`core.excludesFile` or the
+/// default global ignore file, `$GIT_DIR/info/exclude`, and every in-tree
+/// `.gitignore`), honoring `core.ignorecase`.
+///
+/// This is behaviourally identical to [`standard_ignore_match`] except the
+/// configuration and ignore sources are read once and reused for each path.
+pub struct StandardIgnoreMatcher {
+    matcher: IgnoreMatcher,
+}
+
+impl StandardIgnoreMatcher {
+    pub fn from_worktree_root_and_git_dir(
+        precompose: sley_core::PrecomposeUnicode,
+        worktree_root: impl AsRef<Path>,
+        git_dir: impl AsRef<Path>,
+    ) -> Result<Self> {
+        Ok(Self {
+            matcher: IgnoreMatcher::from_worktree_root_and_git_dir(
+                precompose,
+                worktree_root.as_ref(),
+                git_dir.as_ref(),
+            )?,
+        })
+    }
+
+    pub fn match_for(&self, path: &[u8], is_dir: bool) -> Option<IgnoreMatch> {
+        self.matcher
+            .match_for(path, is_dir)
+            .map(IgnorePattern::to_match)
+    }
+}
+
 pub fn standard_attributes_for_path(
     precompose: sley_core::PrecomposeUnicode,
     worktree_root: impl AsRef<Path>,
@@ -2415,6 +2447,7 @@ pub(crate) fn collect_ignored_untracked_paths(
 pub(crate) struct IgnoreMatcher {
     pub(crate) patterns: Vec<IgnorePattern>,
     pub(crate) buckets: IgnorePatternBuckets,
+    pub(crate) ignore_case: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2437,26 +2470,40 @@ pub(crate) struct IgnorePatternBuckets {
 }
 
 impl IgnorePatternBuckets {
-    fn push(&mut self, index: usize, pattern: &IgnorePattern) {
+    fn push(&mut self, index: usize, pattern: &IgnorePattern, ignore_case: bool) {
+        let bucket_key = |bytes: &[u8]| {
+            if ignore_case {
+                ascii_lowercase(bytes)
+            } else {
+                bytes.to_vec()
+            }
+        };
+        let bucket_byte = |byte: u8| {
+            if ignore_case {
+                byte.to_ascii_lowercase()
+            } else {
+                byte
+            }
+        };
         match pattern.bucket_kind() {
             IgnoreBucketKind::LiteralBasename => self
                 .literal_basename
-                .entry(pattern.pattern.clone())
+                .entry(bucket_key(&pattern.pattern))
                 .or_default()
                 .push(index),
             IgnoreBucketKind::DirectoryLiteralBasename => self
                 .directory_literal_basename
-                .entry(pattern.pattern.clone())
+                .entry(bucket_key(&pattern.pattern))
                 .or_default()
                 .push(index),
             IgnoreBucketKind::LiteralPathBasename => self
                 .literal_path_basename
-                .entry(path_basename(&pattern.pattern).to_vec())
+                .entry(bucket_key(path_basename(&pattern.pattern)))
                 .or_default()
                 .push(index),
             IgnoreBucketKind::DirectoryLiteralPathBasename => self
                 .directory_literal_path_basename
-                .entry(path_basename(&pattern.pattern).to_vec())
+                .entry(bucket_key(path_basename(&pattern.pattern)))
                 .or_default()
                 .push(index),
             IgnoreBucketKind::PathSuffixBasename => {
@@ -2465,7 +2512,7 @@ impl IgnorePatternBuckets {
                     .strip_prefix(b"**/")
                     .unwrap_or(&pattern.pattern);
                 self.path_suffix_basename
-                    .entry(path_basename(suffix).to_vec())
+                    .entry(bucket_key(path_basename(suffix)))
                     .or_default()
                     .push(index);
             }
@@ -2475,18 +2522,18 @@ impl IgnorePatternBuckets {
                     .strip_prefix(b"**/")
                     .unwrap_or(&pattern.pattern);
                 self.directory_path_suffix_basename
-                    .entry(path_basename(suffix).to_vec())
+                    .entry(bucket_key(path_basename(suffix)))
                     .or_default()
                     .push(index);
             }
             IgnoreBucketKind::GlobPathLiteralBasename => self
                 .glob_path_literal_basename
-                .entry(path_basename(&pattern.pattern).to_vec())
+                .entry(bucket_key(path_basename(&pattern.pattern)))
                 .or_default()
                 .push(index),
             IgnoreBucketKind::GlobDirectoryLiteralBasename => self
                 .glob_directory_literal_basename
-                .entry(path_basename(&pattern.pattern).to_vec())
+                .entry(bucket_key(path_basename(&pattern.pattern)))
                 .or_default()
                 .push(index),
             IgnoreBucketKind::GlobPathSuffixBasename => self.glob_path_suffix_basename.push(index),
@@ -2499,12 +2546,15 @@ impl IgnorePatternBuckets {
             }
             IgnoreBucketKind::SuffixBasename => {
                 if let Some(last) = pattern.pattern.last() {
-                    self.suffix_basename.entry(*last).or_default().push(index);
+                    self.suffix_basename
+                        .entry(bucket_byte(*last))
+                        .or_default()
+                        .push(index);
                 }
             }
             IgnoreBucketKind::PrefixBasename => self
                 .prefix_basename
-                .entry(pattern.pattern[0])
+                .entry(bucket_byte(pattern.pattern[0]))
                 .or_default()
                 .push(index),
             IgnoreBucketKind::Other => self.other.push(index),
@@ -2772,6 +2822,27 @@ impl IgnoreMatcher {
         );
     }
 
+    fn configure_from_repo(&mut self, root: &Path, git_dir: &Path) {
+        let Ok(config) = sley_config::read_effective_worktree_config(git_dir, None) else {
+            read_default_global_excludes_file(&mut self.patterns);
+            return;
+        };
+        self.ignore_case = config.get_bool("core", None, "ignorecase").unwrap_or(false);
+        if let Some(value) = config.get("core", None, "excludesFile") {
+            let path = expand_core_excludes_file(root, value);
+            read_ignore_patterns(path, &mut self.patterns, &[], value.as_bytes());
+        } else {
+            read_default_global_excludes_file(&mut self.patterns);
+        }
+    }
+
+    fn configure_case_sensitivity(&mut self, git_dir: &Path) {
+        let Ok(config) = sley_config::read_effective_worktree_config(git_dir, None) else {
+            return;
+        };
+        self.ignore_case = config.get_bool("core", None, "ignorecase").unwrap_or(false);
+    }
+
     fn from_sources(
         precompose: sley_core::PrecomposeUnicode,
         root: &Path,
@@ -2782,7 +2853,9 @@ impl IgnoreMatcher {
         let mut matcher = if exclude_standard {
             Self::from_worktree_root(precompose, root)?
         } else {
-            Self::default()
+            let mut matcher = Self::default();
+            matcher.configure_case_sensitivity(&root.join(".git"));
+            matcher
         };
         matcher.extend_patterns(patterns);
         matcher.extend_per_directory_patterns(precompose, root, per_directory)?;
@@ -2796,11 +2869,10 @@ impl IgnoreMatcher {
     /// the tree exactly once instead of doing a separate full-tree ignore pass.
     pub(crate) fn from_worktree_base(root: &Path) -> Result<Self> {
         let mut matcher = Self::default();
-        if !read_core_excludes_file(root, &mut matcher.patterns) {
-            read_default_global_excludes_file(&mut matcher.patterns);
-        }
+        let git_dir = root.join(".git");
+        matcher.configure_from_repo(root, &git_dir);
         read_ignore_patterns(
-            root.join(".git").join("info").join("exclude"),
+            git_dir.join("info").join("exclude"),
             &mut matcher.patterns,
             &[],
             b".git/info/exclude",
@@ -2822,9 +2894,7 @@ impl IgnoreMatcher {
         git_dir: &Path,
     ) -> Result<Self> {
         let mut matcher = Self::default();
-        if !read_core_excludes_file(root, &mut matcher.patterns) {
-            read_default_global_excludes_file(&mut matcher.patterns);
-        }
+        matcher.configure_from_repo(root, git_dir);
         read_ignore_patterns(
             git_dir.join("info").join("exclude"),
             &mut matcher.patterns,
@@ -2890,17 +2960,24 @@ impl IgnoreMatcher {
         mut profile: Option<&mut StatusProfileCounters>,
     ) -> Option<usize> {
         let basename = path_basename(path);
+        let folded_basename;
+        let lookup_basename = if self.ignore_case {
+            folded_basename = ascii_lowercase(basename);
+            folded_basename.as_slice()
+        } else {
+            basename
+        };
         let mut best = None;
-        if let Some(indices) = self.buckets.literal_basename.get(basename) {
+        if let Some(indices) = self.buckets.literal_basename.get(lookup_basename) {
             self.match_bucket_candidates(indices, path, basename, is_dir, &mut best, &mut profile);
         }
-        if let Some(indices) = self.buckets.literal_path_basename.get(basename) {
+        if let Some(indices) = self.buckets.literal_path_basename.get(lookup_basename) {
             self.match_bucket_candidates(indices, path, basename, is_dir, &mut best, &mut profile);
         }
-        if let Some(indices) = self.buckets.path_suffix_basename.get(basename) {
+        if let Some(indices) = self.buckets.path_suffix_basename.get(lookup_basename) {
             self.match_bucket_candidates(indices, path, basename, is_dir, &mut best, &mut profile);
         }
-        if let Some(indices) = self.buckets.glob_path_literal_basename.get(basename) {
+        if let Some(indices) = self.buckets.glob_path_literal_basename.get(lookup_basename) {
             self.match_bucket_candidates(indices, path, basename, is_dir, &mut best, &mut profile);
         }
         self.match_final_component_candidates(
@@ -2924,7 +3001,18 @@ impl IgnoreMatcher {
             &mut profile,
         );
         visit_directory_match_components(path, is_dir, |component| {
-            if let Some(indices) = self.buckets.directory_literal_basename.get(component) {
+            let folded_component;
+            let lookup_component = if self.ignore_case {
+                folded_component = ascii_lowercase(component);
+                folded_component.as_slice()
+            } else {
+                component
+            };
+            if let Some(indices) = self
+                .buckets
+                .directory_literal_basename
+                .get(lookup_component)
+            {
                 self.match_bucket_candidates(
                     indices,
                     path,
@@ -2934,7 +3022,11 @@ impl IgnoreMatcher {
                     &mut profile,
                 );
             }
-            if let Some(indices) = self.buckets.directory_literal_path_basename.get(component) {
+            if let Some(indices) = self
+                .buckets
+                .directory_literal_path_basename
+                .get(lookup_component)
+            {
                 self.match_bucket_candidates(
                     indices,
                     path,
@@ -2944,7 +3036,11 @@ impl IgnoreMatcher {
                     &mut profile,
                 );
             }
-            if let Some(indices) = self.buckets.directory_path_suffix_basename.get(component) {
+            if let Some(indices) = self
+                .buckets
+                .directory_path_suffix_basename
+                .get(lookup_component)
+            {
                 self.match_bucket_candidates(
                     indices,
                     path,
@@ -2954,7 +3050,11 @@ impl IgnoreMatcher {
                     &mut profile,
                 );
             }
-            if let Some(indices) = self.buckets.glob_directory_literal_basename.get(component) {
+            if let Some(indices) = self
+                .buckets
+                .glob_directory_literal_basename
+                .get(lookup_component)
+            {
                 self.match_bucket_candidates(
                     indices,
                     path,
@@ -2985,12 +3085,12 @@ impl IgnoreMatcher {
                 &mut profile,
             );
         });
-        if let Some(last) = basename.last()
+        if let Some(last) = lookup_basename.last()
             && let Some(indices) = self.buckets.suffix_basename.get(last)
         {
             self.match_bucket_candidates(indices, path, basename, is_dir, &mut best, &mut profile);
         }
-        if let Some(first) = basename.first()
+        if let Some(first) = lookup_basename.first()
             && let Some(indices) = self.buckets.prefix_basename.get(first)
         {
             self.match_bucket_candidates(indices, path, basename, is_dir, &mut best, &mut profile);
@@ -3023,7 +3123,7 @@ impl IgnoreMatcher {
             if !pattern.base_matches(path) {
                 continue;
             }
-            if !pattern.glob_literal_prefix_matches(path, basename, is_dir) {
+            if !pattern.glob_literal_prefix_matches(path, basename, is_dir, self.ignore_case) {
                 continue;
             }
             if let Some(profile) = profile.as_deref_mut() {
@@ -3032,7 +3132,7 @@ impl IgnoreMatcher {
                     profile.ignore_glob_fallback_tests += 1;
                 }
             }
-            if pattern.matches_with_basename(path, basename, is_dir) {
+            if pattern.matches_with_basename(path, basename, is_dir, self.ignore_case) {
                 *best = Some(index);
                 break;
             }
@@ -3060,16 +3160,20 @@ impl IgnoreMatcher {
             }
             let final_component = path_basename(&pattern.pattern);
             let candidate = match kind {
-                MatchKind::Suffix => component.ends_with(&final_component[1..]),
-                MatchKind::Prefix => {
-                    component.starts_with(&final_component[..final_component.len() - 1])
+                MatchKind::Suffix => {
+                    bytes_ends_with(component, &final_component[1..], self.ignore_case)
                 }
+                MatchKind::Prefix => bytes_starts_with(
+                    component,
+                    &final_component[..final_component.len() - 1],
+                    self.ignore_case,
+                ),
                 _ => false,
             };
             if !candidate {
                 continue;
             }
-            if !pattern.glob_literal_prefix_matches(path, basename, is_dir) {
+            if !pattern.glob_literal_prefix_matches(path, basename, is_dir, self.ignore_case) {
                 continue;
             }
             if let Some(profile) = profile.as_deref_mut() {
@@ -3078,7 +3182,7 @@ impl IgnoreMatcher {
                     profile.ignore_glob_fallback_tests += 1;
                 }
             }
-            if pattern.matches_with_basename(path, basename, is_dir) {
+            if pattern.matches_with_basename(path, basename, is_dir, self.ignore_case) {
                 *best = Some(index);
                 break;
             }
@@ -3087,7 +3191,7 @@ impl IgnoreMatcher {
 
     fn push_pattern(&mut self, pattern: IgnorePattern) {
         let index = self.patterns.len();
-        self.buckets.push(index, &pattern);
+        self.buckets.push(index, &pattern, self.ignore_case);
         self.patterns.push(pattern);
     }
 
@@ -3114,7 +3218,7 @@ impl IgnoreMatcher {
     fn rebuild_buckets(&mut self) {
         let mut buckets = IgnorePatternBuckets::default();
         for (index, pattern) in self.patterns.iter().enumerate() {
-            buckets.push(index, pattern);
+            buckets.push(index, pattern, self.ignore_case);
         }
         self.buckets = buckets;
     }
