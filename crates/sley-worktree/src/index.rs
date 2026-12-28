@@ -640,7 +640,7 @@ pub fn collect_index_worktree_status_with_index(
         sparse_checkout_active,
         StatusUntrackedMode::All,
     )?;
-    let mut ignores = IgnoreMatcher::from_worktree_base(worktree_root)?;
+    let mut ignores = IgnoreMatcher::from_worktree_base(worktree_root, git_dir)?;
     let untracked = status_untracked_paths_from_index(
         precompose,
         worktree_root,
