@@ -1808,13 +1808,37 @@ impl FileRefStore {
         refs: &[PackedRef],
         timeout_millis: u64,
     ) -> Result<()> {
-        let path = self.packed_refs_write_path()?;
-        write_locked_with_timeout(
-            &path,
+        let (path, lock_path) = self.packed_refs_target_and_lock_path()?;
+        let lock = PathLockFile::acquire_for_paths(path, lock_path, timeout_millis)?;
+        lock.commit(
             &write_packed_refs(refs)?,
-            timeout_millis,
             self.reference_fsync.method_if_enabled(),
         )
+    }
+
+    pub fn remove_packed_refs_with_prefix(&self, prefix: &str) -> Result<usize> {
+        let (packed_write_path, lock_path) = self.packed_refs_target_and_lock_path()?;
+        let lock = PathLockFile::acquire_for_paths(
+            packed_write_path.clone(),
+            lock_path,
+            self.packed_refs_lock_timeout_millis,
+        )?;
+        let bytes = match fs::read(&packed_write_path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(err.into()),
+        };
+        let mut refs = parse_packed_refs(self.format, &bytes)?;
+        let before = refs.len();
+        refs.retain(|reference| !reference.reference.name.starts_with(prefix));
+        let removed = before - refs.len();
+        if removed > 0 {
+            lock.commit(
+                &write_packed_refs(&refs)?,
+                self.reference_fsync.method_if_enabled(),
+            )?;
+        }
+        Ok(removed)
     }
 
     pub fn pack_refs(&self, prune_loose: bool) -> Result<Vec<PackedRef>> {
@@ -1850,12 +1874,19 @@ impl FileRefStore {
             self.compact_reftable_stack()?;
             return Ok(Vec::new());
         }
+        let (packed_write_path, lock_path) = self.packed_refs_target_and_lock_path()?;
+        let lock =
+            PathLockFile::acquire_for_paths(packed_write_path.clone(), lock_path, timeout_millis)?;
+
         let mut packed_refs = BTreeMap::new();
-        let packed_path = self.storage_dir.join("packed-refs");
-        if packed_path.exists() {
-            for packed in parse_packed_refs(self.format, &fs::read(&packed_path)?)? {
-                packed_refs.insert(packed.reference.name.clone(), packed);
+        match fs::read(&packed_write_path) {
+            Ok(bytes) => {
+                for packed in parse_packed_refs(self.format, &bytes)? {
+                    packed_refs.insert(packed.reference.name.clone(), packed);
+                }
             }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
 
         let mut loose_refs = BTreeMap::new();
@@ -1873,7 +1904,7 @@ impl FileRefStore {
             .filter(|reference| packable_loose_ref_name(&reference.name))
             .filter(|reference| should_pack(&reference.name))
             .collect::<Vec<_>>();
-        if auto && !pack_refs_auto_required_for(&packed_path, loose_refs.len())? {
+        if auto && !pack_refs_auto_required_for(&packed_write_path, loose_refs.len())? {
             return Ok(packed_refs.into_values().collect());
         }
         let mut packed_loose_refs = Vec::new();
@@ -1899,7 +1930,10 @@ impl FileRefStore {
         }
 
         let refs = packed_refs.into_values().collect::<Vec<_>>();
-        self.write_packed_refs_with_timeout(&refs, timeout_millis)?;
+        lock.commit(
+            &write_packed_refs(&refs)?,
+            self.reference_fsync.method_if_enabled(),
+        )?;
         if prune_loose {
             for (name, oid) in packed_loose_refs {
                 self.prune_loose_ref_after_pack(&name, &oid)?;
@@ -1932,6 +1966,12 @@ impl FileRefStore {
             .filter(|reference| should_pack(&reference.name))
             .count();
         pack_refs_auto_required_for(&self.storage_dir.join("packed-refs"), count)
+    }
+
+    fn packed_refs_target_and_lock_path(&self) -> Result<(PathBuf, PathBuf)> {
+        let target = self.packed_refs_write_path()?;
+        let lock = lock_path_for(&target)?;
+        Ok((target, lock))
     }
 
     fn packed_refs_write_path(&self) -> Result<PathBuf> {
@@ -2357,24 +2397,20 @@ impl FileRefStore {
         };
         let loose_lock = DeleteLock::acquire(loose_lock_path)?;
 
-        let packed_path = self.storage_dir.join("packed-refs");
-        let packed_lock_path =
-            lock_path_for(&packed_path).map_err(|_| RefDeleteError::InvalidName)?;
+        let (packed_path, packed_lock_path) = self
+            .packed_refs_target_and_lock_path()
+            .map_err(ref_delete_error_from_git)?;
         let mut packed_lock = DeleteLock::acquire(packed_lock_path)?;
 
         let loose_ref = self
             .read_loose_ref(&name)
             .map_err(ref_delete_error_from_git)?;
-        let packed_original = match fs::read(&packed_path) {
-            Ok(bytes) => Some(bytes),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            Err(err) => return Err(RefDeleteError::Io(err)),
-        };
-        let mut packed_refs = match &packed_original {
-            Some(bytes) => {
-                parse_packed_refs(self.format, bytes).map_err(ref_delete_error_from_git)?
+        let mut packed_refs = match fs::read(&packed_path) {
+            Ok(bytes) => {
+                parse_packed_refs(self.format, &bytes).map_err(ref_delete_error_from_git)?
             }
-            None => Vec::new(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(err) => return Err(RefDeleteError::Io(err)),
         };
         let packed_index = packed_refs
             .iter()
@@ -2407,12 +2443,17 @@ impl FileRefStore {
             packed_lock.remove();
         }
 
+        // Do not restore pre-delete packed-refs bytes if removing the loose ref
+        // fails: packed-refs.lock has already been released, so rewriting old
+        // bytes would clobber an intervening packed-refs commit, and the loose
+        // ref remains intact on disk.
+        #[cfg(test)]
+        if let Err(err) = maybe_run_before_checked_delete_loose_remove(&path) {
+            return Err(RefDeleteError::Io(err));
+        }
         if loose_ref.is_some()
             && let Err(err) = fs::remove_file(&path)
         {
-            if packed_changed && let Some(bytes) = packed_original.as_ref() {
-                let _ = restore_file_atomically(&packed_path, bytes);
-            }
             return Err(RefDeleteError::Io(err));
         }
         loose_lock.remove();
@@ -4919,17 +4960,16 @@ impl FileRefStore {
             });
         }
 
-        let packed_path = self.storage_dir.join("packed-refs");
+        let (packed_path, packed_lock_path) = match self.packed_refs_target_and_lock_path() {
+            Ok(paths) => paths,
+            Err(err) => {
+                release_pending_locks(&pending);
+                return Err(err);
+            }
+        };
         let mut packed_refs = Vec::new();
         let mut use_packed_snapshot = false;
         if has_delete {
-            let packed_lock_path = match lock_path_for(&packed_path) {
-                Ok(lock_path) => lock_path,
-                Err(err) => {
-                    release_pending_locks(&pending);
-                    return Err(err);
-                }
-            };
             if let Err(err) = acquire_path_lock_with_timeout(
                 &packed_lock_path,
                 self.packed_refs_lock_timeout_millis,
@@ -5904,6 +5944,54 @@ fn maybe_fail_loose_commit_action(_index: usize) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+type BeforeCheckedDeleteLooseRemoveHook = Box<dyn FnMut(&Path) -> std::io::Result<()>>;
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_CHECKED_DELETE_LOOSE_REMOVE: std::cell::RefCell<
+        Option<BeforeCheckedDeleteLooseRemoveHook>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn maybe_run_before_checked_delete_loose_remove(path: &Path) -> std::io::Result<()> {
+    let hook = BEFORE_CHECKED_DELETE_LOOSE_REMOVE.with(|cell| cell.borrow_mut().take());
+    if let Some(mut hook) = hook {
+        let result = hook(path);
+        BEFORE_CHECKED_DELETE_LOOSE_REMOVE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(hook);
+            }
+        });
+        return result;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+struct CheckedDeleteLooseRemoveHookGuard;
+
+#[cfg(test)]
+impl Drop for CheckedDeleteLooseRemoveHookGuard {
+    fn drop(&mut self) {
+        BEFORE_CHECKED_DELETE_LOOSE_REMOVE.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+fn install_before_checked_delete_loose_remove_hook(
+    hook: impl FnMut(&Path) -> std::io::Result<()> + 'static,
+) -> CheckedDeleteLooseRemoveHookGuard {
+    BEFORE_CHECKED_DELETE_LOOSE_REMOVE.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(hook));
+    });
+    CheckedDeleteLooseRemoveHookGuard
+}
+
 /// Best-effort atomic restore of `path` to `bytes` during rollback, reusing the
 /// write-to-temp-then-rename dance so a crash mid-rollback cannot truncate a ref.
 fn restore_file_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -6535,54 +6623,91 @@ fn write_locked(
     write_locked_with_timeout(path, bytes, 0, fsync_method)
 }
 
+struct PathLockFile {
+    target_path: PathBuf,
+    lock_path: PathBuf,
+    file: Option<fs::File>,
+    armed: bool,
+}
+
+impl PathLockFile {
+    fn acquire_with_timeout(target_path: &Path, timeout_millis: u64) -> Result<Self> {
+        let lock_path = lock_path_for(target_path)?;
+        Self::acquire_for_paths(target_path.to_path_buf(), lock_path, timeout_millis)
+    }
+
+    fn acquire_for_paths(
+        target_path: PathBuf,
+        lock_path: PathBuf,
+        timeout_millis: u64,
+    ) -> Result<Self> {
+        let start = SystemTime::now();
+        let file = loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(file) => break file,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::AlreadyExists && timeout_millis > 0 =>
+                {
+                    let elapsed = start
+                        .elapsed()
+                        .unwrap_or_else(|_| Duration::from_millis(timeout_millis + 1));
+                    if elapsed.as_millis() as u64 >= timeout_millis {
+                        return Err(GitError::IoKind {
+                            kind: std::io::ErrorKind::Other,
+                            message: format!(
+                                "could not lock {}: File exists",
+                                target_path.display()
+                            ),
+                        });
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        };
+        Ok(Self {
+            target_path,
+            lock_path,
+            file: Some(file),
+            armed: true,
+        })
+    }
+
+    fn commit(mut self, bytes: &[u8], fsync_method: Option<ReferenceFsyncMethod>) -> Result<()> {
+        if let Some(mut file) = self.file.take() {
+            file.write_all(bytes)?;
+            if let Some(method) = fsync_method {
+                sync_reference_file(&file, method)?;
+            }
+            drop(file);
+        }
+        fs::rename(&self.lock_path, &self.target_path)?;
+        self.armed = false;
+        Ok(())
+    }
+}
+
+impl Drop for PathLockFile {
+    fn drop(&mut self) {
+        self.file.take();
+        if self.armed {
+            let _ = fs::remove_file(&self.lock_path);
+        }
+    }
+}
+
 fn write_locked_with_timeout(
     path: &Path,
     bytes: &[u8],
     timeout_millis: u64,
     fsync_method: Option<ReferenceFsyncMethod>,
 ) -> Result<()> {
-    let lock_path = lock_path_for(path)?;
-    let start = SystemTime::now();
-    loop {
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(mut file) => {
-                let write_result = file.write_all(bytes).and_then(|()| match fsync_method {
-                    Some(method) => sync_reference_file(&file, method),
-                    None => Ok(()),
-                });
-                if let Err(err) = write_result {
-                    drop(file);
-                    let _ = fs::remove_file(&lock_path);
-                    return Err(err.into());
-                }
-                break;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && timeout_millis > 0 => {
-                let elapsed = start
-                    .elapsed()
-                    .unwrap_or_else(|_| Duration::from_millis(timeout_millis + 1));
-                if elapsed.as_millis() as u64 >= timeout_millis {
-                    return Err(GitError::IoKind {
-                        kind: std::io::ErrorKind::Other,
-                        message: format!("could not lock {}: File exists", path.display()),
-                    });
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
-    match fs::rename(&lock_path, path) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            let _ = fs::remove_file(lock_path);
-            Err(GitError::from(err))
-        }
-    }
+    let lock = PathLockFile::acquire_with_timeout(path, timeout_millis)?;
+    lock.commit(bytes, fsync_method)
 }
 
 fn acquire_path_lock_with_timeout(path: &Path, timeout_millis: u64) -> Result<()> {
@@ -11184,6 +11309,655 @@ ce013625030ba8dba906f756967f9e9ca394464a refs/tags/v1\n\
         );
 
         fs::remove_dir_all(git_dir).expect("test operation should succeed");
+    }
+
+    #[test]
+    fn pack_refs_locks_packed_refs_before_reading_against_concurrent_packer() {
+        let git_dir = temp_git_dir();
+        let store = FileRefStore::new(&git_dir, ObjectFormat::Sha1);
+        let oid_a = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "ce013625030ba8dba906f756967f9e9ca394464a",
+        )
+        .expect("valid sha1");
+        let oid_b = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+        )
+        .expect("valid sha1");
+        let mut tx = store.transaction();
+        for (name, oid) in [("refs/heads/a", oid_a), ("refs/heads/b", oid_b)] {
+            tx.update(RefUpdate {
+                name: name.into(),
+                expected: None,
+                new: RefTarget::Direct(oid),
+                reflog: None,
+            });
+        }
+        tx.commit().expect("seeding loose refs should succeed");
+
+        // Packer 2 starts packing `refs/heads/b`. While Packer 2 is in `decide`
+        // (after reading packed-refs and loose refs, before writing packed-refs),
+        // Packer 1 tries to pack and prune `refs/heads/a`. Because Packer 2 must
+        // already hold `packed-refs.lock`, Packer 1 must be rejected rather than
+        // packing and pruning `refs/heads/a` before Packer 2 overwrites packed-refs.
+        let packer_one = store.clone();
+        let lock_path = git_dir.join("packed-refs.lock");
+        let mut lock_held_during_decide = false;
+        let mut packer_one_result: Option<Result<Vec<PackedRef>>> = None;
+        store
+            .pack_refs_selected_with_timeout(
+                true,
+                false,
+                0,
+                |name| name == "refs/heads/b",
+                |_, _| {
+                    lock_held_during_decide = lock_path.exists();
+                    if packer_one_result.is_none() {
+                        packer_one_result = Some(packer_one.pack_refs_selected_with_timeout(
+                            true,
+                            false,
+                            0,
+                            |name| name == "refs/heads/a",
+                            |_, _| Ok(PackRefDecision::Pack { peeled: None }),
+                        ));
+                    }
+                    Ok(PackRefDecision::Pack { peeled: None })
+                },
+            )
+            .expect("second packer should succeed");
+
+        assert!(
+            !lock_path.exists(),
+            "packed-refs.lock must be released after pack_refs finishes"
+        );
+        assert_eq!(
+            store
+                .list_refs()
+                .expect("every ref must survive concurrent pack_refs"),
+            vec![
+                Ref {
+                    name: "refs/heads/a".into(),
+                    target: RefTarget::Direct(oid_a),
+                },
+                Ref {
+                    name: "refs/heads/b".into(),
+                    target: RefTarget::Direct(oid_b),
+                },
+            ]
+        );
+        assert!(
+            lock_held_during_decide,
+            "packed-refs.lock must be held before reading and deciding refs"
+        );
+        let first_err = packer_one_result
+            .expect("first packer should have been invoked")
+            .expect_err("first packer must be blocked while second packer holds packed-refs.lock");
+        assert!(
+            matches!(
+                first_err,
+                GitError::IoKind {
+                    kind: std::io::ErrorKind::AlreadyExists,
+                    ..
+                }
+            ),
+            "expected AlreadyExists lock error, got {first_err:?}"
+        );
+
+        // Once Packer 2 releases the lock, Packer 1 runs next and preserves both refs.
+        store
+            .pack_refs_selected_with_timeout(
+                true,
+                false,
+                0,
+                |name| name == "refs/heads/a",
+                |_, _| Ok(PackRefDecision::Pack { peeled: None }),
+            )
+            .expect("first packer should succeed after lock is released");
+        assert!(!lock_path.exists());
+        assert_eq!(
+            store
+                .list_refs()
+                .expect("every ref must still exist after both packers run"),
+            vec![
+                Ref {
+                    name: "refs/heads/a".into(),
+                    target: RefTarget::Direct(oid_a),
+                },
+                Ref {
+                    name: "refs/heads/b".into(),
+                    target: RefTarget::Direct(oid_b),
+                },
+            ]
+        );
+        assert!(!git_dir.join("refs/heads/a").exists());
+        assert!(!git_dir.join("refs/heads/b").exists());
+
+        // `auto = true` early return must also release `packed-refs.lock`.
+        store
+            .pack_refs_selected_with_timeout(
+                true,
+                true,
+                0,
+                |_| true,
+                |_, _| Ok(PackRefDecision::Pack { peeled: None }),
+            )
+            .expect("auto pack with no loose refs should succeed");
+        assert!(
+            !lock_path.exists(),
+            "auto early return must not leave packed-refs.lock behind"
+        );
+
+        fs::remove_dir_all(git_dir).expect("test operation should succeed");
+    }
+
+    #[test]
+    fn remove_packed_refs_with_prefix_locks_before_reading() {
+        let git_dir = temp_git_dir();
+        let store =
+            FileRefStore::new(&git_dir, ObjectFormat::Sha1).with_packed_refs_lock_timeout_millis(0);
+        let oid_a = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "ce013625030ba8dba906f756967f9e9ca394464a",
+        )
+        .expect("valid sha1");
+        let oid_b = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+        )
+        .expect("valid sha1");
+        store
+            .write_packed_refs(&[
+                PackedRef {
+                    reference: Ref {
+                        name: "refs/heads/main".into(),
+                        target: RefTarget::Direct(oid_a),
+                    },
+                    peeled: None,
+                },
+                PackedRef {
+                    reference: Ref {
+                        name: "refs/remotes/origin/main".into(),
+                        target: RefTarget::Direct(oid_b),
+                    },
+                    peeled: None,
+                },
+            ])
+            .expect("seeding packed-refs should succeed");
+
+        let lock_path = git_dir.join("packed-refs.lock");
+        fs::write(&lock_path, b"").expect("creating packed-refs.lock should succeed");
+        let err = store
+            .remove_packed_refs_with_prefix("refs/remotes/origin/")
+            .expect_err("remove_packed_refs_with_prefix must fail when packed-refs.lock is held");
+        assert!(
+            matches!(
+                err,
+                GitError::IoKind {
+                    kind: std::io::ErrorKind::AlreadyExists,
+                    ..
+                }
+            ),
+            "expected AlreadyExists lock error, got {err:?}"
+        );
+        fs::remove_file(&lock_path).expect("releasing lock should succeed");
+
+        let removed = store
+            .remove_packed_refs_with_prefix("refs/remotes/origin/")
+            .expect("remove_packed_refs_with_prefix should succeed once lock is free");
+        assert_eq!(removed, 1);
+        assert!(!lock_path.exists());
+        assert_eq!(
+            store.list_refs().expect("listing refs should succeed"),
+            vec![Ref {
+                name: "refs/heads/main".into(),
+                target: RefTarget::Direct(oid_a),
+            }]
+        );
+        fs::remove_dir_all(git_dir).expect("test operation should succeed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn packed_refs_symlink_writers_share_resolved_lock() {
+        let git_dir = temp_git_dir();
+        let real_packed = git_dir.join("packed-refs.target");
+        fs::write(&real_packed, b"").expect("creating symlink target should succeed");
+        std::os::unix::fs::symlink("packed-refs.target", git_dir.join("packed-refs"))
+            .expect("creating packed-refs symlink should succeed");
+
+        let store =
+            FileRefStore::new(&git_dir, ObjectFormat::Sha1).with_packed_refs_lock_timeout_millis(0);
+        let oid_a = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "ce013625030ba8dba906f756967f9e9ca394464a",
+        )
+        .expect("valid sha1");
+        let oid_b = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+        )
+        .expect("valid sha1");
+        let oid_c = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+        )
+        .expect("valid sha1");
+
+        let mut tx = store.transaction();
+        for (name, oid) in [("refs/heads/a", oid_a), ("refs/heads/b", oid_b)] {
+            tx.update(RefUpdate {
+                name: name.into(),
+                expected: None,
+                new: RefTarget::Direct(oid),
+                reflog: None,
+            });
+        }
+        tx.commit().expect("seeding initial refs should succeed");
+        store.pack_refs(true).expect("initial pack should succeed");
+
+        let mut tx = store.transaction();
+        tx.update(RefUpdate {
+            name: "refs/heads/c".into(),
+            expected: None,
+            new: RefTarget::Direct(oid_c),
+            reflog: None,
+        });
+        tx.commit().expect("seeding loose ref c should succeed");
+
+        // While pack_refs holds the resolved symlink target lock (`packed-refs.target.lock`),
+        // both checked deletion and transactional deletion must contend on the same lock
+        // rather than taking a separate `packed-refs.lock` and overlapping.
+        let checked_store = store.clone();
+        let tx_store = store.clone();
+        let mut checked_result = None;
+        let mut tx_result = None;
+        store
+            .pack_refs_selected_with_timeout(
+                true,
+                false,
+                0,
+                |name| name == "refs/heads/c",
+                |_, _| {
+                    if checked_result.is_none() {
+                        checked_result = Some(checked_store.delete_ref_checked(DeleteRef {
+                            name: "refs/heads/a".into(),
+                            expected_old: Some(oid_a),
+                            reflog: None,
+                        }));
+                    }
+                    if tx_result.is_none() {
+                        let mut del_tx = tx_store.transaction();
+                        del_tx.delete_with_precondition(
+                            "refs/heads/b",
+                            RefDeletePrecondition::Direct(Some(oid_b)),
+                            None,
+                        );
+                        tx_result = Some(del_tx.commit());
+                    }
+                    Ok(PackRefDecision::Pack { peeled: None })
+                },
+            )
+            .expect("pack_refs should succeed");
+
+        assert!(
+            matches!(checked_result, Some(Err(RefDeleteError::Locked))),
+            "checked deletion must contend on resolved symlink lock, got {checked_result:?}"
+        );
+        assert!(
+            matches!(tx_result, Some(Err(_))),
+            "transactional deletion must contend on resolved symlink lock, got {tx_result:?}"
+        );
+        assert!(
+            fs::symlink_metadata(git_dir.join("packed-refs"))
+                .expect("packed-refs metadata")
+                .file_type()
+                .is_symlink(),
+            "packed-refs symlink must stay intact"
+        );
+        assert!(
+            !git_dir.join("packed-refs.lock").exists()
+                && !git_dir.join("packed-refs.target.lock").exists(),
+            "no packed-refs lock should remain after pack_refs"
+        );
+
+        // Once pack_refs releases the lock, both deletions succeed through the symlink
+        // while preserving the symlink and `refs/heads/c`.
+        store
+            .delete_ref_checked(DeleteRef {
+                name: "refs/heads/a".into(),
+                expected_old: Some(oid_a),
+                reflog: None,
+            })
+            .expect("checked deletion should succeed once lock is released");
+        let mut del_tx = store.transaction();
+        del_tx.delete_with_precondition(
+            "refs/heads/b",
+            RefDeletePrecondition::Direct(Some(oid_b)),
+            None,
+        );
+        del_tx
+            .commit()
+            .expect("transactional deletion should succeed once lock is released");
+        assert!(
+            fs::symlink_metadata(git_dir.join("packed-refs"))
+                .expect("packed-refs metadata")
+                .file_type()
+                .is_symlink(),
+            "packed-refs symlink must remain a symlink after deletions"
+        );
+        assert_eq!(
+            store.list_refs().expect("listing refs should succeed"),
+            vec![Ref {
+                name: "refs/heads/c".into(),
+                target: RefTarget::Direct(oid_c),
+            }]
+        );
+        fs::remove_dir_all(git_dir).expect("test operation should succeed");
+    }
+
+    #[test]
+    fn delete_ref_checked_does_not_overwrite_intervening_packed_commit_on_loose_remove_error() {
+        let git_dir = temp_git_dir();
+        let store = FileRefStore::new(&git_dir, ObjectFormat::Sha1);
+        let oid_target_old = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "ce013625030ba8dba906f756967f9e9ca394464a",
+        )
+        .expect("valid sha1");
+        let oid_target_new = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+        )
+        .expect("valid sha1");
+        let oid_other = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+        )
+        .expect("valid sha1");
+
+        // Place `refs/heads/target` in packed-refs (at old OID) and advance its loose ref
+        // to new OID, plus create a loose `refs/heads/other`.
+        let mut tx = store.transaction();
+        tx.update(RefUpdate {
+            name: "refs/heads/target".into(),
+            expected: None,
+            new: RefTarget::Direct(oid_target_old),
+            reflog: None,
+        });
+        tx.commit().expect("seeding target ref should succeed");
+        store
+            .pack_refs(true)
+            .expect("packing target should succeed");
+        let mut tx = store.transaction();
+        tx.update(RefUpdate {
+            name: "refs/heads/target".into(),
+            expected: None,
+            new: RefTarget::Direct(oid_target_new),
+            reflog: None,
+        });
+        tx.update(RefUpdate {
+            name: "refs/heads/other".into(),
+            expected: None,
+            new: RefTarget::Direct(oid_other),
+            reflog: None,
+        });
+        tx.commit().expect("seeding loose refs should succeed");
+        assert!(git_dir.join("refs/heads/target").exists());
+
+        // After delete_ref_checked commits packed-refs and releases packed-refs.lock,
+        // another writer packs and prunes `refs/heads/other`, and removing the loose
+        // `refs/heads/target` file fails (replaced with a directory). Checked deletion
+        // must not restore its stale pre-delete packed-refs snapshot over the intervening commit.
+        let packer = store.clone();
+        let target_path = git_dir.join("refs/heads/target");
+        let _guard = install_before_checked_delete_loose_remove_hook(move |path| {
+            if path == target_path {
+                packer
+                    .pack_refs_selected_with_timeout(
+                        true,
+                        false,
+                        0,
+                        |name| name == "refs/heads/other",
+                        |_, _| Ok(PackRefDecision::Pack { peeled: None }),
+                    )
+                    .expect("intervening pack of other ref should succeed after lock release");
+                fs::remove_file(path).expect("remove loose file to inject directory failure");
+                fs::create_dir(path).expect("replace loose file with directory");
+            }
+            Ok(())
+        });
+
+        let err = store
+            .delete_ref_checked(DeleteRef {
+                name: "refs/heads/target".into(),
+                expected_old: Some(oid_target_new),
+                reflog: None,
+            })
+            .expect_err("loose file removal failure must return an error");
+        drop(_guard);
+        assert!(
+            matches!(err, RefDeleteError::Io(_)),
+            "expected Io error on loose remove failure, got {err:?}"
+        );
+        assert!(
+            !git_dir.join("packed-refs.lock").exists(),
+            "packed-refs.lock must not remain"
+        );
+        assert_eq!(
+            store
+                .read_ref("refs/heads/other")
+                .expect("reading intervening packed ref should succeed"),
+            Some(RefTarget::Direct(oid_other)),
+            "intervening packed-refs commit must not be overwritten by checked delete rollback"
+        );
+
+        fs::remove_dir_all(git_dir).expect("test operation should succeed");
+    }
+
+    #[test]
+    fn failed_loose_remove_preserves_newer_loose_ref_and_reflog() {
+        let oid_packed_old = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "ce013625030ba8dba906f756967f9e9ca394464a",
+        )
+        .expect("valid sha1");
+        let oid_loose_new = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+        )
+        .expect("valid sha1");
+        let oid_other = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+        )
+        .expect("valid sha1");
+        let reflog_entry = ReflogEntry {
+            old_oid: oid_packed_old,
+            new_oid: oid_loose_new,
+            committer: b"Tester <tester@example.com> 1700000000 +0000".to_vec(),
+            message: b"advance target".to_vec(),
+        };
+
+        let setup_repo = || {
+            let git_dir = temp_git_dir();
+            let store = FileRefStore::new(&git_dir, ObjectFormat::Sha1);
+            let mut seed = store.transaction();
+            for (name, oid) in [
+                ("refs/heads/target", oid_packed_old),
+                ("refs/heads/other", oid_other),
+            ] {
+                seed.update(RefUpdate {
+                    name: name.into(),
+                    expected: None,
+                    new: RefTarget::Direct(oid),
+                    reflog: None,
+                });
+            }
+            seed.commit().expect("seeding initial refs should succeed");
+            store.pack_refs(true).expect("initial pack should succeed");
+
+            let mut advance = store.transaction();
+            advance.update(RefUpdate {
+                name: "refs/heads/target".into(),
+                expected: Some(RefTarget::Direct(oid_packed_old)),
+                new: RefTarget::Direct(oid_loose_new),
+                reflog: Some(reflog_entry.clone()),
+            });
+            advance
+                .commit()
+                .expect("advancing loose target with reflog should succeed");
+            assert!(git_dir.join("refs/heads/target").exists());
+            (git_dir, store)
+        };
+
+        // 1. Checked deletion: packed-refs is rewritten first, then loose removal fails.
+        // The loose file remains intact so read_ref/list_refs still resolve to the newer
+        // loose value, reflog stays intact, no lock remains, and other packed refs stay untouched.
+        let (git_dir, store) = setup_repo();
+        let target_path = git_dir.join("refs/heads/target");
+        let packed_path = git_dir.join("packed-refs");
+        let hook_packed_path = packed_path.clone();
+        let saw_rewritten_packed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let hook_saw_rewritten_packed = std::rc::Rc::clone(&saw_rewritten_packed);
+        let _guard = install_before_checked_delete_loose_remove_hook(move |path| {
+            if path == target_path {
+                let packed_now = parse_packed_refs(
+                    ObjectFormat::Sha1,
+                    &fs::read(&hook_packed_path).expect("reading rewritten packed-refs"),
+                )
+                .expect("valid rewritten packed-refs");
+                hook_saw_rewritten_packed.set(
+                    !packed_now
+                        .iter()
+                        .any(|entry| entry.reference.name == "refs/heads/target")
+                        && packed_now
+                            .iter()
+                            .any(|entry| entry.reference.name == "refs/heads/other"),
+                );
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected loose ref remove failure",
+                ));
+            }
+            Ok(())
+        });
+
+        let err = store
+            .delete_ref_checked(DeleteRef {
+                name: "refs/heads/target".into(),
+                expected_old: Some(oid_loose_new),
+                reflog: None,
+            })
+            .expect_err("injected loose remove failure must abort checked deletion");
+        drop(_guard);
+        assert!(
+            matches!(err, RefDeleteError::Io(_)),
+            "expected Io error, got {err:?}"
+        );
+        assert!(
+            saw_rewritten_packed.get(),
+            "packed-refs must have been rewritten before the injected loose remove failure"
+        );
+        assert_eq!(
+            store
+                .read_ref("refs/heads/target")
+                .expect("read_ref must succeed"),
+            Some(RefTarget::Direct(oid_loose_new))
+        );
+        assert_eq!(
+            store.list_refs().expect("list_refs must succeed"),
+            vec![
+                Ref {
+                    name: "refs/heads/other".into(),
+                    target: RefTarget::Direct(oid_other),
+                },
+                Ref {
+                    name: "refs/heads/target".into(),
+                    target: RefTarget::Direct(oid_loose_new),
+                },
+            ]
+        );
+        assert_eq!(
+            store
+                .read_reflog("refs/heads/target")
+                .expect("reflog must remain readable"),
+            vec![reflog_entry.clone()]
+        );
+        assert!(!git_dir.join("packed-refs.lock").exists());
+        assert!(!git_dir.join("refs/heads/target.lock").exists());
+        assert_eq!(
+            parse_packed_refs(
+                ObjectFormat::Sha1,
+                &fs::read(&packed_path).expect("packed-refs readable")
+            )
+            .expect("valid packed-refs"),
+            vec![PackedRef {
+                reference: Ref {
+                    name: "refs/heads/other".into(),
+                    target: RefTarget::Direct(oid_other),
+                },
+                peeled: None,
+            }]
+        );
+        fs::remove_dir_all(git_dir).expect("test operation should succeed");
+
+        // 2. Transactional deletion: inject failure at loose removal (action 0) and at
+        // packed-refs apply after loose removal (action 1). In both cases read_ref/list_refs
+        // preserve the newer loose value, reflog stays intact, no locks remain, and other
+        // packed refs remain untouched.
+        for fail_action in [0usize, 1usize] {
+            let (git_dir, store) = setup_repo();
+            set_fail_loose_commit_action_for_test(Some(fail_action));
+            let mut tx = store.transaction();
+            tx.delete_with_precondition(
+                "refs/heads/target",
+                RefDeletePrecondition::Direct(Some(oid_loose_new)),
+                None,
+            );
+            let err = tx
+                .commit()
+                .expect_err("injected transaction failure must abort delete");
+            assert!(
+                err.to_string()
+                    .contains("injected loose ref transaction failure"),
+                "unexpected error for action {fail_action}: {err:?}"
+            );
+            assert_eq!(
+                store
+                    .read_ref("refs/heads/target")
+                    .expect("read_ref must succeed"),
+                Some(RefTarget::Direct(oid_loose_new))
+            );
+            assert_eq!(
+                store.list_refs().expect("list_refs must succeed"),
+                vec![
+                    Ref {
+                        name: "refs/heads/other".into(),
+                        target: RefTarget::Direct(oid_other),
+                    },
+                    Ref {
+                        name: "refs/heads/target".into(),
+                        target: RefTarget::Direct(oid_loose_new),
+                    },
+                ]
+            );
+            assert_eq!(
+                store
+                    .read_reflog("refs/heads/target")
+                    .expect("reflog must remain readable"),
+                vec![reflog_entry.clone()]
+            );
+            assert!(!git_dir.join("packed-refs.lock").exists());
+            assert!(!git_dir.join("refs/heads/target.lock").exists());
+            assert_eq!(
+                store
+                    .read_ref("refs/heads/other")
+                    .expect("other packed ref must remain readable"),
+                Some(RefTarget::Direct(oid_other))
+            );
+            fs::remove_dir_all(git_dir).expect("test operation should succeed");
+        }
     }
 
     fn temp_git_dir() -> PathBuf {
