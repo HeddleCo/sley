@@ -11083,9 +11083,14 @@ ce013625030ba8dba906f756967f9e9ca394464a refs/tags/v1\n\
     }
 
     #[test]
-    fn pack_refs_fails_instead_of_overwriting_when_another_packer_prunes_loose_ref() {
+    fn pack_refs_fails_when_enumerated_loose_ref_vanishes_mid_scan() {
         let git_dir = temp_git_dir();
         let store = FileRefStore::new(&git_dir, ObjectFormat::Sha1);
+        let oid_existing = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+        )
+        .expect("valid sha1");
         let oid_a = ObjectId::from_hex(
             ObjectFormat::Sha1,
             "ce013625030ba8dba906f756967f9e9ca394464a",
@@ -11096,26 +11101,34 @@ ce013625030ba8dba906f756967f9e9ca394464a refs/tags/v1\n\
             "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
         )
         .expect("valid sha1");
+        store
+            .write_packed_refs(&[PackedRef {
+                reference: Ref {
+                    name: "refs/heads/existing".into(),
+                    target: RefTarget::Direct(oid_existing),
+                },
+                peeled: None,
+            }])
+            .expect("seeding initial packed-refs should succeed");
+        let packed_path = git_dir.join("packed-refs");
+        let lock_path = git_dir.join("packed-refs.lock");
+        let packed_before = fs::read(&packed_path).expect("reading initial packed-refs");
         seed_loose_refs(&store, &[("refs/heads/a", oid_a), ("refs/heads/b", oid_b)]);
 
-        // Packer 2 reads an empty packed-refs, then Packer 1 packs and prunes all
-        // loose refs before Packer 2 reads its first loose file. Packer 2 must fail
-        // with NotFound rather than skipping the vanished loose refs and overwriting
-        // packed-refs with its stale empty snapshot.
-        let packer_one = store.clone();
-        let mut packer_one_ran = false;
-        let _guard = install_before_loose_ref_read_hook(move |_| {
-            if !packer_one_ran {
-                packer_one_ran = true;
-                packer_one
-                    .pack_refs(true)
-                    .expect("first packer should succeed");
+        // Unlink one enumerated loose file right before fs::read without touching
+        // packed-refs. `pack_refs` must abort with NotFound, leave packed-refs bytes
+        // untouched, and leave no lock file behind.
+        let mut unlinked = false;
+        let _guard = install_before_loose_ref_read_hook(move |path| {
+            if !unlinked {
+                unlinked = true;
+                fs::remove_file(path).expect("unlinking loose ref inside hook should succeed");
             }
         });
 
         let err = store
             .pack_refs(true)
-            .expect_err("second packer must fail when a loose ref vanishes mid-scan");
+            .expect_err("pack_refs must fail when a loose ref vanishes mid-scan");
         drop(_guard);
         assert!(
             matches!(
@@ -11128,28 +11141,18 @@ ce013625030ba8dba906f756967f9e9ca394464a refs/tags/v1\n\
             "expected NotFound error, got {err:?}"
         );
         assert_eq!(
-            store
-                .list_refs()
-                .expect("packed refs from first packer must remain intact"),
-            vec![
-                Ref {
-                    name: "refs/heads/a".into(),
-                    target: RefTarget::Direct(oid_a),
-                },
-                Ref {
-                    name: "refs/heads/b".into(),
-                    target: RefTarget::Direct(oid_b),
-                },
-            ]
+            fs::read(&packed_path).expect("packed-refs should still be readable"),
+            packed_before,
+            "packed-refs bytes must remain unchanged after failed pack_refs"
+        );
+        assert!(
+            !lock_path.exists(),
+            "packed-refs.lock must not remain after failed pack_refs"
         );
 
-        // `pack_refs_auto_required` must also stop on NotFound rather than under-counting.
-        let oid_c = ObjectId::from_hex(
-            ObjectFormat::Sha1,
-            "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
-        )
-        .expect("valid sha1");
-        seed_loose_refs(&store, &[("refs/heads/c", oid_c)]);
+        // `pack_refs_auto_required` must also stop on NotFound rather than under-counting,
+        // without changing packed-refs or leaving a lock behind.
+        seed_loose_refs(&store, &[("refs/heads/c", oid_a)]);
         let c_path = git_dir.join("refs/heads/c");
         let _guard = install_before_loose_ref_read_hook(move |path| {
             if path == c_path {
@@ -11169,6 +11172,15 @@ ce013625030ba8dba906f756967f9e9ca394464a refs/tags/v1\n\
                 }
             ),
             "expected NotFound error, got {err:?}"
+        );
+        assert_eq!(
+            fs::read(&packed_path).expect("packed-refs should still be readable"),
+            packed_before,
+            "packed-refs bytes must remain unchanged after failed pack_refs_auto_required"
+        );
+        assert!(
+            !lock_path.exists(),
+            "packed-refs.lock must not remain after failed pack_refs_auto_required"
         );
 
         fs::remove_dir_all(git_dir).expect("test operation should succeed");
