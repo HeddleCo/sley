@@ -831,3 +831,63 @@ fn check_ignore_linked_worktree_honors_core_ignorecase_like_upstream_git() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[test]
+fn check_ignore_tracked_paths_skip_symlinked_gitignore_like_upstream_git() {
+    use std::os::unix::fs::symlink;
+
+    let root = unique_temp_dir("check-ignore-symlink-gitignore");
+    let env_root = root.join("env");
+    let repo = root.join("repo");
+    fs::create_dir_all(env_root.join("home")).expect("create isolated HOME");
+    fs::create_dir_all(env_root.join("xdg")).expect("create isolated XDG_CONFIG_HOME");
+    fs::write(env_root.join("gitconfig"), b"").expect("create isolated GIT_CONFIG_GLOBAL");
+    fs::create_dir_all(&repo).expect("create temp repo");
+
+    let run_git = |args: &[&str]| -> Output {
+        run_isolated_output(sley_testkit::oracle_git(), &repo, &env_root, args, None)
+    };
+    let run_sley = |args: &[&str]| -> Output {
+        run_isolated_output(sley_testkit::sley_bin!(), &repo, &env_root, args, None)
+    };
+
+    assert!(run_git(&["init", "-q", "-b", "main"]).status.success());
+    fs::write(repo.join("tracked.txt"), b"tracked\n").expect("write tracked file");
+    assert!(run_git(&["add", "tracked.txt"]).status.success());
+
+    let outside = root.join("outside-gitignore");
+    fs::write(&outside, b"tracked.txt\n").expect("write outside gitignore");
+    symlink(&outside, repo.join(".gitignore")).expect("symlink .gitignore");
+
+    // Without --no-index, tracked paths are filtered out before ignore files are
+    // loaded, so a symlinked .gitignore must not be accessed.
+    for args in [
+        vec!["check-ignore", "tracked.txt"],
+        vec!["check-ignore", "-v", "-n", "tracked.txt"],
+    ] {
+        let expected = run_git(&args);
+        let actual = run_sley(&args);
+        assert_same_output(actual, expected, &args);
+    }
+
+    // With --no-index, the index is bypassed and .gitignore is consulted, so
+    // both Git and sley report an access diagnostic on stderr and exit 1.
+    let no_index_args = ["check-ignore", "--no-index", "tracked.txt"];
+    let expected = run_git(&no_index_args);
+    let actual = run_sley(&no_index_args);
+    assert_eq!(actual.status.code(), expected.status.code());
+    assert_eq!(actual.stdout, expected.stdout);
+    assert!(
+        String::from_utf8_lossy(&expected.stderr).contains("unable to access"),
+        "expected git stderr to report symlinked .gitignore: {}",
+        String::from_utf8_lossy(&expected.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&actual.stderr).contains("unable to access"),
+        "expected sley stderr to report symlinked .gitignore: {}",
+        String::from_utf8_lossy(&actual.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

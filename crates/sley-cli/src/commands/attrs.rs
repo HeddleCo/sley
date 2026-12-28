@@ -111,16 +111,12 @@ pub(crate) fn cmd_check_ignore(
     } else {
         check_ignore_tracked_paths(git_dir, format)?
     };
-    let ignores = sley_worktree::StandardIgnoreMatcher::from_worktree_root_and_git_dir(
-        cli_session.precompose_unicode(),
-        worktree_root,
-        git_dir,
-    )?;
+    let mut ignores = None;
     let mut stdout = io::stdout().lock();
     let terminator = if z { b'\0' } else { b'\n' };
     let mut matched_any = false;
-    let process_path = |display_path: Vec<u8>,
-                        stdout: &mut std::io::StdoutLock<'_>|
+    let mut process_path = |display_path: Vec<u8>,
+                            stdout: &mut std::io::StdoutLock<'_>|
      -> Result<bool> {
         let path_arg = String::from_utf8_lossy(&display_path);
         let git_path = normalize_ls_files_pathspec(prefix.as_bytes(), &path_arg)?;
@@ -133,6 +129,16 @@ pub(crate) fn cmd_check_ignore(
         let ignore_match = if tracked_paths.contains(&git_path) {
             None
         } else {
+            let ignores = match ignores.as_ref() {
+                Some(ignores) => ignores,
+                None => ignores.insert(
+                    sley_worktree::StandardIgnoreMatcher::from_worktree_root_and_git_dir(
+                        cli_session.precompose_unicode(),
+                        worktree_root,
+                        git_dir,
+                    )?,
+                ),
+            };
             ignores.match_for(&git_path, absolute.is_dir())
         };
         let path_matched = ignore_match
