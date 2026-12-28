@@ -711,8 +711,8 @@ mod tests {
             .expect("test operation should succeed");
         let borrowed = BorrowedIndex::parse(index_bytes.as_ref(), ObjectFormat::Sha1)
             .expect("test operation should succeed");
-        let mut ignores =
-            IgnoreMatcher::from_worktree_base(&root).expect("test operation should succeed");
+        let mut ignores = IgnoreMatcher::from_worktree_base(&root, &git_dir)
+            .expect("test operation should succeed");
         let paths = status_untracked_paths_from_borrowed_index(
             sley_core::PrecomposeUnicode::default(),
             &root,

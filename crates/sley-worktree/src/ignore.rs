@@ -207,6 +207,7 @@ pub fn untracked_paths_with_options(
     let ignores = IgnoreMatcher::from_sources(
         precompose,
         worktree_root,
+        git_dir,
         options.exclude_standard,
         &options.exclude_patterns,
         &options.exclude_per_directory,
@@ -602,9 +603,12 @@ pub fn path_matches_ignore_with_per_directory(
     exclude_patterns: &[Vec<u8>],
     exclude_per_directory: &[String],
 ) -> Result<bool> {
+    let worktree_root = worktree_root.as_ref();
+    let git_dir = worktree_git_dir(worktree_root);
     let ignores = IgnoreMatcher::from_sources(
         precompose,
-        worktree_root.as_ref(),
+        worktree_root,
+        &git_dir,
         exclude_standard,
         exclude_patterns,
         exclude_per_directory,
@@ -620,9 +624,12 @@ pub fn ignored_index_entries<'a>(
     exclude_patterns: &[Vec<u8>],
     exclude_per_directory: &[String],
 ) -> Result<Vec<&'a IndexEntry>> {
+    let worktree_root = worktree_root.as_ref();
+    let git_dir = worktree_git_dir(worktree_root);
     let ignores = IgnoreMatcher::from_sources(
         precompose,
-        worktree_root.as_ref(),
+        worktree_root,
+        &git_dir,
         exclude_standard,
         exclude_patterns,
         exclude_per_directory,
@@ -1794,7 +1801,7 @@ pub(crate) fn build_untracked_cache(
         stat_cache: &stat_cache,
         tracked_dirs: &tracked_dirs,
     };
-    let mut ignores = IgnoreMatcher::from_worktree_base(worktree_root)?;
+    let mut ignores = IgnoreMatcher::from_worktree_base(worktree_root, git_dir)?;
     let mut cache = UntrackedCache::new(
         format,
         untracked_cache_ident(worktree_root),
@@ -2822,8 +2829,9 @@ impl IgnoreMatcher {
         );
     }
 
-    fn configure_from_repo(&mut self, root: &Path, git_dir: &Path) {
-        let Ok(config) = sley_config::read_effective_worktree_config(git_dir, None) else {
+    fn configure_from_repo(&mut self, root: &Path, git_dir: &Path, common_git_dir: &Path) {
+        let Ok(config) = sley_config::read_effective_worktree_config(git_dir, Some(common_git_dir))
+        else {
             read_default_global_excludes_file(&mut self.patterns);
             return;
         };
@@ -2846,15 +2854,16 @@ impl IgnoreMatcher {
     fn from_sources(
         precompose: sley_core::PrecomposeUnicode,
         root: &Path,
+        git_dir: &Path,
         exclude_standard: bool,
         patterns: &[Vec<u8>],
         per_directory: &[String],
     ) -> Result<Self> {
         let mut matcher = if exclude_standard {
-            Self::from_worktree_root(precompose, root)?
+            Self::from_worktree_root_and_git_dir(precompose, root, git_dir)?
         } else {
             let mut matcher = Self::default();
-            matcher.configure_case_sensitivity(&root.join(".git"));
+            matcher.configure_case_sensitivity(git_dir);
             matcher
         };
         matcher.extend_patterns(patterns);
@@ -2863,20 +2872,18 @@ impl IgnoreMatcher {
     }
 
     /// Builds only the repository-wide ignore sources — `core.excludesFile` (or the
-    /// default global) and `$GIT_DIR/info/exclude` — *without* walking the worktree
-    /// for `.gitignore`. The caller folds each directory's `.gitignore` into the
-    /// matcher as it descends (see [`read_dir_ignore_patterns`]), so status reads
-    /// the tree exactly once instead of doing a separate full-tree ignore pass.
-    pub(crate) fn from_worktree_base(root: &Path) -> Result<Self> {
+    /// default global) and `$GIT_COMMON_DIR/info/exclude` — *without* walking the
+    /// worktree for `.gitignore`. The caller folds each directory's `.gitignore`
+    /// into the matcher as it descends (see [`read_dir_ignore_patterns`]), so
+    /// status reads the tree exactly once instead of doing a separate full-tree
+    /// ignore pass.
+    pub(crate) fn from_worktree_base(root: &Path, git_dir: &Path) -> Result<Self> {
+        let common_git_dir = common_git_dir_for_git_dir(git_dir)?;
         let mut matcher = Self::default();
-        let git_dir = root.join(".git");
-        matcher.configure_from_repo(root, &git_dir);
-        read_ignore_patterns(
-            git_dir.join("info").join("exclude"),
-            &mut matcher.patterns,
-            &[],
-            b".git/info/exclude",
-        );
+        matcher.configure_from_repo(root, git_dir, &common_git_dir);
+        let info_exclude = common_git_dir.join("info").join("exclude");
+        let info_source = info_exclude_source(root, &common_git_dir, &info_exclude);
+        read_ignore_patterns(info_exclude, &mut matcher.patterns, &[], &info_source);
         matcher.rebuild_buckets();
         Ok(matcher)
     }
@@ -2885,7 +2892,8 @@ impl IgnoreMatcher {
         precompose: sley_core::PrecomposeUnicode,
         root: &Path,
     ) -> Result<Self> {
-        Self::from_worktree_root_and_git_dir(precompose, root, &root.join(".git"))
+        let git_dir = worktree_git_dir(root);
+        Self::from_worktree_root_and_git_dir(precompose, root, &git_dir)
     }
 
     pub(crate) fn from_worktree_root_and_git_dir(
@@ -2893,15 +2901,7 @@ impl IgnoreMatcher {
         root: &Path,
         git_dir: &Path,
     ) -> Result<Self> {
-        let mut matcher = Self::default();
-        matcher.configure_from_repo(root, git_dir);
-        read_ignore_patterns(
-            git_dir.join("info").join("exclude"),
-            &mut matcher.patterns,
-            &[],
-            b".git/info/exclude",
-        );
-        matcher.rebuild_buckets();
+        let mut matcher = Self::from_worktree_base(root, git_dir)?;
         collect_per_directory_patterns_into_matcher(
             precompose,
             root,
@@ -3222,6 +3222,32 @@ impl IgnoreMatcher {
         }
         self.buckets = buckets;
     }
+}
+
+fn worktree_git_dir(root: &Path) -> PathBuf {
+    let dot_git = root.join(".git");
+    if dot_git.is_file()
+        && let Ok(contents) = fs::read_to_string(&dot_git)
+        && let Some(target) = contents.trim().strip_prefix("gitdir:")
+    {
+        let target = PathBuf::from(target.trim());
+        return if target.is_absolute() {
+            target
+        } else {
+            root.join(target)
+        };
+    }
+    dot_git
+}
+
+fn info_exclude_source(root: &Path, common_git_dir: &Path, info_exclude: &Path) -> Vec<u8> {
+    let dot_git = root.join(".git");
+    if common_git_dir == dot_git
+        || (dot_git.is_dir() && paths_refer_to_same_dir(common_git_dir, &dot_git))
+    {
+        return b".git/info/exclude".to_vec();
+    }
+    info_exclude.to_string_lossy().into_owned().into_bytes()
 }
 
 #[cfg(test)]
