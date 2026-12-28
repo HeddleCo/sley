@@ -10361,6 +10361,146 @@ ce013625030ba8dba906f756967f9e9ca394464a refs/tags/v1\n\
         fs::remove_dir_all(git_dir).expect("test operation should succeed");
     }
 
+    #[test]
+    fn pack_refs_locks_packed_refs_before_reading_against_concurrent_packer() {
+        let git_dir = temp_git_dir();
+        let store = FileRefStore::new(&git_dir, ObjectFormat::Sha1);
+        let oid_a = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "ce013625030ba8dba906f756967f9e9ca394464a",
+        )
+        .expect("valid sha1");
+        let oid_b = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+        )
+        .expect("valid sha1");
+        let mut tx = store.transaction();
+        for (name, oid) in [("refs/heads/a", oid_a), ("refs/heads/b", oid_b)] {
+            tx.update(RefUpdate {
+                name: name.into(),
+                expected: None,
+                new: RefTarget::Direct(oid),
+                reflog: None,
+            });
+        }
+        tx.commit().expect("seeding loose refs should succeed");
+
+        // Packer 2 starts packing `refs/heads/b`. While Packer 2 is in `decide`
+        // (after reading packed-refs and loose refs, before writing packed-refs),
+        // Packer 1 tries to pack and prune `refs/heads/a`. Because Packer 2 must
+        // already hold `packed-refs.lock`, Packer 1 must be rejected rather than
+        // packing and pruning `refs/heads/a` before Packer 2 overwrites packed-refs.
+        let packer_one = store.clone();
+        let lock_path = git_dir.join("packed-refs.lock");
+        let mut lock_held_during_decide = false;
+        let mut packer_one_result: Option<Result<Vec<PackedRef>>> = None;
+        store
+            .pack_refs_selected_with_timeout(
+                true,
+                false,
+                0,
+                |name| name == "refs/heads/b",
+                |_, _| {
+                    lock_held_during_decide = lock_path.exists();
+                    if packer_one_result.is_none() {
+                        packer_one_result = Some(packer_one.pack_refs_selected_with_timeout(
+                            true,
+                            false,
+                            0,
+                            |name| name == "refs/heads/a",
+                            |_, _| Ok(PackRefDecision::Pack { peeled: None }),
+                        ));
+                    }
+                    Ok(PackRefDecision::Pack { peeled: None })
+                },
+            )
+            .expect("second packer should succeed");
+
+        assert!(
+            !lock_path.exists(),
+            "packed-refs.lock must be released after pack_refs finishes"
+        );
+        assert_eq!(
+            store
+                .list_refs()
+                .expect("every ref must survive concurrent pack_refs"),
+            vec![
+                Ref {
+                    name: "refs/heads/a".into(),
+                    target: RefTarget::Direct(oid_a),
+                },
+                Ref {
+                    name: "refs/heads/b".into(),
+                    target: RefTarget::Direct(oid_b),
+                },
+            ]
+        );
+        assert!(
+            lock_held_during_decide,
+            "packed-refs.lock must be held before reading and deciding refs"
+        );
+        let first_err = packer_one_result
+            .expect("first packer should have been invoked")
+            .expect_err("first packer must be blocked while second packer holds packed-refs.lock");
+        assert!(
+            matches!(
+                first_err,
+                GitError::IoKind {
+                    kind: std::io::ErrorKind::AlreadyExists,
+                    ..
+                }
+            ),
+            "expected AlreadyExists lock error, got {first_err:?}"
+        );
+
+        // Once Packer 2 releases the lock, Packer 1 runs next and preserves both refs.
+        store
+            .pack_refs_selected_with_timeout(
+                true,
+                false,
+                0,
+                |name| name == "refs/heads/a",
+                |_, _| Ok(PackRefDecision::Pack { peeled: None }),
+            )
+            .expect("first packer should succeed after lock is released");
+        assert!(!lock_path.exists());
+        assert_eq!(
+            store
+                .list_refs()
+                .expect("every ref must still exist after both packers run"),
+            vec![
+                Ref {
+                    name: "refs/heads/a".into(),
+                    target: RefTarget::Direct(oid_a),
+                },
+                Ref {
+                    name: "refs/heads/b".into(),
+                    target: RefTarget::Direct(oid_b),
+                },
+            ]
+        );
+        assert!(!git_dir.join("refs/heads/a").exists());
+        assert!(!git_dir.join("refs/heads/b").exists());
+
+        // `auto = true` early return must also release `packed-refs.lock`.
+        store
+            .pack_refs_selected_with_timeout(
+                true,
+                true,
+                0,
+                |_| true,
+                |_, _| Ok(PackRefDecision::Pack { peeled: None }),
+            )
+            .expect("auto pack with no loose refs should succeed");
+        assert!(
+            !lock_path.exists(),
+            "auto early return must not leave packed-refs.lock behind"
+        );
+
+        fs::remove_dir_all(git_dir).expect("test operation should succeed");
+    }
+
     fn temp_git_dir() -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "sley-refs-{}-{}",
