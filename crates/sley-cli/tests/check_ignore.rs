@@ -408,3 +408,322 @@ fn check_ignore_sha256_tracked_paths_match_upstream_git() {
     };
     let _ = fs::remove_dir_all(&root);
 }
+
+fn run_isolated_output(
+    program: &str,
+    cwd: &Path,
+    env_root: &Path,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+) -> Output {
+    let home = env_root.join("home");
+    let xdg = env_root.join("xdg");
+    let global_config = env_root.join("gitconfig");
+    let mut command = Command::new(program);
+    command
+        .current_dir(cwd)
+        .args(args)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("GIT_CONFIG_GLOBAL", &global_config)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_SYSTEM")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if stdin.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    let mut child = command
+        .spawn()
+        .unwrap_or_else(|err| panic!("failed to run {program} {args:?}: {err}"));
+    if let Some(stdin) = stdin {
+        sley_testkit::write_stdin_tolerating_early_exit(
+            child.stdin.as_mut().expect("stdin pipe"),
+            stdin,
+        );
+    }
+    child
+        .wait_with_output()
+        .unwrap_or_else(|err| panic!("failed to wait for {program} {args:?}: {err}"))
+}
+
+#[test]
+fn check_ignore_honors_core_ignorecase_like_upstream_git() {
+    let root = unique_temp_dir("check-ignore-ignorecase");
+    let env_root = root.join("env");
+    let repo = root.join("repo");
+    fs::create_dir_all(env_root.join("home")).expect("create isolated HOME");
+    fs::create_dir_all(env_root.join("xdg")).expect("create isolated XDG_CONFIG_HOME");
+    fs::write(env_root.join("gitconfig"), b"").expect("create isolated GIT_CONFIG_GLOBAL");
+    fs::create_dir_all(&repo).expect("create temp repo");
+
+    let run_git = |args: &[&str], stdin: Option<&[u8]>| -> Output {
+        run_isolated_output(sley_testkit::oracle_git(), &repo, &env_root, args, stdin)
+    };
+    let run_sley = |args: &[&str], stdin: Option<&[u8]>| -> Output {
+        run_isolated_output(sley_testkit::sley_bin!(), &repo, &env_root, args, stdin)
+    };
+
+    assert!(
+        run_git(&["init", "-q", "-b", "main"], None)
+            .status
+            .success()
+    );
+    let excludes_file = root.join("global-excludes");
+    fs::write(&excludes_file, b"globitem\n").expect("write global excludes");
+    assert!(
+        run_git(
+            &[
+                "config",
+                "core.excludesFile",
+                excludes_file.to_str().expect("utf8 path"),
+            ],
+            None,
+        )
+        .status
+        .success()
+    );
+
+    fs::write(
+        repo.join(".gitignore"),
+        b"foo\ndir/bar\nign-dir/\n*.log\n!KEEP.LOG\n**/deep/leaf\npre*\n*suf\na/*/b\nc[a-c].txt\n\\Baz\n",
+    )
+    .expect("write root gitignore");
+    fs::create_dir_all(repo.join("sub")).expect("create sub dir");
+    fs::write(repo.join("sub/.gitignore"), b"nested\n").expect("write sub gitignore");
+    fs::write(repo.join(".git/info/exclude"), b"infoitem\n").expect("write info/exclude");
+
+    for rel in [
+        "FOO",
+        "DIR/BAR",
+        "DIR/other",
+        "IGN-DIR/a.txt",
+        "OTHER.LOG",
+        "keep.log",
+        "KEEP.LOG",
+        "x/DEEP/LEAF",
+        "PRE1",
+        "1SUF",
+        "A/mid/B",
+        "CA.TXT",
+        "baz",
+        "Baz",
+        "BAZ",
+        "sub/NESTED",
+        "INFOITEM",
+        "GLOBITEM",
+        "TRACKED.LOG",
+        "visible.txt",
+    ] {
+        let full = repo.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("create fixture parent");
+        }
+        fs::write(&full, b"x\n").expect("write fixture file");
+    }
+    assert!(
+        run_git(&["add", "-f", "TRACKED.LOG"], None)
+            .status
+            .success()
+    );
+
+    let paths = [
+        "FOO",
+        "DIR/BAR",
+        "DIR/other",
+        "IGN-DIR",
+        "IGN-DIR/a.txt",
+        "OTHER.LOG",
+        "keep.log",
+        "KEEP.LOG",
+        "x/DEEP/LEAF",
+        "PRE1",
+        "1SUF",
+        "A/mid/B",
+        "CA.TXT",
+        "baz",
+        "Baz",
+        "BAZ",
+        "sub/NESTED",
+        "SUB/NESTED",
+        "INFOITEM",
+        "GLOBITEM",
+        "TRACKED.LOG",
+        "visible.txt",
+    ];
+    let stdin_payload = format!("{}\n", paths.join("\n")).into_bytes();
+
+    for setting in [None, Some("false"), Some("true")] {
+        match setting {
+            None => {
+                let _ = run_git(&["config", "--unset", "core.ignorecase"], None);
+            }
+            Some(value) => {
+                assert!(
+                    run_git(&["config", "core.ignorecase", value], None)
+                        .status
+                        .success()
+                );
+            }
+        }
+        let mut plain = vec!["check-ignore"];
+        plain.extend_from_slice(&paths);
+        let mut verbose = vec!["check-ignore", "-v"];
+        verbose.extend_from_slice(&paths);
+        let mut verbose_non_matching = vec!["check-ignore", "-v", "-n"];
+        verbose_non_matching.extend_from_slice(&paths);
+
+        for (args, stdin) in [
+            (plain, None),
+            (verbose, None),
+            (verbose_non_matching, None),
+            (
+                vec!["check-ignore", "--no-index", "-v", "TRACKED.LOG"],
+                None,
+            ),
+            (
+                vec!["check-ignore", "--stdin", "-v"],
+                Some(stdin_payload.as_slice()),
+            ),
+        ] {
+            let expected = run_git(&args, stdin);
+            let actual = run_sley(&args, stdin);
+            assert_same_output(actual, expected, &args);
+        }
+    }
+
+    for override_val in ["false", "true"] {
+        let cfg = format!("core.ignorecase={override_val}");
+        let args = ["-c", cfg.as_str(), "check-ignore", "-v", "FOO", "DIR/BAR"];
+        let expected = run_git(&args, None);
+        let actual = run_sley(&args, None);
+        assert_same_output(actual, expected, &args);
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn check_ignore_reads_core_ignorecase_once_per_command() {
+    let root = unique_temp_dir("check-ignore-icase-once");
+    let env_root = root.join("env");
+    let repo = root.join("repo");
+    fs::create_dir_all(env_root.join("home")).expect("create isolated HOME");
+    fs::create_dir_all(env_root.join("xdg")).expect("create isolated XDG_CONFIG_HOME");
+    fs::write(env_root.join("gitconfig"), b"").expect("create isolated GIT_CONFIG_GLOBAL");
+    fs::create_dir_all(&repo).expect("create temp repo");
+
+    assert!(
+        run_isolated_output(
+            sley_testkit::oracle_git(),
+            &repo,
+            &env_root,
+            &["init", "-q", "-b", "main"],
+            None,
+        )
+        .status
+        .success()
+    );
+    assert!(
+        run_isolated_output(
+            sley_testkit::oracle_git(),
+            &repo,
+            &env_root,
+            &["config", "core.ignorecase", "true"],
+            None,
+        )
+        .status
+        .success()
+    );
+    fs::write(repo.join(".gitignore"), b"foo\n*.log\n").expect("write gitignore");
+    fs::write(repo.join("FOO"), b"x\n").expect("write FOO");
+    fs::write(repo.join("OTHER.LOG"), b"x\n").expect("write OTHER.LOG");
+
+    let home = env_root.join("home");
+    let xdg = env_root.join("xdg");
+    let global_config = env_root.join("gitconfig");
+    let mut child = Command::new(sley_testkit::sley_bin!())
+        .current_dir(&repo)
+        .args(["check-ignore", "--stdin"])
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("GIT_CONFIG_GLOBAL", &global_config)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_SYSTEM")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sley check-ignore --stdin");
+
+    let mut stdin = child.stdin.take().expect("stdin pipe");
+    let mut stdout = child.stdout.take().expect("stdout pipe");
+    let (tx, rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for expected_len in [b"FOO\n".len(), b"OTHER.LOG\n".len()] {
+            let mut buf = vec![0u8; expected_len];
+            let res = stdout.read_exact(&mut buf).map(|()| buf);
+            let stop = res.is_err();
+            if tx.send(res).is_err() || stop {
+                break;
+            }
+        }
+    });
+
+    stdin.write_all(b"FOO\n").expect("write first path");
+    stdin.flush().expect("flush first path");
+    let first = match rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(bytes)) => bytes,
+        other => {
+            let _ = child.kill();
+            drop(stdin);
+            let _ = child.wait();
+            reader.join().expect("join reader");
+            let _ = fs::remove_dir_all(&root);
+            panic!("first check-ignore --stdin response failed: {other:?}");
+        }
+    };
+    assert_eq!(first, b"FOO\n");
+
+    // Flip core.ignorecase to false on disk while check-ignore is still running.
+    // Because the setting must be read once per command (not per path), the
+    // second path must still match under core.ignorecase=true.
+    assert!(
+        run_isolated_output(
+            sley_testkit::oracle_git(),
+            &repo,
+            &env_root,
+            &["config", "core.ignorecase", "false"],
+            None,
+        )
+        .status
+        .success()
+    );
+
+    stdin.write_all(b"OTHER.LOG\n").expect("write second path");
+    stdin.flush().expect("flush second path");
+    let second = match rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(bytes)) => bytes,
+        other => {
+            let _ = child.kill();
+            drop(stdin);
+            let _ = child.wait();
+            reader.join().expect("join reader");
+            let _ = fs::remove_dir_all(&root);
+            panic!("second check-ignore --stdin response failed: {other:?}");
+        }
+    };
+    assert_eq!(second, b"OTHER.LOG\n");
+
+    drop(stdin);
+    assert!(
+        child.wait().expect("wait for sley check-ignore").success(),
+        "sley check-ignore --stdin should exit 0"
+    );
+    reader.join().expect("join reader");
+    let _ = fs::remove_dir_all(&root);
+}
