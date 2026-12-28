@@ -1606,20 +1606,36 @@ impl FileRefStore {
             }
             return Ok(refs.into_values().collect());
         }
-        let mut refs = Vec::new();
+        const MAX_PACKED_REFS_READS: usize = 3;
         let packed_path = self.storage_dir.join("packed-refs");
-        #[cfg(test)]
-        record_packed_refs_read_for_test();
-        if packed_path.exists() {
-            for packed in
-                parse_packed_refs_with_prefix(self.format, &fs::read(packed_path)?, prefix)?
-            {
-                refs.push(packed.reference);
+        let mut attempts = 0usize;
+        let (mut refs, loose_refs) = loop {
+            attempts += 1;
+            let mut refs = Vec::new();
+            #[cfg(test)]
+            record_packed_refs_read_for_test();
+            match fs::read(&packed_path) {
+                Ok(bytes) => {
+                    for packed in parse_packed_refs_with_prefix(self.format, &bytes, prefix)? {
+                        refs.push(packed.reference);
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
             }
-        }
-        let mut loose_refs = BTreeMap::new();
-        self.collect_loose_refs_with_prefix(prefix, &mut loose_refs)?;
-        self.collect_current_worktree_loose_refs_with_prefix(prefix, &mut loose_refs)?;
+            let mut loose_refs = BTreeMap::new();
+            let missing = match self.collect_loose_refs_with_prefix(prefix, &mut loose_refs)? {
+                Some(err) => Some(err),
+                None => {
+                    self.collect_current_worktree_loose_refs_with_prefix(prefix, &mut loose_refs)?
+                }
+            };
+            match missing {
+                None => break (refs, loose_refs),
+                Some(_) if attempts < MAX_PACKED_REFS_READS => continue,
+                Some(err) => return Err(err.into()),
+            }
+        };
         if !loose_refs.is_empty() {
             refs.retain(|reference| !loose_refs.contains_key(&reference.name));
             refs.extend(loose_refs.into_values());
@@ -1845,7 +1861,7 @@ impl FileRefStore {
         let mut loose_refs = BTreeMap::new();
         let refs_dir = self.storage_dir.join("refs");
         if refs_dir.exists() {
-            self.collect_loose_refs(&refs_dir, "refs", &mut loose_refs)?;
+            self.collect_loose_refs(&refs_dir, "refs", &mut loose_refs, MissingLooseAction::Skip)?;
         }
         let loose_refs = loose_refs
             .into_values()
@@ -1897,7 +1913,7 @@ impl FileRefStore {
         let mut loose_refs = BTreeMap::new();
         let refs_dir = self.storage_dir.join("refs");
         if refs_dir.exists() {
-            self.collect_loose_refs(&refs_dir, "refs", &mut loose_refs)?;
+            self.collect_loose_refs(&refs_dir, "refs", &mut loose_refs, MissingLooseAction::Skip)?;
         }
         let count = loose_refs
             .values()
@@ -2434,7 +2450,11 @@ impl FileRefStore {
         }
         #[cfg(test)]
         maybe_run_before_loose_ref_read(&path);
-        let bytes = fs::read(path)?;
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
         if loose_ref_bytes_are_reftable_sentinel(name, &bytes) {
             return Ok(None);
         }
@@ -2443,10 +2463,12 @@ impl FileRefStore {
 
     fn read_packed_ref(&self, name: &str) -> Result<Option<PackedRef>> {
         let path = self.storage_dir.join("packed-refs");
-        if !path.exists() {
-            return Ok(None);
-        }
-        Ok(parse_packed_refs(self.format, &fs::read(path)?)?
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        Ok(parse_packed_refs(self.format, &bytes)?
             .into_iter()
             .find(|reference| reference.reference.name == name))
     }
@@ -3099,26 +3121,51 @@ impl FileRefStore {
         dir: &Path,
         prefix: &str,
         refs: &mut BTreeMap<String, Ref>,
-    ) -> Result<()> {
-        for entry in fs::read_dir(dir)? {
+        on_missing: MissingLooseAction,
+    ) -> Result<Option<std::io::Error>> {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Some(err)),
+            Err(err) => return Err(err.into()),
+        };
+        let mut first_missing = None;
+        for entry in entries {
             let entry = entry?;
             let path = entry.path();
             let name = format!("{prefix}/{}", entry.file_name().to_string_lossy());
             if path.is_dir() {
-                self.collect_loose_refs(&path, &name, refs)?;
+                if let Some(err) = self.collect_loose_refs(&path, &name, refs, on_missing)? {
+                    if on_missing == MissingLooseAction::AbortPass {
+                        return Ok(Some(err));
+                    }
+                    first_missing.get_or_insert(err);
+                }
             } else if !name.ends_with(".lock") {
                 #[cfg(test)]
                 maybe_run_before_loose_ref_read(&path);
                 let bytes = match fs::read(&path) {
                     Ok(bytes) => bytes,
-                    Err(err)
-                        if entry.file_type()?.is_symlink()
+                    Err(err) => {
+                        let is_symlink = match entry.file_type() {
+                            Ok(file_type) => file_type.is_symlink(),
+                            Err(ft_err) if ft_err.kind() == std::io::ErrorKind::NotFound => false,
+                            Err(ft_err) => return Err(ft_err.into()),
+                        };
+                        if is_symlink
                             && (err.kind() == std::io::ErrorKind::NotFound
-                                || err.kind() == std::io::ErrorKind::NotADirectory) =>
-                    {
-                        continue;
+                                || err.kind() == std::io::ErrorKind::NotADirectory)
+                        {
+                            continue;
+                        }
+                        if err.kind() == std::io::ErrorKind::NotFound {
+                            if on_missing == MissingLooseAction::AbortPass {
+                                return Ok(Some(err));
+                            }
+                            first_missing.get_or_insert(err);
+                            continue;
+                        }
+                        return Err(err.into());
                     }
-                    Err(err) => return Err(err.into()),
                 };
                 if loose_ref_bytes_are_reftable_sentinel(&name, &bytes) {
                     continue;
@@ -3137,7 +3184,7 @@ impl FileRefStore {
                 }
             }
         }
-        Ok(())
+        Ok(first_missing)
     }
 
     fn collect_loose_ref_snapshot(
@@ -3206,7 +3253,7 @@ impl FileRefStore {
         &self,
         prefix: &str,
         refs: &mut BTreeMap<String, Ref>,
-    ) -> Result<()> {
+    ) -> Result<Option<std::io::Error>> {
         self.collect_loose_refs_with_prefix_from_base(&self.storage_dir, prefix, refs)
     }
 
@@ -3214,10 +3261,10 @@ impl FileRefStore {
         &self,
         prefix: &str,
         refs: &mut BTreeMap<String, Ref>,
-    ) -> Result<()> {
+    ) -> Result<Option<std::io::Error>> {
         let base = self.current_worktree_storage_dir();
         if base == self.storage_dir {
-            return Ok(());
+            return Ok(None);
         }
         for namespace in CURRENT_WORKTREE_REF_PREFIXES {
             if ref_prefixes_overlap(prefix, namespace) {
@@ -3226,10 +3273,14 @@ impl FileRefStore {
                 } else {
                     namespace
                 };
-                self.collect_loose_refs_with_prefix_from_base(&base, scan_prefix, refs)?;
+                if let Some(err) =
+                    self.collect_loose_refs_with_prefix_from_base(&base, scan_prefix, refs)?
+                {
+                    return Ok(Some(err));
+                }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn collect_loose_refs_with_prefix_from_base(
@@ -3237,7 +3288,7 @@ impl FileRefStore {
         base: &Path,
         prefix: &str,
         refs: &mut BTreeMap<String, Ref>,
-    ) -> Result<()> {
+    ) -> Result<Option<std::io::Error>> {
         if !safe_ref_prefix_for_directory_scan(prefix) {
             return self.collect_all_loose_refs_from_base(base, refs);
         }
@@ -3247,11 +3298,15 @@ impl FileRefStore {
             let candidate = base.join(trimmed);
             match fs::metadata(&candidate) {
                 Ok(meta) if meta.is_dir() => {
-                    self.collect_loose_refs(&candidate, trimmed, refs)?;
-                    return Ok(());
+                    return self.collect_loose_refs(
+                        &candidate,
+                        trimmed,
+                        refs,
+                        MissingLooseAction::AbortPass,
+                    );
                 }
-                Ok(_) => return Ok(()),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Ok(_) => return Ok(None),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(err) => return Err(err.into()),
             }
         }
@@ -3261,9 +3316,11 @@ impl FileRefStore {
         };
         let parent = base.join(parent_prefix);
         match fs::metadata(&parent) {
-            Ok(meta) if meta.is_dir() => self.collect_loose_refs(&parent, parent_prefix, refs),
-            Ok(_) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Ok(meta) if meta.is_dir() => {
+                self.collect_loose_refs(&parent, parent_prefix, refs, MissingLooseAction::AbortPass)
+            }
+            Ok(_) => Ok(None),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err.into()),
         }
     }
@@ -3371,12 +3428,16 @@ impl FileRefStore {
         &self,
         base: &Path,
         refs: &mut BTreeMap<String, Ref>,
-    ) -> Result<()> {
+    ) -> Result<Option<std::io::Error>> {
         let refs_dir = base.join("refs");
-        if refs_dir.exists() {
-            self.collect_loose_refs(&refs_dir, "refs", refs)?;
+        match fs::metadata(&refs_dir) {
+            Ok(meta) if meta.is_dir() => {
+                self.collect_loose_refs(&refs_dir, "refs", refs, MissingLooseAction::AbortPass)
+            }
+            Ok(_) => Ok(None),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
         }
-        Ok(())
     }
 
     fn collect_reflog_names(
@@ -3413,7 +3474,7 @@ impl FileRefStore {
         match fs::metadata(&dir) {
             Ok(meta) if meta.is_dir() => {
                 let mut refs = BTreeMap::new();
-                self.collect_loose_refs(&dir, loose_prefix, &mut refs)?;
+                self.collect_loose_refs(&dir, loose_prefix, &mut refs, MissingLooseAction::Skip)?;
                 Ok(!refs.is_empty())
             }
             Ok(_) => Ok(false),
@@ -5132,6 +5193,12 @@ impl FileRefStore {
             has_loose: loose.is_some(),
         })
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MissingLooseAction {
+    AbortPass,
+    Skip,
 }
 
 struct LockedRefState {
