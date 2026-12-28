@@ -1608,6 +1608,8 @@ impl FileRefStore {
         }
         let mut refs = Vec::new();
         let packed_path = self.storage_dir.join("packed-refs");
+        #[cfg(test)]
+        record_packed_refs_read_for_test();
         if packed_path.exists() {
             for packed in
                 parse_packed_refs_with_prefix(self.format, &fs::read(packed_path)?, prefix)?
@@ -2430,6 +2432,8 @@ impl FileRefStore {
                 return Ok(None);
             }
         }
+        #[cfg(test)]
+        maybe_run_before_loose_ref_read(&path);
         let bytes = fs::read(path)?;
         if loose_ref_bytes_are_reftable_sentinel(name, &bytes) {
             return Ok(None);
@@ -3103,6 +3107,8 @@ impl FileRefStore {
             if path.is_dir() {
                 self.collect_loose_refs(&path, &name, refs)?;
             } else if !name.ends_with(".lock") {
+                #[cfg(test)]
+                maybe_run_before_loose_ref_read(&path);
                 let bytes = match fs::read(&path) {
                     Ok(bytes) => bytes,
                     Err(err)
@@ -5738,11 +5744,66 @@ fn restore_symlink_atomically(
 }
 
 #[cfg(test)]
+type BeforeLooseRefReadHook = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
 thread_local! {
     static FAIL_LOOSE_COMMIT_ACTION: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
     static REFERENCE_FSYNC_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static FAIL_REFERENCE_FSYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PACKED_REFS_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BEFORE_LOOSE_REF_READ: std::cell::RefCell<Option<BeforeLooseRefReadHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn record_packed_refs_read_for_test() {
+    PACKED_REFS_READS.with(|cell| cell.set(cell.get() + 1));
+}
+
+#[cfg(test)]
+fn reset_packed_refs_reads_for_test() {
+    PACKED_REFS_READS.with(|cell| cell.set(0));
+}
+
+#[cfg(test)]
+fn packed_refs_reads_for_test() -> usize {
+    PACKED_REFS_READS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn maybe_run_before_loose_ref_read(path: &Path) {
+    let hook = BEFORE_LOOSE_REF_READ.with(|cell| cell.borrow_mut().take());
+    if let Some(mut hook) = hook {
+        hook(path);
+        BEFORE_LOOSE_REF_READ.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(hook);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+struct LooseRefReadHookGuard;
+
+#[cfg(test)]
+impl Drop for LooseRefReadHookGuard {
+    fn drop(&mut self) {
+        BEFORE_LOOSE_REF_READ.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+fn install_before_loose_ref_read_hook(hook: impl FnMut(&Path) + 'static) -> LooseRefReadHookGuard {
+    BEFORE_LOOSE_REF_READ.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(hook));
+    });
+    LooseRefReadHookGuard
 }
 
 #[cfg(test)]
@@ -10358,6 +10419,511 @@ ce013625030ba8dba906f756967f9e9ca394464a refs/tags/v1\n\
                 .join("topic.lock")
                 .exists()
         );
+        fs::remove_dir_all(git_dir).expect("test operation should succeed");
+    }
+
+    fn seed_loose_refs(store: &FileRefStore, entries: &[(&str, ObjectId)]) {
+        let mut tx = store.transaction();
+        for &(name, oid) in entries {
+            tx.update(RefUpdate {
+                name: name.into(),
+                expected: None,
+                new: RefTarget::Direct(oid),
+                reflog: None,
+            });
+        }
+        tx.commit().expect("seeding loose refs should succeed");
+    }
+
+    #[test]
+    fn list_refs_rereads_packed_refs_when_loose_ref_is_packed_mid_read() {
+        let git_dir = temp_git_dir();
+        let store = FileRefStore::new(&git_dir, ObjectFormat::Sha1);
+        let oid_a = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "ce013625030ba8dba906f756967f9e9ca394464a",
+        )
+        .expect("valid sha1");
+        let oid_b = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+        )
+        .expect("valid sha1");
+        seed_loose_refs(&store, &[("refs/heads/a", oid_a), ("refs/heads/b", oid_b)]);
+
+        reset_packed_refs_reads_for_test();
+        let hook_store = store.clone();
+        let mut fired = false;
+        let _guard = install_before_loose_ref_read_hook(move |_| {
+            if !fired {
+                fired = true;
+                hook_store
+                    .pack_refs(true)
+                    .expect("packing refs inside hook should succeed");
+            }
+        });
+
+        let refs = store
+            .list_refs_with_prefix("refs/heads/")
+            .expect("listing refs should recover after loose ref is packed mid-read");
+        assert_eq!(
+            refs,
+            vec![
+                Ref {
+                    name: "refs/heads/a".into(),
+                    target: RefTarget::Direct(oid_a),
+                },
+                Ref {
+                    name: "refs/heads/b".into(),
+                    target: RefTarget::Direct(oid_b),
+                },
+            ]
+        );
+        assert_eq!(packed_refs_reads_for_test(), 2);
+
+        // Also cover the non-trailing-slash prefix branch (`collect_loose_refs_with_prefix_from_base`).
+        let oid_c = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+        )
+        .expect("valid sha1");
+        seed_loose_refs(&store, &[("refs/heads/alpha", oid_c)]);
+        reset_packed_refs_reads_for_test();
+        let hook_store = store.clone();
+        let mut fired = false;
+        let _guard = install_before_loose_ref_read_hook(move |_| {
+            if !fired {
+                fired = true;
+                hook_store
+                    .pack_refs(true)
+                    .expect("packing refs inside hook should succeed");
+            }
+        });
+        let alpha_refs = store
+            .list_refs_with_prefix("refs/heads/al")
+            .expect("non-slash prefix listing should recover after loose ref is packed mid-read");
+        assert_eq!(
+            alpha_refs,
+            vec![Ref {
+                name: "refs/heads/alpha".into(),
+                target: RefTarget::Direct(oid_c),
+            }]
+        );
+        assert_eq!(packed_refs_reads_for_test(), 2);
+        drop(_guard);
+        fs::remove_dir_all(git_dir).expect("test operation should succeed");
+    }
+
+    #[test]
+    fn list_refs_omits_ref_deleted_mid_read_without_error() {
+        let git_dir = temp_git_dir();
+        let store = FileRefStore::new(&git_dir, ObjectFormat::Sha1);
+        let oid_keep = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "ce013625030ba8dba906f756967f9e9ca394464a",
+        )
+        .expect("valid sha1");
+        let oid_gone = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+        )
+        .expect("valid sha1");
+        seed_loose_refs(
+            &store,
+            &[("refs/heads/keep", oid_keep), ("refs/heads/gone", oid_gone)],
+        );
+
+        reset_packed_refs_reads_for_test();
+        let gone_path = git_dir.join("refs/heads/gone");
+        let mut fired = false;
+        let _guard = install_before_loose_ref_read_hook(move |path| {
+            if !fired && path == gone_path {
+                fired = true;
+                fs::remove_file(path).expect("deleting loose ref inside hook should succeed");
+            }
+        });
+
+        let refs = store
+            .list_refs_with_prefix("refs/heads/")
+            .expect("real deletion mid-read should omit the ref without failing");
+        assert_eq!(
+            refs,
+            vec![Ref {
+                name: "refs/heads/keep".into(),
+                target: RefTarget::Direct(oid_keep),
+            }]
+        );
+        assert_eq!(packed_refs_reads_for_test(), 2);
+        drop(_guard);
+        fs::remove_dir_all(git_dir).expect("test operation should succeed");
+    }
+
+    #[test]
+    fn list_refs_preserves_newer_loose_value_and_avoids_duplicates_after_reread() {
+        let git_dir = temp_git_dir();
+        let store = FileRefStore::new(&git_dir, ObjectFormat::Sha1);
+        let old_oid = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "ce013625030ba8dba906f756967f9e9ca394464a",
+        )
+        .expect("valid sha1");
+        let new_oid = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+        )
+        .expect("valid sha1");
+        let other_oid = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+        )
+        .expect("valid sha1");
+
+        // Pack `refs/heads/main` at old_oid, then advance its loose ref to new_oid.
+        seed_loose_refs(&store, &[("refs/heads/main", old_oid)]);
+        store.pack_refs(true).expect("initial pack should succeed");
+        seed_loose_refs(
+            &store,
+            &[
+                ("refs/heads/main", new_oid),
+                ("refs/heads/topic", other_oid),
+            ],
+        );
+
+        reset_packed_refs_reads_for_test();
+        let hook_store = store.clone();
+        let topic_path = git_dir.join("refs/heads/topic");
+        let mut fired = false;
+        let _guard = install_before_loose_ref_read_hook(move |path| {
+            if !fired && path == topic_path {
+                fired = true;
+                hook_store
+                    .write_packed_refs(&[
+                        PackedRef {
+                            reference: Ref {
+                                name: "refs/heads/main".into(),
+                                target: RefTarget::Direct(old_oid),
+                            },
+                            peeled: None,
+                        },
+                        PackedRef {
+                            reference: Ref {
+                                name: "refs/heads/topic".into(),
+                                target: RefTarget::Direct(other_oid),
+                            },
+                            peeled: None,
+                        },
+                    ])
+                    .expect("updating packed-refs inside hook should succeed");
+                fs::remove_file(path).expect("unlinking packed loose ref should succeed");
+            }
+        });
+
+        let refs = store
+            .list_refs()
+            .expect("listing refs after mid-read pack should succeed");
+        assert_eq!(
+            refs,
+            vec![
+                Ref {
+                    name: "refs/heads/main".into(),
+                    target: RefTarget::Direct(new_oid),
+                },
+                Ref {
+                    name: "refs/heads/topic".into(),
+                    target: RefTarget::Direct(other_oid),
+                },
+            ]
+        );
+        assert_eq!(packed_refs_reads_for_test(), 2);
+        drop(_guard);
+        fs::remove_dir_all(git_dir).expect("test operation should succeed");
+    }
+
+    #[test]
+    fn list_refs_retries_at_most_three_reads_in_a_row() {
+        let oid_a = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "ce013625030ba8dba906f756967f9e9ca394464a",
+        )
+        .expect("valid sha1");
+        let oid_b = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+        )
+        .expect("valid sha1");
+        let oid_c = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+        )
+        .expect("valid sha1");
+        let expected = vec![
+            Ref {
+                name: "refs/heads/a".into(),
+                target: RefTarget::Direct(oid_a),
+            },
+            Ref {
+                name: "refs/heads/b".into(),
+                target: RefTarget::Direct(oid_b),
+            },
+            Ref {
+                name: "refs/heads/c".into(),
+                target: RefTarget::Direct(oid_c),
+            },
+        ];
+
+        // Two consecutive disappearances complete on the third packed-refs read.
+        let git_dir = temp_git_dir();
+        let store = FileRefStore::new(&git_dir, ObjectFormat::Sha1);
+        seed_loose_refs(
+            &store,
+            &[
+                ("refs/heads/a", oid_a),
+                ("refs/heads/b", oid_b),
+                ("refs/heads/c", oid_c),
+            ],
+        );
+        reset_packed_refs_reads_for_test();
+        let hook_store = store.clone();
+        let hook_git_dir = git_dir.clone();
+        let mut packed_so_far: Vec<PackedRef> = Vec::new();
+        let mut drops_left = 2usize;
+        let _guard = install_before_loose_ref_read_hook(move |path| {
+            if drops_left > 0 {
+                drops_left -= 1;
+                let rel = path
+                    .strip_prefix(&hook_git_dir)
+                    .expect("loose path under git_dir")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let bytes = fs::read(path).expect("loose ref readable before pack");
+                let parsed =
+                    parse_loose_ref(ObjectFormat::Sha1, rel, &bytes).expect("valid loose ref");
+                packed_so_far.push(PackedRef {
+                    reference: parsed,
+                    peeled: None,
+                });
+                packed_so_far.sort_by(|l, r| l.reference.name.cmp(&r.reference.name));
+                hook_store
+                    .write_packed_refs(&packed_so_far)
+                    .expect("writing packed-refs inside hook should succeed");
+                fs::remove_file(path).expect("unlinking loose ref inside hook should succeed");
+            }
+        });
+        let refs = store
+            .list_refs_with_prefix("refs/heads/")
+            .expect("two consecutive disappearances should succeed on the third read");
+        assert_eq!(refs, expected);
+        assert_eq!(packed_refs_reads_for_test(), 3);
+        drop(_guard);
+        fs::remove_dir_all(git_dir).expect("test operation should succeed");
+
+        // Three consecutive disappearances hit the three-read cap and return NotFound without a fourth read.
+        let git_dir = temp_git_dir();
+        let store = FileRefStore::new(&git_dir, ObjectFormat::Sha1);
+        seed_loose_refs(
+            &store,
+            &[
+                ("refs/heads/a", oid_a),
+                ("refs/heads/b", oid_b),
+                ("refs/heads/c", oid_c),
+            ],
+        );
+        reset_packed_refs_reads_for_test();
+        let hook_store = store.clone();
+        let hook_git_dir = git_dir.clone();
+        let mut packed_so_far: Vec<PackedRef> = Vec::new();
+        let _guard = install_before_loose_ref_read_hook(move |path| {
+            let rel = path
+                .strip_prefix(&hook_git_dir)
+                .expect("loose path under git_dir")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let bytes = fs::read(path).expect("loose ref readable before pack");
+            let parsed = parse_loose_ref(ObjectFormat::Sha1, rel, &bytes).expect("valid loose ref");
+            packed_so_far.push(PackedRef {
+                reference: parsed,
+                peeled: None,
+            });
+            packed_so_far.sort_by(|l, r| l.reference.name.cmp(&r.reference.name));
+            hook_store
+                .write_packed_refs(&packed_so_far)
+                .expect("writing packed-refs inside hook should succeed");
+            fs::remove_file(path).expect("unlinking loose ref inside hook should succeed");
+        });
+        let err = store
+            .list_refs_with_prefix("refs/heads/")
+            .expect_err("three consecutive disappearances must stop at three reads");
+        assert!(
+            matches!(
+                err,
+                GitError::IoKind {
+                    kind: std::io::ErrorKind::NotFound,
+                    ..
+                }
+            ),
+            "expected NotFound error, got {err:?}"
+        );
+        assert_eq!(packed_refs_reads_for_test(), 3);
+        drop(_guard);
+        fs::remove_dir_all(git_dir).expect("test operation should succeed");
+    }
+
+    #[test]
+    fn list_refs_does_not_retry_non_not_found_errors() {
+        let git_dir = temp_git_dir();
+        let store = FileRefStore::new(&git_dir, ObjectFormat::Sha1);
+        let oid = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "ce013625030ba8dba906f756967f9e9ca394464a",
+        )
+        .expect("valid sha1");
+        seed_loose_refs(&store, &[("refs/heads/a", oid)]);
+
+        // Replacing the loose file with a directory yields IsADirectory (not NotFound),
+        // which must fail immediately on the first read without retrying.
+        reset_packed_refs_reads_for_test();
+        let _guard = install_before_loose_ref_read_hook(move |path| {
+            fs::remove_file(path).expect("remove loose file");
+            fs::create_dir(path).expect("replace with directory");
+        });
+        let err = store
+            .list_refs_with_prefix("refs/heads/")
+            .expect_err("non-NotFound loose ref read error must not be retried");
+        assert!(
+            !matches!(
+                err,
+                GitError::IoKind {
+                    kind: std::io::ErrorKind::NotFound,
+                    ..
+                }
+            ),
+            "expected non-NotFound error, got {err:?}"
+        );
+        assert_eq!(packed_refs_reads_for_test(), 1);
+        drop(_guard);
+        fs::remove_dir_all(git_dir).expect("test operation should succeed");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let git_dir = temp_git_dir();
+            let store = FileRefStore::new(&git_dir, ObjectFormat::Sha1);
+            seed_loose_refs(&store, &[("refs/heads/a", oid)]);
+            let ref_path = git_dir.join("refs/heads/a");
+            fs::set_permissions(&ref_path, fs::Permissions::from_mode(0o000))
+                .expect("chmod 000 should succeed");
+
+            reset_packed_refs_reads_for_test();
+            let err = store
+                .list_refs_with_prefix("refs/heads/")
+                .expect_err("permission error must fail immediately");
+            fs::set_permissions(&ref_path, fs::Permissions::from_mode(0o644))
+                .expect("restore permissions for cleanup");
+            assert!(
+                matches!(
+                    err,
+                    GitError::IoKind {
+                        kind: std::io::ErrorKind::PermissionDenied,
+                        ..
+                    }
+                ),
+                "expected PermissionDenied, got {err:?}"
+            );
+            assert_eq!(packed_refs_reads_for_test(), 1);
+            fs::remove_dir_all(git_dir).expect("test operation should succeed");
+        }
+    }
+
+    #[test]
+    fn read_ref_falls_back_to_packed_refs_when_loose_ref_disappears_mid_read() {
+        let git_dir = temp_git_dir();
+        let store = FileRefStore::new(&git_dir, ObjectFormat::Sha1);
+        let oid_packed = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "ce013625030ba8dba906f756967f9e9ca394464a",
+        )
+        .expect("valid sha1");
+        let oid_deleted = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+        )
+        .expect("valid sha1");
+        seed_loose_refs(
+            &store,
+            &[
+                ("refs/heads/main", oid_packed),
+                ("refs/heads/deleted", oid_deleted),
+            ],
+        );
+
+        // Packed and unlinked between symlink_metadata and fs::read -> resolves via packed-refs.
+        let hook_store = store.clone();
+        let main_path = git_dir.join("refs/heads/main");
+        let _guard = install_before_loose_ref_read_hook(move |path| {
+            if path == main_path {
+                hook_store
+                    .pack_refs(true)
+                    .expect("packing refs inside hook should succeed");
+            }
+        });
+        assert_eq!(
+            store
+                .read_ref("refs/heads/main")
+                .expect("read_ref should fall back to packed-refs on loose NotFound"),
+            Some(RefTarget::Direct(oid_packed))
+        );
+        drop(_guard);
+
+        // Truly deleted between symlink_metadata and fs::read -> Ok(None), not an error.
+        seed_loose_refs(&store, &[("refs/heads/ephemeral", oid_deleted)]);
+        let ephemeral_path = git_dir.join("refs/heads/ephemeral");
+        let _guard = install_before_loose_ref_read_hook(move |path| {
+            if path == ephemeral_path {
+                fs::remove_file(path).expect("unlinking loose ref inside hook should succeed");
+            }
+        });
+        assert_eq!(
+            store
+                .read_ref("refs/heads/ephemeral")
+                .expect("read_ref should treat mid-read loose deletion as absent"),
+            None
+        );
+        drop(_guard);
+
+        // Non-NotFound errors (bad content, permission denied) stay errors at once.
+        fs::write(git_dir.join("refs/heads/corrupt"), b"not-an-oid\n")
+            .expect("write corrupt loose ref");
+        assert!(
+            store.read_ref("refs/heads/corrupt").is_err(),
+            "corrupt loose ref must remain an error"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            seed_loose_refs(&store, &[("refs/heads/unreadable", oid_packed)]);
+            let unreadable_path = git_dir.join("refs/heads/unreadable");
+            fs::set_permissions(&unreadable_path, fs::Permissions::from_mode(0o000))
+                .expect("chmod 000 should succeed");
+            let err = store
+                .read_ref("refs/heads/unreadable")
+                .expect_err("permission error on loose ref must remain an error");
+            fs::set_permissions(&unreadable_path, fs::Permissions::from_mode(0o644))
+                .expect("restore permissions for cleanup");
+            assert!(
+                matches!(
+                    err,
+                    GitError::IoKind {
+                        kind: std::io::ErrorKind::PermissionDenied,
+                        ..
+                    }
+                ),
+                "expected PermissionDenied, got {err:?}"
+            );
+        }
+
         fs::remove_dir_all(git_dir).expect("test operation should succeed");
     }
 
