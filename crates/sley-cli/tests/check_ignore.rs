@@ -727,3 +727,107 @@ fn check_ignore_reads_core_ignorecase_once_per_command() {
     reader.join().expect("join reader");
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn check_ignore_linked_worktree_honors_core_ignorecase_like_upstream_git() {
+    let root = unique_temp_dir("check-ignore-linked-wt-ignorecase");
+    let env_root = root.join("env");
+    let main_repo = root.join("main");
+    let linked = root.join("linked");
+    fs::create_dir_all(env_root.join("home")).expect("create isolated HOME");
+    fs::create_dir_all(env_root.join("xdg")).expect("create isolated XDG_CONFIG_HOME");
+    fs::write(env_root.join("gitconfig"), b"").expect("create isolated GIT_CONFIG_GLOBAL");
+    fs::create_dir_all(&main_repo).expect("create main repo");
+
+    let run_git = |cwd: &Path, args: &[&str]| -> Output {
+        run_isolated_output(sley_testkit::oracle_git(), cwd, &env_root, args, None)
+    };
+    let run_sley = |cwd: &Path, args: &[&str]| -> Output {
+        run_isolated_output(sley_testkit::sley_bin!(), cwd, &env_root, args, None)
+    };
+
+    assert!(
+        run_git(&main_repo, &["init", "-q", "-b", "main"])
+            .status
+            .success()
+    );
+    assert!(
+        run_git(&main_repo, &["config", "user.name", "Example User"])
+            .status
+            .success()
+    );
+    assert!(
+        run_git(
+            &main_repo,
+            &["config", "user.email", "example@example.invalid"],
+        )
+        .status
+        .success()
+    );
+    fs::write(main_repo.join("base.txt"), b"base\n").expect("write base");
+    assert!(run_git(&main_repo, &["add", "base.txt"]).status.success());
+    assert!(
+        run_git(&main_repo, &["commit", "-q", "-m", "base"])
+            .status
+            .success()
+    );
+
+    let excludes_file = root.join("global-excludes");
+    fs::write(&excludes_file, b"globitem\n").expect("write global excludes");
+    assert!(
+        run_git(&main_repo, &["config", "core.ignorecase", "true"])
+            .status
+            .success()
+    );
+    assert!(
+        run_git(
+            &main_repo,
+            &[
+                "config",
+                "core.excludesFile",
+                excludes_file.to_str().expect("utf8 path"),
+            ],
+        )
+        .status
+        .success()
+    );
+    fs::write(main_repo.join(".git/info/exclude"), b"infoitem\n").expect("write info/exclude");
+
+    assert!(
+        run_git(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                linked.to_str().expect("utf8 path"),
+                "-b",
+                "linked-branch",
+            ],
+        )
+        .status
+        .success()
+    );
+    fs::write(linked.join(".gitignore"), b"foo\n").expect("write linked gitignore");
+    for rel in ["FOO", "INFOITEM", "GLOBITEM", "visible.txt"] {
+        fs::write(linked.join(rel), b"x\n").expect("write linked file");
+    }
+
+    for args in [
+        vec!["check-ignore", "FOO", "INFOITEM", "GLOBITEM", "visible.txt"],
+        vec![
+            "check-ignore",
+            "-v",
+            "FOO",
+            "INFOITEM",
+            "GLOBITEM",
+            "visible.txt",
+        ],
+    ] {
+        let expected = run_git(&linked, &args);
+        let actual = run_sley(&linked, &args);
+        assert_same_output(actual, expected, &args);
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

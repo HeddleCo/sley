@@ -1184,3 +1184,110 @@ fn ls_files_error_unmatch_matches_upstream_git() {
     };
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn ls_files_linked_worktree_honors_core_ignorecase_like_upstream_git() {
+    let root = unique_temp_dir("ls-files-linked-wt-ignorecase");
+    let env_root = root.join("env");
+    let main_repo = root.join("main");
+    let linked = root.join("linked");
+    fs::create_dir_all(env_root.join("home")).expect("create isolated HOME");
+    fs::create_dir_all(env_root.join("xdg")).expect("create isolated XDG_CONFIG_HOME");
+    fs::write(env_root.join("gitconfig"), b"").expect("create isolated GIT_CONFIG_GLOBAL");
+    fs::create_dir_all(&main_repo).expect("create main repo");
+
+    let run_isolated = |program: &str, cwd: &Path, args: &[&str]| {
+        let output = Command::new(program)
+            .current_dir(cwd)
+            .args(args)
+            .env("HOME", env_root.join("home"))
+            .env("XDG_CONFIG_HOME", env_root.join("xdg"))
+            .env("GIT_CONFIG_GLOBAL", env_root.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_SYSTEM")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_CONFIG_COUNT")
+            .output()
+            .unwrap_or_else(|err| panic!("failed to run {program} {args:?}: {err}"));
+        (output.status.code(), output.stdout, output.stderr)
+    };
+    let run_git = |cwd: &Path, args: &[&str]| run_isolated(sley_testkit::oracle_git(), cwd, args);
+    let run_sley = |cwd: &Path, args: &[&str]| run_isolated(sley_testkit::sley_bin!(), cwd, args);
+
+    assert_eq!(
+        run_git(&main_repo, &["init", "-q", "-b", "main"]).0,
+        Some(0)
+    );
+    assert_eq!(
+        run_git(&main_repo, &["config", "user.name", "Example User"]).0,
+        Some(0)
+    );
+    assert_eq!(
+        run_git(
+            &main_repo,
+            &["config", "user.email", "example@example.invalid"],
+        )
+        .0,
+        Some(0)
+    );
+    fs::write(main_repo.join("base.txt"), b"base\n").expect("write base");
+    assert_eq!(run_git(&main_repo, &["add", "base.txt"]).0, Some(0));
+    assert_eq!(
+        run_git(&main_repo, &["commit", "-q", "-m", "base"]).0,
+        Some(0)
+    );
+
+    let excludes_file = root.join("global-excludes");
+    fs::write(&excludes_file, b"globitem\n").expect("write global excludes");
+    assert_eq!(
+        run_git(&main_repo, &["config", "core.ignorecase", "true"]).0,
+        Some(0)
+    );
+    assert_eq!(
+        run_git(
+            &main_repo,
+            &[
+                "config",
+                "core.excludesFile",
+                excludes_file.to_str().expect("utf8 path"),
+            ],
+        )
+        .0,
+        Some(0)
+    );
+    fs::write(main_repo.join(".git/info/exclude"), b"infoitem\n").expect("write info/exclude");
+
+    assert_eq!(
+        run_git(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                linked.to_str().expect("utf8 path"),
+                "-b",
+                "linked-branch",
+            ],
+        )
+        .0,
+        Some(0)
+    );
+    fs::write(linked.join(".gitignore"), b"foo\n").expect("write linked gitignore");
+    for rel in ["FOO", "INFOITEM", "GLOBITEM", "visible.txt"] {
+        fs::write(linked.join(rel), b"x\n").expect("write linked file");
+    }
+
+    for args in [
+        vec!["ls-files", "-o", "--exclude-standard"],
+        vec!["ls-files", "-o", "-i", "--exclude-standard"],
+    ] {
+        let expected = run_git(&linked, &args);
+        let actual = run_sley(&linked, &args);
+        assert_eq!(
+            actual, expected,
+            "sley linked-worktree ls-files differed for {args:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
