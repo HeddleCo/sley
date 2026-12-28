@@ -3431,10 +3431,9 @@ impl FileRefStore {
     ) -> Result<Option<std::io::Error>> {
         let refs_dir = base.join("refs");
         match fs::metadata(&refs_dir) {
-            Ok(meta) if meta.is_dir() => {
+            Ok(_) => {
                 self.collect_loose_refs(&refs_dir, "refs", refs, MissingLooseAction::AbortPass)
             }
-            Ok(_) => Ok(None),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err.into()),
         }
@@ -10991,6 +10990,45 @@ ce013625030ba8dba906f756967f9e9ca394464a refs/tags/v1\n\
             );
         }
 
+        fs::remove_dir_all(git_dir).expect("test operation should succeed");
+    }
+
+    #[test]
+    fn list_refs_with_unqualified_prefix_errors_when_refs_is_not_a_directory() {
+        let git_dir = temp_git_dir();
+        let store = FileRefStore::new(&git_dir, ObjectFormat::Sha1);
+        let oid = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "ce013625030ba8dba906f756967f9e9ca394464a",
+        )
+        .expect("valid sha1");
+        store
+            .write_packed_refs(&[PackedRef {
+                reference: Ref {
+                    name: "refs/heads/main".into(),
+                    target: RefTarget::Direct(oid),
+                },
+                peeled: None,
+            }])
+            .expect("writing packed-refs should succeed");
+        fs::write(git_dir.join("refs"), b"not a directory\n")
+            .expect("writing regular file at refs path should succeed");
+
+        reset_packed_refs_reads_for_test();
+        let err = store
+            .list_refs_with_prefix("")
+            .expect_err("non-directory refs entry must fail unqualified prefix listing");
+        assert!(
+            matches!(
+                err,
+                GitError::IoKind {
+                    kind: std::io::ErrorKind::NotADirectory,
+                    ..
+                }
+            ),
+            "expected NotADirectory, got {err:?}"
+        );
+        assert_eq!(packed_refs_reads_for_test(), 1);
         fs::remove_dir_all(git_dir).expect("test operation should succeed");
     }
 
