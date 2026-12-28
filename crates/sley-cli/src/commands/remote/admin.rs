@@ -842,16 +842,7 @@ fn prune_remote_tracking_refs(
 }
 
 fn remove_remote_packed_refs(git_dir: &Path, format: ObjectFormat, old_prefix: &str) -> Result<()> {
-    let path = git_dir.join("packed-refs");
-    if !path.exists() {
-        return Ok(());
-    }
-    let mut refs = parse_packed_refs(format, &fs::read(&path)?)?;
-    let before = refs.len();
-    refs.retain(|reference| !reference.reference.name.starts_with(old_prefix));
-    if refs.len() != before {
-        FileRefStore::new(git_dir, format).write_packed_refs(&refs)?;
-    }
+    FileRefStore::new(git_dir, format).remove_packed_refs_with_prefix(old_prefix)?;
     Ok(())
 }
 

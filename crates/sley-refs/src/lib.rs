@@ -1799,6 +1799,30 @@ impl FileRefStore {
         )
     }
 
+    pub fn remove_packed_refs_with_prefix(&self, prefix: &str) -> Result<usize> {
+        let packed_write_path = self.packed_refs_write_path()?;
+        let lock = PathLockFile::acquire_with_timeout(
+            &packed_write_path,
+            self.packed_refs_lock_timeout_millis,
+        )?;
+        let bytes = match fs::read(&packed_write_path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(err) => return Err(err.into()),
+        };
+        let mut refs = parse_packed_refs(self.format, &bytes)?;
+        let before = refs.len();
+        refs.retain(|reference| !reference.reference.name.starts_with(prefix));
+        let removed = before - refs.len();
+        if removed > 0 {
+            lock.commit(
+                &write_packed_refs(&refs)?,
+                self.reference_fsync.method_if_enabled(),
+            )?;
+        }
+        Ok(removed)
+    }
+
     pub fn pack_refs(&self, prune_loose: bool) -> Result<Vec<PackedRef>> {
         self.pack_refs_with_peeler(prune_loose, |_, _| Ok(None))
     }
@@ -1832,12 +1856,18 @@ impl FileRefStore {
             self.compact_reftable_stack()?;
             return Ok(Vec::new());
         }
+        let packed_write_path = self.packed_refs_write_path()?;
+        let lock = PathLockFile::acquire_with_timeout(&packed_write_path, timeout_millis)?;
+
         let mut packed_refs = BTreeMap::new();
-        let packed_path = self.storage_dir.join("packed-refs");
-        if packed_path.exists() {
-            for packed in parse_packed_refs(self.format, &fs::read(&packed_path)?)? {
-                packed_refs.insert(packed.reference.name.clone(), packed);
+        match fs::read(&packed_write_path) {
+            Ok(bytes) => {
+                for packed in parse_packed_refs(self.format, &bytes)? {
+                    packed_refs.insert(packed.reference.name.clone(), packed);
+                }
             }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
 
         let mut loose_refs = BTreeMap::new();
@@ -1850,7 +1880,7 @@ impl FileRefStore {
             .filter(|reference| packable_loose_ref_name(&reference.name))
             .filter(|reference| should_pack(&reference.name))
             .collect::<Vec<_>>();
-        if auto && !pack_refs_auto_required_for(&packed_path, loose_refs.len())? {
+        if auto && !pack_refs_auto_required_for(&packed_write_path, loose_refs.len())? {
             return Ok(packed_refs.into_values().collect());
         }
         let mut packed_loose_refs = Vec::new();
@@ -1876,7 +1906,10 @@ impl FileRefStore {
         }
 
         let refs = packed_refs.into_values().collect::<Vec<_>>();
-        self.write_packed_refs_with_timeout(&refs, timeout_millis)?;
+        lock.commit(
+            &write_packed_refs(&refs)?,
+            self.reference_fsync.method_if_enabled(),
+        )?;
         if prune_loose {
             for (name, oid) in packed_loose_refs {
                 self.prune_loose_ref_after_pack(&name, &oid)?;
@@ -6399,54 +6432,83 @@ fn write_locked(
     write_locked_with_timeout(path, bytes, 0, fsync_method)
 }
 
+struct PathLockFile {
+    target_path: PathBuf,
+    lock_path: PathBuf,
+    file: Option<fs::File>,
+    armed: bool,
+}
+
+impl PathLockFile {
+    fn acquire_with_timeout(target_path: &Path, timeout_millis: u64) -> Result<Self> {
+        let lock_path = lock_path_for(target_path)?;
+        let start = SystemTime::now();
+        let file = loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(file) => break file,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::AlreadyExists && timeout_millis > 0 =>
+                {
+                    let elapsed = start
+                        .elapsed()
+                        .unwrap_or_else(|_| Duration::from_millis(timeout_millis + 1));
+                    if elapsed.as_millis() as u64 >= timeout_millis {
+                        return Err(GitError::IoKind {
+                            kind: std::io::ErrorKind::Other,
+                            message: format!(
+                                "could not lock {}: File exists",
+                                target_path.display()
+                            ),
+                        });
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        };
+        Ok(Self {
+            target_path: target_path.to_path_buf(),
+            lock_path,
+            file: Some(file),
+            armed: true,
+        })
+    }
+
+    fn commit(mut self, bytes: &[u8], fsync_method: Option<ReferenceFsyncMethod>) -> Result<()> {
+        if let Some(mut file) = self.file.take() {
+            file.write_all(bytes)?;
+            if let Some(method) = fsync_method {
+                sync_reference_file(&file, method)?;
+            }
+            drop(file);
+        }
+        fs::rename(&self.lock_path, &self.target_path)?;
+        self.armed = false;
+        Ok(())
+    }
+}
+
+impl Drop for PathLockFile {
+    fn drop(&mut self) {
+        self.file.take();
+        if self.armed {
+            let _ = fs::remove_file(&self.lock_path);
+        }
+    }
+}
+
 fn write_locked_with_timeout(
     path: &Path,
     bytes: &[u8],
     timeout_millis: u64,
     fsync_method: Option<ReferenceFsyncMethod>,
 ) -> Result<()> {
-    let lock_path = lock_path_for(path)?;
-    let start = SystemTime::now();
-    loop {
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(mut file) => {
-                let write_result = file.write_all(bytes).and_then(|()| match fsync_method {
-                    Some(method) => sync_reference_file(&file, method),
-                    None => Ok(()),
-                });
-                if let Err(err) = write_result {
-                    drop(file);
-                    let _ = fs::remove_file(&lock_path);
-                    return Err(err.into());
-                }
-                break;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && timeout_millis > 0 => {
-                let elapsed = start
-                    .elapsed()
-                    .unwrap_or_else(|_| Duration::from_millis(timeout_millis + 1));
-                if elapsed.as_millis() as u64 >= timeout_millis {
-                    return Err(GitError::IoKind {
-                        kind: std::io::ErrorKind::Other,
-                        message: format!("could not lock {}: File exists", path.display()),
-                    });
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
-    match fs::rename(&lock_path, path) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            let _ = fs::remove_file(lock_path);
-            Err(GitError::from(err))
-        }
-    }
+    let lock = PathLockFile::acquire_with_timeout(path, timeout_millis)?;
+    lock.commit(bytes, fsync_method)
 }
 
 fn acquire_path_lock_with_timeout(path: &Path, timeout_millis: u64) -> Result<()> {
@@ -10498,6 +10560,72 @@ ce013625030ba8dba906f756967f9e9ca394464a refs/tags/v1\n\
             "auto early return must not leave packed-refs.lock behind"
         );
 
+        fs::remove_dir_all(git_dir).expect("test operation should succeed");
+    }
+
+    #[test]
+    fn remove_packed_refs_with_prefix_locks_before_reading() {
+        let git_dir = temp_git_dir();
+        let store =
+            FileRefStore::new(&git_dir, ObjectFormat::Sha1).with_packed_refs_lock_timeout_millis(0);
+        let oid_a = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "ce013625030ba8dba906f756967f9e9ca394464a",
+        )
+        .expect("valid sha1");
+        let oid_b = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+        )
+        .expect("valid sha1");
+        store
+            .write_packed_refs(&[
+                PackedRef {
+                    reference: Ref {
+                        name: "refs/heads/main".into(),
+                        target: RefTarget::Direct(oid_a),
+                    },
+                    peeled: None,
+                },
+                PackedRef {
+                    reference: Ref {
+                        name: "refs/remotes/origin/main".into(),
+                        target: RefTarget::Direct(oid_b),
+                    },
+                    peeled: None,
+                },
+            ])
+            .expect("seeding packed-refs should succeed");
+
+        let lock_path = git_dir.join("packed-refs.lock");
+        fs::write(&lock_path, b"").expect("creating packed-refs.lock should succeed");
+        let err = store
+            .remove_packed_refs_with_prefix("refs/remotes/origin/")
+            .expect_err("remove_packed_refs_with_prefix must fail when packed-refs.lock is held");
+        assert!(
+            matches!(
+                err,
+                GitError::IoKind {
+                    kind: std::io::ErrorKind::AlreadyExists,
+                    ..
+                }
+            ),
+            "expected AlreadyExists lock error, got {err:?}"
+        );
+        fs::remove_file(&lock_path).expect("releasing lock should succeed");
+
+        let removed = store
+            .remove_packed_refs_with_prefix("refs/remotes/origin/")
+            .expect("remove_packed_refs_with_prefix should succeed once lock is free");
+        assert_eq!(removed, 1);
+        assert!(!lock_path.exists());
+        assert_eq!(
+            store.list_refs().expect("listing refs should succeed"),
+            vec![Ref {
+                name: "refs/heads/main".into(),
+                target: RefTarget::Direct(oid_a),
+            }]
+        );
         fs::remove_dir_all(git_dir).expect("test operation should succeed");
     }
 
