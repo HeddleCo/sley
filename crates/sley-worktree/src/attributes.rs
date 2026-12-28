@@ -114,9 +114,9 @@ fn sparse_directory_pattern_matches_candidate(pattern: &IgnorePattern, path: &[u
         rest
     };
     if pattern.anchored || pattern.has_slash {
-        return pattern.match_path(path);
+        return pattern.match_path(path, false);
     }
-    pattern.match_segment(path_basename(path))
+    pattern.match_segment(path_basename(path), false)
 }
 
 impl ConeMatcher {
@@ -265,6 +265,7 @@ pub(crate) fn unescape_sparse_cone_dir(path: &[u8]) -> Vec<u8> {
     out
 }
 
+#[cfg(test)]
 pub(crate) fn read_core_excludes_file(root: &Path, patterns: &mut Vec<IgnorePattern>) -> bool {
     // Upstream consults the full config stack (system → global → repo) for
     // core.excludesFile, so a user's global setting must be honored even with
@@ -564,7 +565,7 @@ impl IgnorePattern {
 
     fn matches(&self, path: &[u8], is_dir: bool) -> bool {
         let basename = path_basename(path);
-        self.matches_with_basename(path, basename, is_dir)
+        self.matches_with_basename(path, basename, is_dir, false)
     }
 
     pub(crate) fn glob_literal_prefix_matches(
@@ -572,6 +573,7 @@ impl IgnorePattern {
         path: &[u8],
         basename: &[u8],
         is_dir: bool,
+        ignore_case: bool,
     ) -> bool {
         if self.match_kind != MatchKind::Glob {
             return true;
@@ -592,15 +594,21 @@ impl IgnorePattern {
             rest
         };
         if self.anchored || self.has_slash {
-            return scoped_path.starts_with(prefix);
+            return bytes_starts_with(scoped_path, prefix, ignore_case);
         }
         if self.directory_only && !is_dir {
             return true;
         }
-        basename.starts_with(prefix)
+        bytes_starts_with(basename, prefix, ignore_case)
     }
 
-    pub(crate) fn matches_with_basename(&self, path: &[u8], basename: &[u8], is_dir: bool) -> bool {
+    pub(crate) fn matches_with_basename(
+        &self,
+        path: &[u8],
+        basename: &[u8],
+        is_dir: bool,
+        ignore_case: bool,
+    ) -> bool {
         let path = if self.base.is_empty() {
             path
         } else {
@@ -613,17 +621,17 @@ impl IgnorePattern {
             rest
         };
         if self.directory_only {
-            return self.matches_directory(path, is_dir);
+            return self.matches_directory(path, is_dir, ignore_case);
         }
         if self.anchored || self.has_slash {
-            return self.match_segment(path);
+            return self.match_segment(path, ignore_case);
         }
-        self.match_segment(basename)
+        self.match_segment(basename, ignore_case)
     }
 
-    fn matches_directory(&self, path: &[u8], is_dir: bool) -> bool {
+    fn matches_directory(&self, path: &[u8], is_dir: bool, ignore_case: bool) -> bool {
         if self.anchored || self.has_slash {
-            if is_dir && self.match_path(path) {
+            if is_dir && self.match_path(path, ignore_case) {
                 return true;
             }
             // For a *file* path, a directory-only pattern can only apply
@@ -651,40 +659,80 @@ impl IgnorePattern {
             return path
                 .iter()
                 .enumerate()
-                .any(|(idx, byte)| *byte == b'/' && self.match_path(&path[..idx]));
+                .any(|(idx, byte)| *byte == b'/' && self.match_path(&path[..idx], ignore_case));
         }
         let mut components = path.split(|byte| *byte == b'/').peekable();
         while let Some(component) = components.next() {
-            if self.match_segment(component) && (is_dir || components.peek().is_some()) {
+            if self.match_segment(component, ignore_case) && (is_dir || components.peek().is_some())
+            {
                 return true;
             }
         }
         false
     }
 
-    fn match_path(&self, value: &[u8]) -> bool {
+    fn match_path(&self, value: &[u8], ignore_case: bool) -> bool {
         match self.match_kind {
-            MatchKind::Literal => self.pattern == value,
-            MatchKind::Suffix => !value.contains(&b'/') && value.ends_with(&self.pattern[1..]),
+            MatchKind::Literal => bytes_eq(&self.pattern, value, ignore_case),
+            MatchKind::Suffix => {
+                !value.contains(&b'/') && bytes_ends_with(value, &self.pattern[1..], ignore_case)
+            }
             MatchKind::Prefix => {
-                !value.contains(&b'/') && value.starts_with(&self.pattern[..self.pattern.len() - 1])
+                !value.contains(&b'/')
+                    && bytes_starts_with(
+                        value,
+                        &self.pattern[..self.pattern.len() - 1],
+                        ignore_case,
+                    )
             }
             MatchKind::PathSuffix => {
                 let suffix = &self.pattern[3..];
-                value
-                    .strip_suffix(suffix)
+                bytes_strip_suffix(value, suffix, ignore_case)
                     .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(b"/"))
             }
-            MatchKind::Glob => wildcard_path_matches(&self.pattern, value),
+            MatchKind::Glob => {
+                let flags = WM_PATHNAME | if ignore_case { WM_CASEFOLD } else { 0 };
+                wildmatch(&self.pattern, value, flags)
+            }
         }
     }
 
     /// Match a slash-free `value` (a basename or path component) against this
     /// pattern. Literal and simple `*X`/`X*` patterns resolve with a direct
-    /// comparison; only complex globs pay for the allocating wildcard engine.
-    fn match_segment(&self, value: &[u8]) -> bool {
-        self.match_path(value)
+    /// comparison; only complex globs pay for the wildcard engine.
+    fn match_segment(&self, value: &[u8], ignore_case: bool) -> bool {
+        self.match_path(value, ignore_case)
     }
+}
+
+pub(crate) fn bytes_eq(left: &[u8], right: &[u8], ignore_case: bool) -> bool {
+    if ignore_case {
+        left.eq_ignore_ascii_case(right)
+    } else {
+        left == right
+    }
+}
+
+pub(crate) fn bytes_starts_with(haystack: &[u8], prefix: &[u8], ignore_case: bool) -> bool {
+    haystack.len() >= prefix.len() && bytes_eq(&haystack[..prefix.len()], prefix, ignore_case)
+}
+
+pub(crate) fn bytes_ends_with(haystack: &[u8], suffix: &[u8], ignore_case: bool) -> bool {
+    haystack.len() >= suffix.len()
+        && bytes_eq(
+            &haystack[haystack.len() - suffix.len()..],
+            suffix,
+            ignore_case,
+        )
+}
+
+fn bytes_strip_suffix<'a>(
+    haystack: &'a [u8],
+    suffix: &[u8],
+    ignore_case: bool,
+) -> Option<&'a [u8]> {
+    bytes_ends_with(haystack, suffix, ignore_case)
+        .then(|| &haystack[..haystack.len() - suffix.len()])
 }
 
 thread_local! {

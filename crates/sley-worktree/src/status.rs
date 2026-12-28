@@ -521,7 +521,7 @@ pub fn collect_short_status_with_database(
         .map(|entry| entry.path.clone())
         .collect::<BTreeSet<_>>();
     if head_matches_index && !options.include_ignored {
-        let mut ignores = IgnoreMatcher::from_worktree_base(worktree_root)?;
+        let mut ignores = IgnoreMatcher::from_worktree_base(worktree_root, git_dir)?;
         let entries = short_status_tracked_only(
             worktree_root,
             git_dir,
@@ -581,7 +581,7 @@ pub fn collect_short_status_with_database(
     } else {
         None
     };
-    let mut ignores = IgnoreMatcher::from_worktree_base(worktree_root)?;
+    let mut ignores = IgnoreMatcher::from_worktree_base(worktree_root, git_dir)?;
     let (worktree, submodule_dirt_map, tracked_presence) =
         status_worktree_entries_with_submodule_dirt(
             worktree_root,
@@ -1372,7 +1372,7 @@ pub(crate) fn short_status_borrowed_head_matches_index_if_possible(
         if let Some(profile) = profile.as_mut() {
             profile.tracked_elapsed_us = tracked_start.elapsed().as_micros();
         }
-        let mut ignores = IgnoreMatcher::from_worktree_base(worktree_root)?;
+        let mut ignores = IgnoreMatcher::from_worktree_base(worktree_root, git_dir)?;
         let untracked_start = Instant::now();
         let untracked_paths = status_untracked_paths_from_borrowed_index(
             precompose,
@@ -1421,7 +1421,8 @@ pub(crate) fn short_status_borrowed_head_matches_index_if_possible(
                     "status-untracked",
                     || -> Result<(Vec<Vec<u8>>, StatusProfileCounters)> {
                         let mut local_profile = StatusProfileCounters::default();
-                        let mut ignores = IgnoreMatcher::from_worktree_base(worktree_root)?;
+                        let mut ignores =
+                            IgnoreMatcher::from_worktree_base(worktree_root, git_dir)?;
                         let start = Instant::now();
                         let paths = status_untracked_paths_from_borrowed_index(
                             precompose,
@@ -1470,7 +1471,7 @@ pub(crate) fn short_status_borrowed_head_matches_index_if_possible(
             )
         })?;
         let untracked = executor.spawn(scope, "status-untracked", || -> Result<Vec<Vec<u8>>> {
-            let mut ignores = IgnoreMatcher::from_worktree_base(worktree_root)?;
+            let mut ignores = IgnoreMatcher::from_worktree_base(worktree_root, git_dir)?;
             status_untracked_paths_from_borrowed_index(
                 precompose,
                 worktree_root,
@@ -1677,7 +1678,7 @@ where
             }
             return Ok(Some(()));
         }
-        let mut ignores = IgnoreMatcher::from_worktree_base(worktree_root)?;
+        let mut ignores = IgnoreMatcher::from_worktree_base(worktree_root, git_dir)?;
         let untracked_start = Instant::now();
         stream_status_untracked_paths_from_borrowed_index(
             precompose,
@@ -1707,7 +1708,7 @@ where
                 "status-untracked",
                 || -> Result<(Vec<Vec<u8>>, StatusProfileCounters)> {
                     let mut local_profile = StatusProfileCounters::default();
-                    let mut ignores = IgnoreMatcher::from_worktree_base(worktree_root)?;
+                    let mut ignores = IgnoreMatcher::from_worktree_base(worktree_root, git_dir)?;
                     ignores.emit_memory_profile("after_untracked_ignore");
                     let start = Instant::now();
                     let paths = status_untracked_paths_from_borrowed_index(
@@ -1888,7 +1889,7 @@ pub(crate) fn short_status_borrowed_head_matches_index_count_if_possible(
         if let Some(profile) = profile.as_mut() {
             profile.tracked_elapsed_us = tracked_start.elapsed().as_micros();
         }
-        let mut ignores = IgnoreMatcher::from_worktree_base(worktree_root)?;
+        let mut ignores = IgnoreMatcher::from_worktree_base(worktree_root, git_dir)?;
         let untracked_start = Instant::now();
         let untracked_count = status_untracked_count_from_borrowed_index(
             precompose,
@@ -1931,7 +1932,7 @@ pub(crate) fn short_status_borrowed_head_matches_index_count_if_possible(
                 "status-untracked",
                 || -> Result<(usize, StatusProfileCounters)> {
                     let mut local_profile = StatusProfileCounters::default();
-                    let mut ignores = IgnoreMatcher::from_worktree_base(worktree_root)?;
+                    let mut ignores = IgnoreMatcher::from_worktree_base(worktree_root, git_dir)?;
                     let start = Instant::now();
                     let count = status_untracked_count_from_borrowed_index(
                         precompose,
