@@ -2420,7 +2420,9 @@ impl FileRefStore {
         // bytes would clobber an intervening packed-refs commit, and the loose
         // ref remains intact on disk.
         #[cfg(test)]
-        maybe_run_before_checked_delete_loose_remove(&path);
+        if let Err(err) = maybe_run_before_checked_delete_loose_remove(&path) {
+            return Err(RefDeleteError::Io(err));
+        }
         if loose_ref.is_some()
             && let Err(err) = fs::remove_file(&path)
         {
@@ -5807,7 +5809,7 @@ fn maybe_fail_loose_commit_action(_index: usize) -> Result<()> {
 }
 
 #[cfg(test)]
-type BeforeCheckedDeleteLooseRemoveHook = Box<dyn FnMut(&Path)>;
+type BeforeCheckedDeleteLooseRemoveHook = Box<dyn FnMut(&Path) -> std::io::Result<()>>;
 
 #[cfg(test)]
 thread_local! {
@@ -5817,17 +5819,19 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn maybe_run_before_checked_delete_loose_remove(path: &Path) {
+fn maybe_run_before_checked_delete_loose_remove(path: &Path) -> std::io::Result<()> {
     let hook = BEFORE_CHECKED_DELETE_LOOSE_REMOVE.with(|cell| cell.borrow_mut().take());
     if let Some(mut hook) = hook {
-        hook(path);
+        let result = hook(path);
         BEFORE_CHECKED_DELETE_LOOSE_REMOVE.with(|cell| {
             let mut slot = cell.borrow_mut();
             if slot.is_none() {
                 *slot = Some(hook);
             }
         });
+        return result;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5844,7 +5848,7 @@ impl Drop for CheckedDeleteLooseRemoveHookGuard {
 
 #[cfg(test)]
 fn install_before_checked_delete_loose_remove_hook(
-    hook: impl FnMut(&Path) + 'static,
+    hook: impl FnMut(&Path) -> std::io::Result<()> + 'static,
 ) -> CheckedDeleteLooseRemoveHookGuard {
     BEFORE_CHECKED_DELETE_LOOSE_REMOVE.with(|cell| {
         *cell.borrow_mut() = Some(Box::new(hook));
@@ -10896,6 +10900,7 @@ ce013625030ba8dba906f756967f9e9ca394464a refs/tags/v1\n\
                 fs::remove_file(path).expect("remove loose file to inject directory failure");
                 fs::create_dir(path).expect("replace loose file with directory");
             }
+            Ok(())
         });
 
         let err = store
@@ -10923,6 +10928,211 @@ ce013625030ba8dba906f756967f9e9ca394464a refs/tags/v1\n\
         );
 
         fs::remove_dir_all(git_dir).expect("test operation should succeed");
+    }
+
+    #[test]
+    fn failed_loose_remove_preserves_newer_loose_ref_and_reflog() {
+        let oid_packed_old = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "ce013625030ba8dba906f756967f9e9ca394464a",
+        )
+        .expect("valid sha1");
+        let oid_loose_new = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+        )
+        .expect("valid sha1");
+        let oid_other = ObjectId::from_hex(
+            ObjectFormat::Sha1,
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+        )
+        .expect("valid sha1");
+        let reflog_entry = ReflogEntry {
+            old_oid: oid_packed_old,
+            new_oid: oid_loose_new,
+            committer: b"Tester <tester@example.com> 1700000000 +0000".to_vec(),
+            message: b"advance target".to_vec(),
+        };
+
+        let setup_repo = || {
+            let git_dir = temp_git_dir();
+            let store = FileRefStore::new(&git_dir, ObjectFormat::Sha1);
+            let mut seed = store.transaction();
+            for (name, oid) in [
+                ("refs/heads/target", oid_packed_old),
+                ("refs/heads/other", oid_other),
+            ] {
+                seed.update(RefUpdate {
+                    name: name.into(),
+                    expected: None,
+                    new: RefTarget::Direct(oid),
+                    reflog: None,
+                });
+            }
+            seed.commit().expect("seeding initial refs should succeed");
+            store.pack_refs(true).expect("initial pack should succeed");
+
+            let mut advance = store.transaction();
+            advance.update(RefUpdate {
+                name: "refs/heads/target".into(),
+                expected: Some(RefTarget::Direct(oid_packed_old)),
+                new: RefTarget::Direct(oid_loose_new),
+                reflog: Some(reflog_entry.clone()),
+            });
+            advance
+                .commit()
+                .expect("advancing loose target with reflog should succeed");
+            assert!(git_dir.join("refs/heads/target").exists());
+            (git_dir, store)
+        };
+
+        // 1. Checked deletion: packed-refs is rewritten first, then loose removal fails.
+        // The loose file remains intact so read_ref/list_refs still resolve to the newer
+        // loose value, reflog stays intact, no lock remains, and other packed refs stay untouched.
+        let (git_dir, store) = setup_repo();
+        let target_path = git_dir.join("refs/heads/target");
+        let packed_path = git_dir.join("packed-refs");
+        let hook_packed_path = packed_path.clone();
+        let saw_rewritten_packed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let hook_saw_rewritten_packed = std::rc::Rc::clone(&saw_rewritten_packed);
+        let _guard = install_before_checked_delete_loose_remove_hook(move |path| {
+            if path == target_path {
+                let packed_now = parse_packed_refs(
+                    ObjectFormat::Sha1,
+                    &fs::read(&hook_packed_path).expect("reading rewritten packed-refs"),
+                )
+                .expect("valid rewritten packed-refs");
+                hook_saw_rewritten_packed.set(
+                    !packed_now
+                        .iter()
+                        .any(|entry| entry.reference.name == "refs/heads/target")
+                        && packed_now
+                            .iter()
+                            .any(|entry| entry.reference.name == "refs/heads/other"),
+                );
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected loose ref remove failure",
+                ));
+            }
+            Ok(())
+        });
+
+        let err = store
+            .delete_ref_checked(DeleteRef {
+                name: "refs/heads/target".into(),
+                expected_old: Some(oid_loose_new),
+                reflog: None,
+            })
+            .expect_err("injected loose remove failure must abort checked deletion");
+        drop(_guard);
+        assert!(
+            matches!(err, RefDeleteError::Io(_)),
+            "expected Io error, got {err:?}"
+        );
+        assert!(
+            saw_rewritten_packed.get(),
+            "packed-refs must have been rewritten before the injected loose remove failure"
+        );
+        assert_eq!(
+            store
+                .read_ref("refs/heads/target")
+                .expect("read_ref must succeed"),
+            Some(RefTarget::Direct(oid_loose_new))
+        );
+        assert_eq!(
+            store.list_refs().expect("list_refs must succeed"),
+            vec![
+                Ref {
+                    name: "refs/heads/other".into(),
+                    target: RefTarget::Direct(oid_other),
+                },
+                Ref {
+                    name: "refs/heads/target".into(),
+                    target: RefTarget::Direct(oid_loose_new),
+                },
+            ]
+        );
+        assert_eq!(
+            store
+                .read_reflog("refs/heads/target")
+                .expect("reflog must remain readable"),
+            vec![reflog_entry.clone()]
+        );
+        assert!(!git_dir.join("packed-refs.lock").exists());
+        assert!(!git_dir.join("refs/heads/target.lock").exists());
+        assert_eq!(
+            parse_packed_refs(
+                ObjectFormat::Sha1,
+                &fs::read(&packed_path).expect("packed-refs readable")
+            )
+            .expect("valid packed-refs"),
+            vec![PackedRef {
+                reference: Ref {
+                    name: "refs/heads/other".into(),
+                    target: RefTarget::Direct(oid_other),
+                },
+                peeled: None,
+            }]
+        );
+        fs::remove_dir_all(git_dir).expect("test operation should succeed");
+
+        // 2. Transactional deletion: inject failure at loose removal (action 0) and at
+        // packed-refs apply after loose removal (action 1). In both cases read_ref/list_refs
+        // preserve the newer loose value, reflog stays intact, no locks remain, and other
+        // packed refs remain untouched.
+        for fail_action in [0usize, 1usize] {
+            let (git_dir, store) = setup_repo();
+            set_fail_loose_commit_action_for_test(Some(fail_action));
+            let mut tx = store.transaction();
+            tx.delete_with_precondition(
+                "refs/heads/target",
+                RefDeletePrecondition::Direct(Some(oid_loose_new)),
+                None,
+            );
+            let err = tx
+                .commit()
+                .expect_err("injected transaction failure must abort delete");
+            assert!(
+                err.to_string()
+                    .contains("injected loose ref transaction failure"),
+                "unexpected error for action {fail_action}: {err:?}"
+            );
+            assert_eq!(
+                store
+                    .read_ref("refs/heads/target")
+                    .expect("read_ref must succeed"),
+                Some(RefTarget::Direct(oid_loose_new))
+            );
+            assert_eq!(
+                store.list_refs().expect("list_refs must succeed"),
+                vec![
+                    Ref {
+                        name: "refs/heads/other".into(),
+                        target: RefTarget::Direct(oid_other),
+                    },
+                    Ref {
+                        name: "refs/heads/target".into(),
+                        target: RefTarget::Direct(oid_loose_new),
+                    },
+                ]
+            );
+            assert_eq!(
+                store
+                    .read_reflog("refs/heads/target")
+                    .expect("reflog must remain readable"),
+                vec![reflog_entry.clone()]
+            );
+            assert!(!git_dir.join("packed-refs.lock").exists());
+            assert!(!git_dir.join("refs/heads/target.lock").exists());
+            assert_eq!(
+                store
+                    .read_ref("refs/heads/other")
+                    .expect("other packed ref must remain readable"),
+                Some(RefTarget::Direct(oid_other))
+            );
+            fs::remove_dir_all(git_dir).expect("test operation should succeed");
+        }
     }
 
     fn temp_git_dir() -> PathBuf {
