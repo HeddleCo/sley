@@ -27,17 +27,30 @@ impl Drop for TestDir {
     }
 }
 
+fn remove_inherited_git_env(command: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"GIT_") {
+            command.env_remove(key);
+        }
+    }
+}
+
+fn quote_config_subsection(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if matches!(ch, '\\' | '"') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
 fn git(cwd: &Path, home: &Path, xdg: &Path, global_config: &Path) -> Command {
     let mut command = Command::new("git");
+    remove_inherited_git_env(&mut command);
     command
         .current_dir(cwd)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_CONFIG")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_TEMPLATE_DIR")
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", xdg)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -138,9 +151,10 @@ fn run_parity_matrix(root: &Path) {
     let mut mismatches = Vec::new();
     let mut check = |repo: &Path, git_dir: &Path, conditions: &[&str]| {
         for &condition in conditions {
+            let quoted = quote_config_subsection(condition);
             fs::write(
                 &config,
-                format!("[includeIf \"{condition}\"]\n\tpath = included\n"),
+                format!("[includeIf \"{quoted}\"]\n\tpath = included\n"),
             )
             .expect("write conditional config");
             // Pass the gitdir explicitly so Git sees the symlink spelling in symlink rows.
@@ -280,20 +294,15 @@ fn include_if_gitdir_matches_git() {
     fs::create_dir(&home).expect("create isolated HOME");
     fs::create_dir(&xdg).expect("create isolated XDG_CONFIG_HOME");
 
-    let output = Command::new(std::env::current_exe().expect("test binary path"))
+    let mut child = Command::new(std::env::current_exe().expect("test binary path"));
+    remove_inherited_git_env(&mut child);
+    let output = child
         .args(["--exact", "include_if_gitdir_matches_git", "--nocapture"])
         .env(ISOLATED_ROOT_ENV, &fixture.0)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &xdg)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", fixture.0.join("missing-global-config"))
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_CONFIG")
-        .env_remove("GIT_CONFIG_COUNT")
-        .env_remove("GIT_CONFIG_PARAMETERS")
-        .env_remove("GIT_TEMPLATE_DIR")
         .output()
         .expect("re-run includeIf.gitdir parity test with isolated environment");
     assert!(
